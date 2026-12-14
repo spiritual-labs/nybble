@@ -262,7 +262,7 @@ impl AppConfig {
         let mut temp = NamedTempFile::new_in(dir)?;
         temp.write_all(content.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(dir.join("config.toml")).map_err(|e| e.error)?;
+        nybble_core::persist_temp_file(temp, &dir.join("config.toml"))?;
         Ok(())
     }
 
@@ -355,7 +355,7 @@ pub fn save_file_bookmarks(
     let mut temp = NamedTempFile::new_in(&dir)?;
     temp.write_all(content.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(dest).map_err(|e| e.error)?;
+    nybble_core::persist_temp_file(temp, &dest)?;
     Ok(())
 }
 
@@ -426,13 +426,8 @@ impl WorkspaceFile {
         temp.write_all(content.as_bytes())
             .and_then(|_| temp.as_file().sync_all())
             .map_err(|e| format!("workspace write error: {e}"))?;
-        temp.persist(path).map_err(|e| {
-            format!(
-                "failed to persist workspace {}: {}",
-                path.display(),
-                e.error
-            )
-        })?;
+        nybble_core::persist_temp_file(temp, path)
+            .map_err(|e| format!("failed to persist workspace {}: {e}", path.display()))?;
         Ok(())
     }
 }

@@ -1,5 +1,7 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufWriter, Read as _, Write};
+#[cfg(not(unix))]
+use std::io::{Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,8 +215,35 @@ fn write_source_range_atomic(
     }
 
     temp.as_file().sync_all()?;
-    temp.persist(dest).map_err(|e| CoreError::Io(e.error))?;
+    persist_temp_file(temp, dest).map_err(CoreError::Io)?;
     Ok(())
+}
+
+/// Atomically persists `temp` to `dest`, falling back on Windows to closing `temp`'s handle
+/// and calling `std::fs::rename` (which uses POSIX rename semantics when `dest` has an open
+/// handle such as an active `PagedFile`).
+pub fn persist_temp_file(temp: NamedTempFile, dest: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        temp.persist(dest).map(|_| ()).map_err(|e| e.error)
+    }
+    #[cfg(windows)]
+    {
+        match temp.persist(dest) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let temp_path = err.file.into_temp_path();
+                let Ok(kept_path) = temp_path.keep() else {
+                    return Err(err.error);
+                };
+                if let Err(rename_err) = std::fs::rename(&kept_path, dest) {
+                    let _ = std::fs::remove_file(&kept_path);
+                    return Err(rename_err);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl ByteSource for DocumentSnapshot {
@@ -236,6 +265,8 @@ struct DiskFingerprint {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(not(unix))]
+    creation_time: Option<u64>,
 }
 
 impl DiskFingerprint {
@@ -252,18 +283,85 @@ impl DiskFingerprint {
         }
         #[cfg(not(unix))]
         {
+            #[cfg(windows)]
+            let creation_time = {
+                use std::os::windows::fs::MetadataExt;
+                Some(meta.creation_time())
+            };
+            #[cfg(not(windows))]
+            let creation_time = None;
             Self {
                 len: meta.len(),
                 modified: meta.modified().ok(),
+                creation_time,
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn sample_file_edge_hash(path: &Path) -> Option<u64> {
+    const SAMPLE_BYTES: usize = 4096;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ len;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    };
+
+    let mut buf = [0u8; SAMPLE_BYTES];
+    let head_len = (len as usize).min(SAMPLE_BYTES);
+    if head_len > 0 {
+        let mut read = 0usize;
+        while read < head_len {
+            let n = file.read(&mut buf[read..head_len]).ok()?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        mix(&mut hash, &buf[..read]);
+    }
+    if len > SAMPLE_BYTES as u64 {
+        let tail_start = len - SAMPLE_BYTES as u64;
+        file.seek(SeekFrom::Start(tail_start)).ok()?;
+        let mut read = 0usize;
+        while read < SAMPLE_BYTES {
+            let n = file.read(&mut buf[read..SAMPLE_BYTES]).ok()?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        mix(&mut hash, &buf[..read]);
+    }
+    Some(hash)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExternalBaseline {
     fd: DiskFingerprint,
     path: Option<DiskFingerprint>,
+    #[cfg(not(unix))]
+    path_edge_hash: Option<u64>,
+}
+
+impl ExternalBaseline {
+    fn capture(file: &PagedFile, path: &Path) -> Option<Self> {
+        let fd_meta = file.metadata().ok()?;
+        Some(Self {
+            fd: DiskFingerprint::from_metadata(&fd_meta),
+            path: std::fs::metadata(path)
+                .ok()
+                .as_ref()
+                .map(DiskFingerprint::from_metadata),
+            #[cfg(not(unix))]
+            path_edge_hash: sample_file_edge_hash(path),
+        })
+    }
 }
 
 /// Editable hex document supporting multi-GB files, unlimited piece-snapshot undo/redo,
@@ -304,13 +402,7 @@ impl Document {
             max_pages,
         )?);
         let len = paged.len();
-        let disk_fingerprint = paged.metadata().ok().map(|fd_meta| ExternalBaseline {
-            fd: DiskFingerprint::from_metadata(&fd_meta),
-            path: std::fs::metadata(&path_buf)
-                .ok()
-                .as_ref()
-                .map(DiskFingerprint::from_metadata),
-        });
+        let disk_fingerprint = ExternalBaseline::capture(&paged, &path_buf);
         Ok(Self {
             backing: Backing::File {
                 file: paged,
@@ -979,7 +1071,17 @@ impl Document {
                 match std::fs::metadata(path) {
                     Ok(path_meta) => {
                         let path_fp = DiskFingerprint::from_metadata(&path_meta);
-                        Ok(baseline.path.as_ref() != Some(&path_fp))
+                        if baseline.path.as_ref() != Some(&path_fp) {
+                            return Ok(true);
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            return Ok(baseline.path_edge_hash != sample_file_edge_hash(path));
+                        }
+                        #[cfg(unix)]
+                        {
+                            Ok(false)
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
                     Err(e) => Err(CoreError::Io(e)),
@@ -992,16 +1094,8 @@ impl Document {
     /// Updates the stored disk fingerprint to the file's current metadata so repeated
     /// external-modification prompts are suppressed until the file changes again.
     pub fn acknowledge_external_modification(&mut self) {
-        if let Backing::File { file, path } = &self.backing
-            && let Ok(fd_meta) = file.metadata()
-        {
-            self.disk_fingerprint = Some(ExternalBaseline {
-                fd: DiskFingerprint::from_metadata(&fd_meta),
-                path: std::fs::metadata(path)
-                    .ok()
-                    .as_ref()
-                    .map(DiskFingerprint::from_metadata),
-            });
+        if let Backing::File { file, path } = &self.backing {
+            self.disk_fingerprint = ExternalBaseline::capture(file, path);
         }
     }
 
@@ -1065,13 +1159,7 @@ impl Document {
             max_pages,
         )?);
         let len = paged.len();
-        let disk_fingerprint = paged.metadata().ok().map(|fd_meta| ExternalBaseline {
-            fd: DiskFingerprint::from_metadata(&fd_meta),
-            path: std::fs::metadata(&path)
-                .ok()
-                .as_ref()
-                .map(DiskFingerprint::from_metadata),
-        });
+        let disk_fingerprint = ExternalBaseline::capture(&paged, &path);
         self.backing = Backing::File { file: paged, path };
         self.piece_table = PieceTable::new(len);
         self.undo_stack.clear();
@@ -1227,7 +1315,7 @@ pub fn concatenate_files(
         return Err(CoreError::Cancelled);
     }
     temp.as_file().sync_all()?;
-    temp.persist(dest).map_err(|e| CoreError::Io(e.error))?;
+    persist_temp_file(temp, dest).map_err(CoreError::Io)?;
     Ok(written_total)
 }
 

@@ -14757,7 +14757,7 @@ fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(dest).map_err(|e| e.error)?;
+    nybble_core::persist_temp_file(temp, dest)?;
     Ok(())
 }
 
@@ -15185,7 +15185,7 @@ fn run_hex_dump_export_sync(
         writer.flush().map_err(|e| e.to_string())?;
     }
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(dest).map_err(|e| e.error.to_string())?;
+    nybble_core::persist_temp_file(temp, dest).map_err(|e| e.to_string())?;
     Ok(exported)
 }
 

@@ -2092,7 +2092,7 @@ fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
-        temp.persist(dest).map_err(|e| e.error)?;
+        nybble_core::persist_temp_file(temp, dest)?;
         Ok(())
     })()
     .map_err(|err| format!("failed to write {}: {err}", dest.display()))

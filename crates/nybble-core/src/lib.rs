@@ -30,7 +30,7 @@ pub use copy::{
 pub use diff::{DiffHunk, DiffKind, DiffMode, DiffOptions, DiffProgress, DiffResult, diff_sources};
 pub use document::{
     Document, DocumentSnapshot, EditMode, SaveProgress, SaveStrategy, concatenate_files,
-    split_file_chunks,
+    persist_temp_file, split_file_chunks,
 };
 pub use error::CoreError;
 pub use inspector::{DataInspector, Endianness, InspectorField, InspectorValues};
