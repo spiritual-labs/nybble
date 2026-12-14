@@ -31,9 +31,7 @@ fn aligned_diff_handles_identical_chunk_coalescing_tails_truncation_and_cancel()
     // Span crossing 256 KiB chunk boundary must coalesce into a single Modified hunk
     let mut b_data = a_data.clone();
     let boundary = 256 * 1024;
-    for byte in &mut b_data[boundary - 16..boundary + 16] {
-        *byte = 0x99;
-    }
+    b_data[boundary - 16..boundary + 16].fill(0x99);
     let b = SliceSource::from(b_data.clone());
     let coalesced = diff_sources(
         &a,
@@ -239,13 +237,9 @@ fn ips_export_and_apply_roundtrips_rle_splitting_eof_offset_truncation_and_limit
     dst_bytes[0x454F46] = 0x77;
     dst_bytes[0x454F47] = 0x88;
     // Large >65535 RLE run
-    for b in &mut dst_bytes[0x1000..0x1000 + 70_000] {
-        *b = 0x5A;
-    }
+    dst_bytes[0x1000..0x1000 + 70_000].fill(0x5A);
     // Tail extension past original EOF
-    for b in &mut dst_bytes[src_len..] {
-        *b = 0xCD;
-    }
+    dst_bytes[src_len..].fill(0xCD);
     let dst = SliceSource::from(dst_bytes.clone());
 
     let ips = export_patch(&src, &dst, PatchFormat::Ips, &cancel).unwrap();

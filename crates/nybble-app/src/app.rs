@@ -4007,9 +4007,7 @@ impl NybbleApp {
             }
             Message::IntegritySelectAll(val) => {
                 if let Some(state) = &mut self.integrity_checklist {
-                    for flag in &mut state.selected {
-                        *flag = val;
-                    }
+                    state.selected.fill(val);
                 }
                 Task::none()
             }

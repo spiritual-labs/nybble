@@ -16,7 +16,6 @@ edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/spiritual-labs/nybble"
-homepage = "https://github.com/spiritual-labs/nybble"
 keywords = ["hex-editor", "binary", "diff", "parser", "patch"]
 categories = ["development-tools", "command-line-utilities"]
 
