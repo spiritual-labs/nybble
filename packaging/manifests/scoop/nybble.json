@@ -1,0 +1,30 @@
+{
+  "version": "@VERSION@",
+  "description": "Fast, lightweight CPU-rendered hex editor with zero-config binary format parsing, diff, and patch export.",
+  "homepage": "https://github.com/spiritual-labs/nybble",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/spiritual-labs/nybble/releases/download/v@VERSION@/nybble-v@VERSION@-x86_64-windows.zip",
+      "hash": "@SHA256_WINDOWS_ZIP@"
+    }
+  },
+  "bin": "nybble.exe",
+  "shortcuts": [
+    [
+      "nybble.exe",
+      "Nybble"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/spiritual-labs/nybble/releases/download/v$version/nybble-v$version-x86_64-windows.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}

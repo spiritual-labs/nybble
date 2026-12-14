@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nybble
+GenericName=Hex Editor
+Comment=Fast, lightweight CPU-rendered hex editor with zero-config binary parsing and diff
+Exec=nybble %F
+Icon=io.github.spiritual_labs.Nybble
+Terminal=false
+Categories=Development;Utility;
+MimeType=application/octet-stream;
+StartupWMClass=nybble
+Keywords=hex;binary;editor;diff;patch;

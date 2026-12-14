@@ -1,0 +1,23 @@
+PackageIdentifier: SpiritualLabs.Nybble
+PackageVersion: @VERSION@
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.17763.0
+Installers:
+  - Architecture: x64
+    InstallerType: wix
+    InstallerUrl: https://github.com/spiritual-labs/nybble/releases/download/v@VERSION@/nybble-v@VERSION@-x86_64.msi
+    InstallerSha256: @SHA256_WINDOWS_MSI_UPPER@
+    Scope: machine
+    UpgradeBehavior: install
+    Commands:
+      - nybble
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: nybble.exe
+        PortableCommandAlias: nybble
+    InstallerUrl: https://github.com/spiritual-labs/nybble/releases/download/v@VERSION@/nybble-v@VERSION@-x86_64-windows.zip
+    InstallerSha256: @SHA256_WINDOWS_ZIP_UPPER@
+ManifestType: installer
+ManifestVersion: 1.6.0

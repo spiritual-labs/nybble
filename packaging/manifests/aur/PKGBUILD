@@ -1,0 +1,28 @@
+# Maintainer: Spiritual Labs <https://github.com/spiritual-labs/nybble>
+pkgname=nybble-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Fast, lightweight CPU-rendered hex editor with zero-config binary format parsing and diff"
+arch=('x86_64')
+url="https://github.com/spiritual-labs/nybble"
+license=('MIT OR Apache-2.0')
+provides=('nybble')
+conflicts=('nybble')
+depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
+source=("nybble-v${pkgver}-x86_64-linux.tar.gz::https://github.com/spiritual-labs/nybble/releases/download/v${pkgver}/nybble-v${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('@SHA256_LINUX_TAR@')
+
+package() {
+    install -Dm755 "${srcdir}/nybble" "${pkgdir}/usr/bin/nybble"
+    install -Dm644 "${srcdir}/share/applications/io.github.spiritual_labs.Nybble.desktop" \
+        "${pkgdir}/usr/share/applications/io.github.spiritual_labs.Nybble.desktop"
+    install -Dm644 "${srcdir}/share/metainfo/io.github.spiritual_labs.Nybble.metainfo.xml" \
+        "${pkgdir}/usr/share/metainfo/io.github.spiritual_labs.Nybble.metainfo.xml"
+    install -Dm644 "${srcdir}/share/icons/hicolor/256x256/apps/io.github.spiritual_labs.Nybble.png" \
+        "${pkgdir}/usr/share/icons/hicolor/256x256/apps/io.github.spiritual_labs.Nybble.png"
+    install -Dm644 "${srcdir}/share/icons/hicolor/scalable/apps/io.github.spiritual_labs.Nybble.svg" \
+        "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.spiritual_labs.Nybble.svg"
+    install -Dm644 -t "${pkgdir}/usr/share/nybble/schemas" "${srcdir}/schemas/"*.toml
+    install -Dm644 "${srcdir}/LICENSE-MIT" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+    install -Dm644 "${srcdir}/LICENSE-APACHE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+}

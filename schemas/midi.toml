@@ -1,0 +1,45 @@
+name = "Standard MIDI File (SMF)"
+id = "midi"
+endian = "big"
+
+[[magics]]
+offset = 0
+hex = "4D 54 68 64"
+
+[[fields]]
+name = "ChunkID"
+kind = "ascii"
+len = 4
+color = "signature"
+
+[[fields]]
+name = "HeaderLength"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "Format"
+kind = "u16"
+color = "metadata"
+
+[fields.enum_values]
+0 = "Single Track"
+1 = "Multi-Track Sync"
+2 = "Multi-Track Async"
+
+[[fields]]
+name = "TrackCount"
+kind = "u16"
+color = "table"
+
+[[fields]]
+name = "TimeDivision"
+kind = "u16"
+format = "hex"
+color = "metadata"
+
+[[fields]]
+name = "Track Chunks"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

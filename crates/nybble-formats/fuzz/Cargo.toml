@@ -1,0 +1,93 @@
+[package]
+name = "nybble-formats-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nybble-core = { path = "../../nybble-core" }
+nybble-formats = { path = ".." }
+
+[[bin]]
+name = "fuzz_sniffer"
+path = "fuzz_targets/fuzz_sniffer.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_png"
+path = "fuzz_targets/fuzz_png.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_zip"
+path = "fuzz_targets/fuzz_zip.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pe"
+path = "fuzz_targets/fuzz_pe.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_elf"
+path = "fuzz_targets/fuzz_elf.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_macho"
+path = "fuzz_targets/fuzz_macho.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_sqlite"
+path = "fuzz_targets/fuzz_sqlite.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mp4"
+path = "fuzz_targets/fuzz_mp4.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pdf"
+path = "fuzz_targets/fuzz_pdf.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wav"
+path = "fuzz_targets/fuzz_wav.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_schema"
+path = "fuzz_targets/fuzz_schema.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wasm"
+path = "fuzz_targets/fuzz_wasm.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pcap"
+path = "fuzz_targets/fuzz_pcap.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_archive"
+path = "fuzz_targets/fuzz_archive.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_images"
+path = "fuzz_targets/fuzz_images.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_protobuf"
+path = "fuzz_targets/fuzz_protobuf.rs"
+doc = false

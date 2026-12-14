@@ -1,0 +1,89 @@
+name = "Windows Bitmap (BMP)"
+id = "bmp"
+endian = "little"
+
+[[magics]]
+offset = 0
+hex = "42 4D"
+
+[[fields]]
+name = "File Header"
+kind = "struct"
+color = "header"
+
+[[fields.fields]]
+name = "Signature"
+kind = "ascii"
+len = 2
+color = "signature"
+
+[[fields.fields]]
+name = "FileSize"
+kind = "u32"
+color = "metadata"
+
+[[fields.fields]]
+name = "Reserved"
+kind = "u32"
+format = "hex"
+color = "metadata"
+
+[[fields.fields]]
+name = "PixelOffset"
+kind = "u32"
+format = "hex"
+color = "table"
+
+[[fields]]
+name = "DibHeaderSize"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "DIB Body"
+kind = "switch"
+switch_on = "DibHeaderSize"
+color = "directory"
+
+[[fields.cases.40]]
+name = "Width"
+kind = "i32"
+color = "metadata"
+
+[[fields.cases.40]]
+name = "Height"
+kind = "i32"
+color = "metadata"
+
+[[fields.cases.40]]
+name = "Planes"
+kind = "u16"
+color = "metadata"
+
+[[fields.cases.40]]
+name = "BitsPerPixel"
+kind = "u16"
+color = "metadata"
+
+[[fields.cases.40]]
+name = "Compression"
+kind = "u32"
+color = "metadata"
+
+[fields.cases.40.enum_values]
+0 = "BI_RGB"
+1 = "BI_RLE8"
+2 = "BI_RLE4"
+3 = "BI_BITFIELDS"
+
+[[fields.cases.40]]
+name = "ImageSize"
+kind = "u32"
+color = "metadata"
+
+[[fields]]
+name = "Pixel Data"
+kind = "bytes"
+offset_from = "PixelOffset"
+len_to_eof = true
+color = "payload"

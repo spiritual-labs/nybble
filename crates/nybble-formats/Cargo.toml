@@ -1,0 +1,14 @@
+[package]
+name = "nybble-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-config magic-byte sniffer and lazy, panic-free binary format parsers for Nybble"
+
+[dependencies]
+nybble-core = { path = "../nybble-core" }
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

@@ -1,0 +1,54 @@
+name = "QOI Image"
+id = "qoi"
+endian = "big"
+
+[[magics]]
+offset = 0
+hex = "71 6F 69 66"
+
+[[fields]]
+name = "Magic"
+kind = "ascii"
+len = 4
+color = "signature"
+
+[[fields]]
+name = "Width"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "Height"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "Channels"
+kind = "u8"
+color = "metadata"
+
+[fields.enum_values]
+3 = "RGB"
+4 = "RGBA"
+
+[[fields]]
+name = "Colorspace"
+kind = "u8"
+color = "metadata"
+
+[fields.enum_values]
+0 = "sRGB + linear alpha"
+1 = "All channels linear"
+
+[[fields]]
+name = "Encoded Pixels"
+kind = "bytes"
+len_to_eof = true
+trim_end = 8
+color = "payload"
+
+[[fields]]
+name = "End Marker"
+kind = "bytes"
+len = 8
+color = "footer"

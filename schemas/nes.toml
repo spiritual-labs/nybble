@@ -1,0 +1,76 @@
+name = "iNES ROM Image"
+id = "nes"
+endian = "little"
+
+[[magics]]
+offset = 0
+hex = "4E 45 53 1A"
+
+[[fields]]
+name = "Signature"
+kind = "bytes"
+len = 4
+color = "signature"
+
+[[fields]]
+name = "PRG ROM Banks (16 KiB)"
+kind = "u8"
+color = "header"
+
+[[fields]]
+name = "CHR ROM Banks (8 KiB)"
+kind = "u8"
+color = "header"
+
+[[fields]]
+name = "Flags 6 (Mirroring/Mapper Low)"
+kind = "u8"
+format = "hex"
+color = "metadata"
+bits = [
+  { name = "Mirroring", offset = 0, width = 1, enum_values = { "0" = "Horizontal", "1" = "Vertical" } },
+  { name = "BatteryPRGRAM", offset = 1, width = 1 },
+  { name = "Trainer512B", offset = 2, width = 1 },
+  { name = "FourScreenVRAM", offset = 3, width = 1 },
+  { name = "MapperLowNibble", offset = 4, width = 4 },
+]
+
+[[fields]]
+name = "Flags 7 (VS/NES 2.0/Mapper High)"
+kind = "u8"
+format = "hex"
+color = "metadata"
+bits = [
+  { name = "VsUnisystem", offset = 0, width = 1 },
+  { name = "PlayChoice10", offset = 1, width = 1 },
+  { name = "FormatVersion", offset = 2, width = 2, enum_values = { "0" = "iNES", "2" = "NES 2.0" } },
+  { name = "MapperHighNibble", offset = 4, width = 4 },
+]
+
+[[fields]]
+name = "Flags 8 (PRG RAM Size)"
+kind = "u8"
+color = "metadata"
+
+[[fields]]
+name = "Flags 9 (TV System)"
+kind = "u8"
+color = "metadata"
+
+[[fields]]
+name = "Flags 10 (Unofficial)"
+kind = "u8"
+format = "hex"
+color = "metadata"
+
+[[fields]]
+name = "Header Padding"
+kind = "bytes"
+len = 5
+color = "footer"
+
+[[fields]]
+name = "ROM Payload"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

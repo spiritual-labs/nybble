@@ -1,0 +1,79 @@
+name = "Windows Icon (ICO)"
+id = "ico"
+endian = "little"
+
+[[magics]]
+offset = 0
+hex = "00 00 01 00"
+
+[[fields]]
+name = "Reserved"
+kind = "u16"
+color = "signature"
+
+[[fields]]
+name = "ImageType"
+kind = "u16"
+color = "signature"
+
+[fields.enum_values]
+1 = "Icon (.ICO)"
+2 = "Cursor (.CUR)"
+
+[[fields]]
+name = "ImageCount"
+kind = "u16"
+color = "header"
+
+[[fields]]
+name = "DirectoryEntries"
+kind = "array"
+count_from = "ImageCount"
+color = "directory"
+
+[[fields.item_fields]]
+name = "Width"
+kind = "u8"
+color = "metadata"
+
+[[fields.item_fields]]
+name = "Height"
+kind = "u8"
+color = "metadata"
+
+[[fields.item_fields]]
+name = "ColorCount"
+kind = "u8"
+color = "metadata"
+
+[[fields.item_fields]]
+name = "Reserved"
+kind = "u8"
+color = "metadata"
+
+[[fields.item_fields]]
+name = "Planes"
+kind = "u16"
+color = "metadata"
+
+[[fields.item_fields]]
+name = "BitCount"
+kind = "u16"
+color = "metadata"
+
+[[fields.item_fields]]
+name = "BytesInRes"
+kind = "u32"
+color = "table"
+
+[[fields.item_fields]]
+name = "ImageOffset"
+kind = "u32"
+format = "hex"
+color = "table"
+
+[[fields]]
+name = "Image Payloads"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

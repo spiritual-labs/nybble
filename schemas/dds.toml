@@ -1,0 +1,65 @@
+name = "DirectDraw Surface (DDS)"
+id = "dds"
+endian = "little"
+
+[[magics]]
+offset = 0
+hex = "44 44 53 20"
+
+[[fields]]
+name = "Magic"
+kind = "ascii"
+len = 4
+color = "signature"
+
+[[fields]]
+name = "DDS_HEADER"
+kind = "struct"
+color = "header"
+fields = [
+  { name = "dwSize", kind = "u32", color = "header" },
+  { name = "dwFlags", kind = "u32", format = "hex", color = "metadata", bits = [
+    { name = "DDSD_CAPS", offset = 0, width = 1 },
+    { name = "DDSD_HEIGHT", offset = 1, width = 1 },
+    { name = "DDSD_WIDTH", offset = 2, width = 1 },
+    { name = "DDSD_PITCH", offset = 3, width = 1 },
+    { name = "DDSD_PIXELFORMAT", offset = 12, width = 1 },
+    { name = "DDSD_MIPMAPCOUNT", offset = 17, width = 1 },
+    { name = "DDSD_LINEARSIZE", offset = 19, width = 1 },
+    { name = "DDSD_DEPTH", offset = 23, width = 1 },
+  ] },
+  { name = "dwHeight", kind = "u32", color = "header" },
+  { name = "dwWidth", kind = "u32", color = "header" },
+  { name = "dwPitchOrLinearSize", kind = "u32", color = "header" },
+  { name = "dwDepth", kind = "u32", color = "header" },
+  { name = "dwMipMapCount", kind = "u32", color = "header" },
+  { name = "dwReserved1", kind = "bytes", len = 44, color = "footer" },
+  { name = "ddspf", kind = "struct" , color = "metadata", fields = [
+    { name = "dwSize", kind = "u32", color = "metadata" },
+    { name = "dwFlags", kind = "u32", format = "hex", color = "metadata", bits = [
+      { name = "DDPF_ALPHAPIXELS", offset = 0, width = 1 },
+      { name = "DDPF_ALPHA", offset = 1, width = 1 },
+      { name = "DDPF_FOURCC", offset = 2, width = 1 },
+      { name = "DDPF_RGB", offset = 6, width = 1 },
+      { name = "DDPF_YUV", offset = 9, width = 1 },
+      { name = "DDPF_LUMINANCE", offset = 17, width = 1 },
+    ] },
+    { name = "dwFourCC", kind = "ascii", len = 4, color = "signature" },
+    { name = "dwRGBBitCount", kind = "u32", color = "metadata" },
+    { name = "dwRBitMask", kind = "u32", format = "hex", color = "metadata" },
+    { name = "dwGBitMask", kind = "u32", format = "hex", color = "metadata" },
+    { name = "dwBBitMask", kind = "u32", format = "hex", color = "metadata" },
+    { name = "dwABitMask", kind = "u32", format = "hex", color = "metadata" },
+  ] },
+  { name = "dwCaps", kind = "u32", format = "hex", color = "metadata" },
+  { name = "dwCaps2", kind = "u32", format = "hex", color = "metadata" },
+  { name = "dwCaps3", kind = "u32", format = "hex", color = "footer" },
+  { name = "dwCaps4", kind = "u32", format = "hex", color = "footer" },
+  { name = "dwReserved2", kind = "u32", format = "hex", color = "footer" },
+]
+
+[[fields]]
+name = "Texture Surface Data"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

@@ -1,0 +1,9 @@
+/target
+**/target
+/dist
+.DS_Store
+*.swp
+crates/nybble-core/fuzz/artifacts/
+crates/nybble-core/fuzz/corpus/
+crates/nybble-formats/fuzz/artifacts/
+crates/nybble-formats/fuzz/corpus/

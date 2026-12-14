@@ -1,0 +1,53 @@
+name = "FLAC Audio Stream"
+id = "flac"
+endian = "big"
+
+[[magics]]
+offset = 0
+hex = "66 4C 61 43"
+
+[[fields]]
+name = "Magic"
+kind = "ascii"
+len = 4
+color = "signature"
+
+[[fields]]
+name = "Metadata Block Header"
+kind = "u8"
+format = "hex"
+color = "header"
+bits = [
+  { name = "BlockType", offset = 0, width = 7, enum_values = { "0" = "STREAMINFO", "1" = "PADDING", "2" = "APPLICATION", "3" = "SEEKTABLE", "4" = "VORBIS_COMMENT", "5" = "CUESHEET", "6" = "PICTURE" } },
+  { name = "IsLastBlock", offset = 7, width = 1, enum_values = { "0" = "MoreBlocksFollow", "1" = "LastMetadataBlock" } },
+]
+
+[[fields]]
+name = "First Block Length (24-bit BE)"
+kind = "bytes"
+len = 3
+color = "header"
+
+[[fields]]
+name = "STREAMINFO"
+kind = "struct"
+color = "metadata"
+fields = [
+  { name = "MinBlockSize", kind = "u16", color = "metadata" },
+  { name = "MaxBlockSize", kind = "u16", color = "metadata" },
+  { name = "MinFrameSize24", kind = "bytes", len = 3, color = "metadata" },
+  { name = "MaxFrameSize24", kind = "bytes", len = 3, color = "metadata" },
+  { name = "SampleRateChannelsBpsSamples", kind = "u64", format = "hex", color = "metadata", bits = [
+    { name = "TotalSamples36", offset = 0, width = 36 },
+    { name = "BitsPerSampleMinus1", offset = 36, width = 5 },
+    { name = "ChannelsMinus1", offset = 41, width = 3 },
+    { name = "SampleRateHz", offset = 44, width = 20 },
+  ] },
+  { name = "AudioMD5", kind = "bytes", len = 16, color = "footer" },
+]
+
+[[fields]]
+name = "Metadata & Audio Frames"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

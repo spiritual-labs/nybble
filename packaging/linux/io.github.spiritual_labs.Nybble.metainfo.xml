@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.spiritual_labs.Nybble</id>
+  <name>Nybble</name>
+  <summary>Fast, lightweight cross-platform hex editor with zero-config binary format parsing</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <developer id="io.github.spiritual-labs">
+    <name>Spiritual Labs</name>
+  </developer>
+  <description>
+    <p>
+      Nybble is a fast, lightweight hex editor written in Rust that handles both 4 KB headers and 50+ GB disk images with instant startup, zero-config structural format parsing (PNG, ZIP/ZIP64, PE, ELF, Mach-O, SQLite, MP4, PDF, WAV, WebAssembly, PCAP/PCAPNG, TAR, GZIP, Zstandard, JPEG, WebP, GIF, explicit Protobuf, 11 curated TOML schemas, and offline Kaitai Struct .ksy import), linear-time regex search, formatted hex/Markdown dump export, side-by-side binary diffing, pre-save integrity repair, and IPS/BPS/Unified-Hex patch export and import.
+    </p>
+    <p>
+      Rendered cleanly in pure CPU software mode via Iced tiny-skia with zero GPU driver requirement.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.spiritual_labs.Nybble.desktop</launchable>
+  <url type="homepage">https://github.com/spiritual-labs/nybble</url>
+  <url type="bugtracker">https://github.com/spiritual-labs/nybble/issues</url>
+  <url type="vcs-browser">https://github.com/spiritual-labs/nybble</url>
+  <provides>
+    <binary>nybble</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.9.0" date="2026-12-14"/>
+  </releases>
+</component>

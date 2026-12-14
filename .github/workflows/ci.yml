@@ -1,0 +1,231 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: Test & Lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux X11/Wayland build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Verify zero wgpu dependency (Unix)
+        if: runner.os != 'Windows'
+        run: "! cargo tree -p nybble-app | grep -qi wgpu"
+      - name: Verify zero wgpu dependency (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $hits = cargo tree -p nybble-app | Select-String -Pattern "wgpu" -SimpleMatch
+          if ($hits) { Write-Error "Unexpected wgpu dependency: $hits"; exit 1 }
+
+  validate-packaging:
+    name: Validate Packaging & Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check icons, bundle metadata, and package manager manifests
+        run: python3 scripts/render-manifests.py --check
+      - name: Syntax check shell packaging scripts
+        run: bash -n scripts/package-macos.sh scripts/package-linux.sh
+
+  software-renderer-verify:
+    name: Headless Software Renderer Verification (No GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+      - name: Verify headless software rendering & 10 GiB sparse file
+        run: cargo run --release -p nybble-app -- --headless-check
+      - name: Validate bundled TOML schemas
+        run: cargo run --release -p nybble-app -- validate-schema schemas/
+      - name: Run benchmark suite
+        run: cargo run --release -p nybble-app -- --benchmark
+
+  release-artifacts:
+    name: Package (${{ matrix.name }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [test-and-lint, validate-packaging, software-renderer-verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-latest
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: windows-x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add macOS Universal Rust targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+      - name: Install appimagetool
+        if: runner.os == 'Linux'
+        run: |
+          sudo curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
+      - name: Install WiX v4 toolset
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.*
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Package macOS Universal (.app + .dmg + .tar.gz)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
+            VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          fi
+          ./scripts/package-macos.sh --universal --version "$VER" --out-dir dist
+      - name: Package Linux (.tar.gz + .AppImage)
+        if: runner.os == 'Linux'
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
+            VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          fi
+          ./scripts/package-linux.sh --version "$VER" --out-dir dist
+      - name: Package Windows (.zip + .msi)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          if ("${{ github.event_name }}" -ne "push") {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+          .\scripts\package-windows.ps1 -Version $ver -OutDir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nybble-${{ matrix.name }}
+          path: |
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/*.AppImage
+            dist/*.zip
+            dist/*.msi
+            dist/*.sha256
+
+  publish-release:
+    name: Consolidate Checksums & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Consolidate SHA256SUMS and render package manifests
+        run: |
+          cat release-files/*.sha256 | tr -d '\r' | LC_ALL=C sort -k2 > release-files/SHA256SUMS.txt
+          VER="${GITHUB_REF_NAME#v}"
+          python3 scripts/render-manifests.py --version "$VER" --checksums release-files/SHA256SUMS.txt --out-dir release-manifests --strict
+          tar -czf "release-files/nybble-v${VER}-package-manifests.tar.gz" -C release-manifests .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-files/*.dmg
+            release-files/*.tar.gz
+            release-files/*.AppImage
+            release-files/*.zip
+            release-files/*.msi
+            release-files/*.sha256
+            release-files/SHA256SUMS.txt
+          generate_release_notes: true
+
+  fuzz-smoke:
+    name: Format, Diff & Patch Fuzz Smoke
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run 5s fuzz smoke across format parser targets
+        working-directory: crates/nybble-formats
+        run: |
+          cargo fuzz run fuzz_sniffer fuzz/seeds/png fuzz/seeds/zip fuzz/seeds/pe fuzz/seeds/elf fuzz/seeds/macho fuzz/seeds/sqlite fuzz/seeds/mp4 fuzz/seeds/pdf fuzz/seeds/wav fuzz/seeds/wasm fuzz/seeds/pcap fuzz/seeds/pcapng fuzz/seeds/tar fuzz/seeds/gzip fuzz/seeds/zstd fuzz/seeds/jpeg fuzz/seeds/webp fuzz/seeds/gif fuzz/seeds/schema -- -max_total_time=5
+          cargo fuzz run fuzz_png fuzz/seeds/png -- -max_total_time=5
+          cargo fuzz run fuzz_zip fuzz/seeds/zip -- -max_total_time=5
+          cargo fuzz run fuzz_pe fuzz/seeds/pe -- -max_total_time=5
+          cargo fuzz run fuzz_elf fuzz/seeds/elf -- -max_total_time=5
+          cargo fuzz run fuzz_macho fuzz/seeds/macho -- -max_total_time=5
+          cargo fuzz run fuzz_sqlite fuzz/seeds/sqlite -- -max_total_time=5
+          cargo fuzz run fuzz_mp4 fuzz/seeds/mp4 -- -max_total_time=5
+          cargo fuzz run fuzz_pdf fuzz/seeds/pdf -- -max_total_time=5
+          cargo fuzz run fuzz_wav fuzz/seeds/wav -- -max_total_time=5
+          cargo fuzz run fuzz_wasm fuzz/seeds/wasm -- -max_total_time=5
+          cargo fuzz run fuzz_pcap fuzz/seeds/pcap fuzz/seeds/pcapng -- -max_total_time=5
+          cargo fuzz run fuzz_archive fuzz/seeds/tar fuzz/seeds/gzip fuzz/seeds/zstd -- -max_total_time=5
+          cargo fuzz run fuzz_images fuzz/seeds/jpeg fuzz/seeds/webp fuzz/seeds/gif -- -max_total_time=5
+          cargo fuzz run fuzz_protobuf fuzz/seeds/protobuf -- -max_total_time=5
+          cargo fuzz run fuzz_schema fuzz/seeds/schema -- -max_total_time=5
+      - name: Run 5s fuzz smoke across core diff & patch targets
+        working-directory: crates/nybble-core
+        run: |
+          cargo fuzz run fuzz_patch_ips fuzz/seeds/ips -- -max_total_time=5
+          cargo fuzz run fuzz_patch_bps fuzz/seeds/bps -- -max_total_time=5
+          cargo fuzz run fuzz_patch_unified_hex fuzz/seeds/unified_hex -- -max_total_time=5
+          cargo fuzz run fuzz_diff fuzz/seeds/diff -- -max_total_time=5

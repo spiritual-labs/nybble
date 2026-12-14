@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nybble-core",
+    "crates/nybble-formats",
+    "crates/nybble-app",
+]
+exclude = [
+    "crates/nybble-core/fuzz",
+    "crates/nybble-formats/fuzz",
+]
+
+[workspace.package]
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/spiritual-labs/nybble"
+homepage = "https://github.com/spiritual-labs/nybble"
+keywords = ["hex-editor", "binary", "diff", "parser", "patch"]
+categories = ["development-tools", "command-line-utilities"]
+description = "Fast, lightweight cross-platform hex editor with zero-config binary format parsing"
+
+[workspace.dependencies]
+thiserror = "2.0"
+lru = "0.19"
+memchr = "2.8"
+tempfile = "3.27"
+clap = { version = "4.6", features = ["derive"] }
+noto-sans-mono-bitmap = { version = "0.4", features = ["regular", "bold", "size_16", "size_32", "unicode-latin-1-supplement"] }
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "thread-pool", "linux-theme-detection", "x11", "wayland", "image-without-codecs", "canvas", "advanced"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

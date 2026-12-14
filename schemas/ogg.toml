@@ -1,0 +1,69 @@
+name = "Ogg Container Page"
+id = "ogg"
+endian = "little"
+
+[[magics]]
+offset = 0
+hex = "4F 67 67 53"
+
+[[fields]]
+name = "CapturePattern"
+kind = "ascii"
+len = 4
+color = "signature"
+
+[[fields]]
+name = "StreamStructureVersion"
+kind = "u8"
+color = "header"
+
+[[fields]]
+name = "HeaderTypeFlag"
+kind = "u8"
+format = "hex"
+color = "metadata"
+bits = [
+  { name = "ContinuedPacket", offset = 0, width = 1 },
+  { name = "BeginningOfStream", offset = 1, width = 1 },
+  { name = "EndOfStream", offset = 2, width = 1 },
+]
+
+[[fields]]
+name = "GranulePosition"
+kind = "u64"
+format = "hex"
+color = "metadata"
+
+[[fields]]
+name = "BitstreamSerial"
+kind = "u32"
+format = "hex"
+color = "table"
+
+[[fields]]
+name = "PageSequenceNumber"
+kind = "u32"
+color = "table"
+
+[[fields]]
+name = "CRC32"
+kind = "u32"
+format = "hex"
+color = "footer"
+
+[[fields]]
+name = "PageSegments"
+kind = "u8"
+color = "header"
+
+[[fields]]
+name = "SegmentTable"
+kind = "bytes"
+len_from = "PageSegments"
+color = "table"
+
+[[fields]]
+name = "Page Payload & Stream"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

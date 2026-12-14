@@ -1,0 +1,82 @@
+name = "UF2 Firmware Image"
+id = "uf2"
+endian = "little"
+
+[[magics]]
+offset = 0
+hex = "55 46 32 0A"
+
+[[magics]]
+offset = 4
+hex = "57 51 5D 9E"
+
+[[fields]]
+name = "MagicStart0"
+kind = "u32"
+format = "hex"
+color = "signature"
+
+[[fields]]
+name = "MagicStart1"
+kind = "u32"
+format = "hex"
+color = "signature"
+
+[[fields]]
+name = "Flags"
+kind = "u32"
+format = "hex"
+color = "metadata"
+bits = [
+  { name = "NotMainFlash", offset = 0, width = 1 },
+  { name = "FileContainer", offset = 12, width = 1 },
+  { name = "FamilyIdPresent", offset = 13, width = 1 },
+  { name = "Md5ChecksumPresent", offset = 14, width = 1 },
+  { name = "ExtensionTagsPresent", offset = 15, width = 1 },
+]
+
+[[fields]]
+name = "TargetAddress"
+kind = "u32"
+format = "hex"
+color = "header"
+
+[[fields]]
+name = "PayloadSize"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "BlockNo"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "NumBlocks"
+kind = "u32"
+color = "header"
+
+[[fields]]
+name = "FileSizeOrFamilyId"
+kind = "u32"
+format = "hex"
+color = "metadata"
+enum_values = { "0xE48BFF56" = "RP2040", "0xE48BFF59" = "RP2350 (ARM-S)", "0x68ED2B88" = "SAMD21", "0x55114460" = "SAMD51", "0x57755A57" = "STM32F4", "0xADA52840" = "nRF52840", "0xBFDD4EEE" = "ESP32-S2", "0xC47E5767" = "ESP32-S3" }
+
+[[fields]]
+name = "BlockData"
+kind = "bytes"
+len = 476
+color = "payload"
+
+[[fields]]
+name = "MagicEnd"
+kind = "u32"
+format = "hex"
+color = "signature"
+
+[[fields]]
+name = "Remaining Blocks"
+kind = "bytes"
+len_to_eof = true
+color = "payload"

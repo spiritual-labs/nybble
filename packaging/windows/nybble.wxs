@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Nybble"
+    Manufacturer="Spiritual Labs"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8E4A8F16-3C4C-4F1D-9B7A-3F6C2B5F1101"
+    Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Nybble is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="NybbleIcon.ico" SourceFile="$(var.RepoRoot)\packaging\icons\nybble.ico" />
+    <Property Id="ARPPRODUCTICON" Value="NybbleIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/spiritual-labs/nybble" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Nybble">
+        <Directory Id="SCHEMASFOLDER" Name="schemas" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Nybble" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="NybbleExecutable" Guid="B87C3D42-7B9E-4644-8E22-1F208A510202">
+        <File Id="NybbleExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <Environment
+          Id="NybblePath"
+          Name="PATH"
+          Value="[INSTALLFOLDER]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="yes" />
+        <Shortcut
+          Id="StartMenuShortcut"
+          Directory="ApplicationProgramsFolder"
+          Name="Nybble"
+          Description="Fast, lightweight hex editor with zero-config binary parsing"
+          Target="[#NybbleExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="NybbleIcon.ico"
+          Advertise="no" />
+      </Component>
+      <Component Id="LicenseMit" Guid="*">
+        <File Source="$(var.RepoRoot)\LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseApache" Guid="*">
+        <File Source="$(var.RepoRoot)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="SchemaComponents" Directory="SCHEMASFOLDER">
+      <Component Id="SchemaQoi" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\qoi.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaBmp" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\bmp.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaIco" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\ico.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaMidi" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\midi.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaOgg" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\ogg.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaNes" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\nes.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaFlac" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\flac.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaDds" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\dds.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaUf2" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\uf2.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaMbr" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\mbr.toml" KeyPath="yes" />
+      </Component>
+      <Component Id="SchemaTga" Guid="*">
+        <File Source="$(var.RepoRoot)\schemas\tga.toml" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="ProgramMenuFolderCleanup" Directory="ApplicationProgramsFolder" Guid="A934D112-8C66-4910-811F-77F502230505">
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\Spiritual Labs\Nybble" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Nybble" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="SchemaComponents" />
+      <ComponentRef Id="ProgramMenuFolderCleanup" />
+    </Feature>
+  </Package>
+</Wix>

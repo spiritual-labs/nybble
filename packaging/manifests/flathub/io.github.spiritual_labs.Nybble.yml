@@ -1,0 +1,33 @@
+app-id: io.github.spiritual_labs.Nybble
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: nybble
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --filesystem=host
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/nybble/cargo
+modules:
+  - name: nybble
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p nybble-app
+      - install -Dm755 target/release/nybble /app/bin/nybble
+      - install -Dm644 packaging/linux/io.github.spiritual_labs.Nybble.desktop /app/share/applications/io.github.spiritual_labs.Nybble.desktop
+      - install -Dm644 packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml /app/share/metainfo/io.github.spiritual_labs.Nybble.metainfo.xml
+      - install -Dm644 packaging/icons/nybble-256.png /app/share/icons/hicolor/256x256/apps/io.github.spiritual_labs.Nybble.png
+      - install -Dm644 packaging/icons/nybble.svg /app/share/icons/hicolor/scalable/apps/io.github.spiritual_labs.Nybble.svg
+      - install -d /app/share/nybble/schemas
+      - install -Dm644 schemas/*.toml /app/share/nybble/schemas/
+    sources:
+      - type: git
+        url: https://github.com/spiritual-labs/nybble.git
+        tag: v@VERSION@
+      # - cargo-sources.json  # generated via flatpak-cargo-generator Cargo.lock -o cargo-sources.json

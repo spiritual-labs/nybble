@@ -1,0 +1,32 @@
+[package]
+name = "nybble-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nybble-core = { path = ".." }
+
+[[bin]]
+name = "fuzz_patch_ips"
+path = "fuzz_targets/fuzz_patch_ips.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_patch_bps"
+path = "fuzz_targets/fuzz_patch_bps.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_patch_unified_hex"
+path = "fuzz_targets/fuzz_patch_unified_hex.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_diff"
+path = "fuzz_targets/fuzz_diff.rs"
+doc = false

@@ -1,0 +1,84 @@
+name = "Truevision TGA Image"
+id = "tga"
+endian = "little"
+extensions = ["tga"]
+
+[[fields]]
+name = "IDLength"
+kind = "u8"
+color = "header"
+
+[[fields]]
+name = "ColorMapType"
+kind = "u8"
+color = "header"
+enum_values = { "0" = "No Color Map", "1" = "Color Map Present" }
+
+[[fields]]
+name = "ImageType"
+kind = "u8"
+color = "header"
+enum_values = { "0" = "No Image Data", "1" = "Uncompressed Color-Mapped", "2" = "Uncompressed True-Color", "3" = "Uncompressed Grayscale", "9" = "RLE Color-Mapped", "10" = "RLE True-Color", "11" = "RLE Grayscale" }
+
+[[fields]]
+name = "ColorMapFirstEntryIndex"
+kind = "u16"
+color = "metadata"
+
+[[fields]]
+name = "ColorMapLength"
+kind = "u16"
+color = "metadata"
+
+[[fields]]
+name = "ColorMapEntrySizeBits"
+kind = "u8"
+color = "metadata"
+
+[[fields]]
+name = "XOrigin"
+kind = "u16"
+color = "metadata"
+
+[[fields]]
+name = "YOrigin"
+kind = "u16"
+color = "metadata"
+
+[[fields]]
+name = "Width"
+kind = "u16"
+color = "header"
+
+[[fields]]
+name = "Height"
+kind = "u16"
+color = "header"
+
+[[fields]]
+name = "PixelDepth"
+kind = "u8"
+color = "header"
+
+[[fields]]
+name = "ImageDescriptor"
+kind = "u8"
+format = "hex"
+color = "metadata"
+bits = [
+  { name = "AlphaChannelBits", offset = 0, width = 4 },
+  { name = "RightToLeft", offset = 4, width = 1 },
+  { name = "TopToBottom", offset = 5, width = 1 },
+]
+
+[[fields]]
+name = "ImageID"
+kind = "bytes"
+len_from = "IDLength"
+color = "metadata"
+
+[[fields]]
+name = "Image & Color Map Data"
+kind = "bytes"
+len_to_eof = true
+color = "payload"
