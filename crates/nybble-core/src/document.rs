@@ -1071,16 +1071,15 @@ impl Document {
                 match std::fs::metadata(path) {
                     Ok(path_meta) => {
                         let path_fp = DiskFingerprint::from_metadata(&path_meta);
-                        if baseline.path.as_ref() != Some(&path_fp) {
-                            return Ok(true);
-                        }
+                        let meta_changed = baseline.path.as_ref() != Some(&path_fp);
                         #[cfg(not(unix))]
                         {
-                            return Ok(baseline.path_edge_hash != sample_file_edge_hash(path));
+                            Ok(meta_changed
+                                || baseline.path_edge_hash != sample_file_edge_hash(path))
                         }
                         #[cfg(unix)]
                         {
-                            Ok(false)
+                            Ok(meta_changed)
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
