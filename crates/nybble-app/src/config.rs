@@ -439,8 +439,6 @@ impl WorkspaceFile {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use tempfile::tempdir;
 
     use super::{AppConfig, ConfigEndianness, MAX_RECENT_FILES, user_schemas_dir};
@@ -462,11 +460,12 @@ mod tests {
             ..AppConfig::default()
         };
         for i in 0..12 {
-            cfg.record_recent(Path::new(&format!("/tmp/file_{i}.bin")));
+            cfg.record_recent(&dir.path().join(format!("file_{i}.bin")));
         }
-        cfg.record_recent(Path::new("/tmp/file_5.bin"));
+        let fifth = dir.path().join("file_5.bin");
+        cfg.record_recent(&fifth);
         assert_eq!(cfg.recent_files.len(), MAX_RECENT_FILES);
-        assert_eq!(cfg.recent_files[0], Path::new("/tmp/file_5.bin"));
+        assert_eq!(cfg.recent_files[0], fifth);
 
         cfg.save_to_dir(dir.path()).unwrap();
         let loaded = AppConfig::load_from_dir(dir.path());
