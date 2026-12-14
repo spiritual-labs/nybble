@@ -213,7 +213,7 @@ pub fn parse_hex_pattern(input: &str) -> Result<Vec<u8>, CoreError> {
     }
 
     let mut out = Vec::with_capacity(hex_digits.len() / 2);
-    for pair in hex_digits.as_bytes().chunks_exact(2) {
+    for pair in hex_digits.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).expect("ASCII hex digits");
         let byte =
             u8::from_str_radix(s, 16).map_err(|e| CoreError::InvalidHexPattern(e.to_string()))?;
@@ -273,7 +273,7 @@ pub fn parse_hex_wildcard_pattern(input: &str) -> Result<Vec<MaskedByte>, CoreEr
     }
 
     let mut out = Vec::with_capacity(nibbles.len() / 2);
-    for pair in nibbles.chunks_exact(2) {
+    for pair in nibbles.as_chunks::<2>().0 {
         let mut value = 0u8;
         let mut mask = 0u8;
         if let Some(hi) = pair[0] {
@@ -1482,7 +1482,11 @@ fn utf16_case_insensitive_matches(slice: &[u8], needle_lower: &[char], endian: E
     if needle_lower.is_empty() {
         return false;
     }
-    let units = slice.chunks_exact(2).map(|c| read_u16_at(c, endian));
+    let units = slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| read_u16_at(c, endian));
     let mut decoded = char::decode_utf16(units);
     let mut n_idx = 0usize;
     while n_idx < needle_lower.len() {

@@ -446,7 +446,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
     let num_quads = cleaned.len() / 4;
-    for (qi, quad) in cleaned.chunks_exact(4).enumerate() {
+    for (qi, quad) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let is_last = qi + 1 == num_quads;
         let a = val_of(quad[0])
             .ok_or_else(|| CoreError::InvalidHexPattern("invalid Base64 character".to_owned()))?;
@@ -887,7 +887,7 @@ fn decode_exact_hex_bytes(hex: &str) -> Result<Vec<u8>, CoreError> {
         )));
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).unwrap_or("00");
         let b = u8::from_str_radix(s, 16)
             .map_err(|_| CoreError::InvalidHexPattern("invalid hex byte".to_owned()))?;

@@ -19,7 +19,6 @@ repository = "https://github.com/spiritual-labs/nybble"
 homepage = "https://github.com/spiritual-labs/nybble"
 keywords = ["hex-editor", "binary", "diff", "parser", "patch"]
 categories = ["development-tools", "command-line-utilities"]
-description = "Fast, lightweight cross-platform hex editor with zero-config binary format parsing"
 
 [workspace.dependencies]
 thiserror = "2.0"

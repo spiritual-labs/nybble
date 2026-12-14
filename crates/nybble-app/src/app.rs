@@ -19625,4 +19625,259 @@ kind = "u32"
         assert!(!sess_path.exists());
         assert!(!booted.doc.is_empty());
     }
+
+    fn render_app_to_rgba(
+        app: &NybbleApp,
+        logical_w: f32,
+        logical_h: f32,
+        scale: f32,
+    ) -> (u32, u32, Vec<u8>) {
+        use iced::advanced::renderer::Headless as _;
+        use std::task::{Context, Poll, Waker};
+
+        let fut = <iced::Renderer as iced::advanced::renderer::Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        );
+        let mut pinned = std::pin::pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut renderer = match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(Some(r)) => r,
+            _ => panic!("tiny-skia headless renderer unavailable"),
+        };
+
+        let logical_size = iced::Size::new(logical_w, logical_h);
+        let phys_w = (logical_w * scale).round() as u32;
+        let phys_h = (logical_h * scale).round() as u32;
+
+        let mut element = app.view();
+        let theme = app.theme();
+        let palette = theme.palette();
+
+        let mut tree = iced::advanced::widget::Tree::new(&element);
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, logical_size)
+            .width(logical_size.width)
+            .height(logical_size.height);
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style {
+                text_color: palette.text,
+            },
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &iced::Rectangle::with_size(logical_size),
+        );
+
+        let rgba = renderer.screenshot(iced::Size::new(phys_w, phys_h), scale, palette.background);
+        assert_eq!(rgba.len(), (phys_w * phys_h * 4) as usize);
+        (phys_w, phys_h, rgba)
+    }
+
+    #[test]
+    #[ignore = "Generates raw RGBA screenshots for README; run via scripts/generate-screenshots.py"]
+    fn render_readme_screenshots() {
+        use super::{Bookmark, BookmarkColor};
+        use std::path::PathBuf;
+
+        let raw_dir = std::env::var_os("NYBBLE_SCREENSHOT_RAW_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("nybble-screenshots-raw"));
+        std::fs::create_dir_all(&raw_dir).expect("create screenshot output dir");
+
+        let write_scene = |name: &str, app: &NybbleApp| {
+            let (w, h, rgba) = render_app_to_rgba(app, 1280.0, 820.0, 2.0);
+            let path = raw_dir.join(format!("{name}.rgba"));
+            let mut out = Vec::with_capacity(8 + rgba.len());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&rgba);
+            std::fs::write(&path, &out).expect("write raw rgba");
+            eprintln!("rendered {name}: {w}x{h} ({} B)", out.len());
+        };
+
+        let png_bytes = include_bytes!("../../../packaging/icons/nybble-512.png").to_vec();
+
+        let prepare_view = |app: &mut NybbleApp| {
+            app.window_size = iced::Size::new(1280.0, 820.0);
+            app.apply_scale_factor(2.0);
+            app.recompute_grid_layout();
+            app.minimap_buckets = nybble_core::compute_minimap_profile(
+                &app.doc,
+                256,
+                256,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_or_default();
+            app.minimap_pending = false;
+            app.refresh_grid();
+            app.refresh_right_grid();
+        };
+
+        let sync_parse = |app: &mut NybbleApp| {
+            let parsed = parse_document_for_state(
+                &app.doc,
+                app.explicit_format,
+                app.explicit_schema.as_deref(),
+                &app.schema_registry,
+            );
+            let _ = app.update(Message::ParsedCompleted(app.parse_gen, parsed));
+        };
+
+        // --- Scene 1 & 2: hero-dark & hero-light ---
+        let (mut hero, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: None,
+            ..LaunchConfig::default()
+        });
+        // Add second tab ("firmware.bin") so tab bar is shown cleanly
+        let _ = hero.update(Message::NewFile);
+        hero.doc = nybble_core::Document::from_bytes(demo_png_bytes(), false);
+        hero.tab_title = Some("firmware_patch.bin".to_owned());
+        let _ = hero.update(Message::SwitchTab(0));
+
+        hero.doc = nybble_core::Document::from_bytes(png_bytes.clone(), false);
+        hero.tab_title = Some("nybble-512.png".to_owned());
+        hero.endianness = nybble_core::Endianness::Big;
+        sync_parse(&mut hero);
+        let root_ids: Vec<u64> = hero.parsed.roots.iter().map(|n| n.id).collect();
+        for nid in root_ids {
+            let _ = hero.update(Message::TreeToggleExpand(nid));
+        }
+        let child_ids: Vec<u64> = hero
+            .parsed
+            .roots
+            .iter()
+            .flat_map(|r| r.children.iter().filter(|c| c.has_children).map(|c| c.id))
+            .collect();
+        for cid in child_ids {
+            let _ = hero.update(Message::TreeToggleExpand(cid));
+        }
+        hero.bookmarks = vec![
+            Bookmark {
+                offset: 0x00,
+                length: 8,
+                label: "PNG Signature".to_owned(),
+                color: BookmarkColor::Blue,
+            },
+            Bookmark {
+                offset: 0x08,
+                length: 25,
+                label: "IHDR Header".to_owned(),
+                color: BookmarkColor::Amber,
+            },
+        ];
+        hero.cursor = 0x10;
+        hero.selection_anchor = None;
+        hero.selection = None;
+        hero.selection_stats = None;
+        prepare_view(&mut hero);
+        hero.status_message = "nybble-512.png — PNG (512x512 RGBA, 4 chunks)".to_owned();
+        write_scene("hero-dark", &hero);
+
+        let _ = hero.update(Message::SetTheme(ThemeMode::Light));
+        prepare_view(&mut hero);
+        write_scene("hero-light", &hero);
+
+        // --- Scene 3: diff-hunks ---
+        let mut right_bytes = demo_png_bytes();
+        // Flip dimensions, text, and IDAT bytes across 4 spaced hunks
+        right_bytes[0x12] = 0x07;
+        right_bytes[0x13] = 0x80; // width 1920 instead of 1280
+        right_bytes[0x2A..0x30].copy_from_slice(b"v0.9.0");
+        let idat_pos = right_bytes
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .unwrap_or(0x70);
+        if idat_pos + 18 < right_bytes.len() {
+            right_bytes[idat_pos + 6..idat_pos + 14].copy_from_slice(b"PATCHED!");
+        }
+        let len_r = right_bytes.len();
+        right_bytes[len_r - 14..len_r - 12].copy_from_slice(&[0xFA, 0xCE]);
+
+        let (mut diff_app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: None,
+            ..LaunchConfig::default()
+        });
+        let _ = diff_app.update(Message::NewFile);
+        diff_app.doc = nybble_core::Document::from_bytes(right_bytes.clone(), true);
+        diff_app.tab_title = Some("firmware_v2.bin".to_owned());
+        let _ = diff_app.update(Message::SwitchTab(0));
+
+        diff_app.doc = nybble_core::Document::from_bytes(demo_png_bytes(), false);
+        diff_app.tab_title = Some("firmware_v1.bin".to_owned());
+        sync_parse(&mut diff_app);
+        let _ = diff_app.update(Message::DiffWithTab(1));
+        if let Some(d) = &mut diff_app.diff {
+            d.right_label = "Tab #2: firmware_v2.bin".to_owned();
+        }
+        let diff_gen = diff_app.diff.as_ref().unwrap().diff_gen;
+        let diff_res = nybble_core::diff_sources(
+            &diff_app.doc,
+            &diff_app.diff.as_ref().unwrap().right_doc,
+            nybble_core::DiffOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .map_err(|e| e.to_string());
+        let _ = diff_app.update(Message::DiffCompleted {
+            generation: diff_gen,
+            result: diff_res,
+        });
+        let _ = diff_app.update(Message::ToggleDiffHunksDrawer);
+        let _ = diff_app.update(Message::DiffJumpHunk(0));
+        prepare_view(&mut diff_app);
+        write_scene("diff-hunks", &diff_app);
+
+        // --- Scene 4 & 5: command-palette & integrity-checklist ---
+        let mut corrupt_png = png_bytes.clone();
+        // Flip bit in IHDR height so PNG CRC32 anomaly is triggered cleanly
+        corrupt_png[0x17] ^= 0x01;
+        let (mut modal_app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: None,
+            ..LaunchConfig::default()
+        });
+        modal_app.doc = nybble_core::Document::from_bytes(corrupt_png, false);
+        modal_app.tab_title = Some("firmware_image.png".to_owned());
+        sync_parse(&mut modal_app);
+        let modal_roots: Vec<u64> = modal_app.parsed.roots.iter().map(|n| n.id).collect();
+        for nid in modal_roots.iter().take(2) {
+            let _ = modal_app.update(Message::TreeToggleExpand(*nid));
+        }
+        modal_app.bookmarks = vec![Bookmark {
+            offset: 0x08,
+            length: 25,
+            label: "IHDR Chunk".to_owned(),
+            color: BookmarkColor::Amber,
+        }];
+        modal_app.cursor = 0x17;
+        prepare_view(&mut modal_app);
+        modal_app.status_message =
+            "firmware_image.png — PNG parsed · 1 CRC32 mismatch detected".to_owned();
+
+        let _ = modal_app.update(Message::ToggleCommandPalette);
+        let _ = modal_app.update(Message::CommandPaletteQueryChanged(String::new()));
+        write_scene("command-palette", &modal_app);
+
+        let _ = modal_app.update(Message::CloseCommandPalette);
+        let _ = modal_app.update(Message::RunIntegrityCheck);
+        assert!(
+            modal_app.integrity_checklist.is_some(),
+            "corrupt PNG IHDR should populate integrity checklist"
+        );
+        write_scene("integrity-checklist", &modal_app);
+
+        // --- Scene 6: settings-memory ---
+        let _ = hero.update(Message::SetTheme(ThemeMode::Dark));
+        hero.config_dir = Some(PathBuf::from("~/.config/nybble"));
+        prepare_view(&mut hero);
+        let _ = hero.update(Message::ToggleSettings);
+        write_scene("settings-memory", &hero);
+    }
 }

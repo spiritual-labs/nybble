@@ -1662,8 +1662,8 @@ fn diff_marker_color(
 }
 
 fn fill_solid(buf: &mut [u8], rgba: [u8; 4]) {
-    for px in buf.chunks_exact_mut(4) {
-        px.copy_from_slice(&rgba);
+    for px in buf.as_chunks_mut::<4>().0 {
+        *px = rgba;
     }
 }
 

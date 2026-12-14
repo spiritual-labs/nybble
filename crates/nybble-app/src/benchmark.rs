@@ -93,7 +93,9 @@ pub fn run_headless_check() -> Result<(), String> {
                 return Err("pixel buffer size mismatch".to_owned());
             }
             let non_bg = pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] != 0x14 || px[1] != 0x17 || px[2] != 0x1D)
                 .count();
             if non_bg < 500 {

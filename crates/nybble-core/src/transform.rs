@@ -191,17 +191,17 @@ pub fn apply_transform_in_place(
             }
         }
         ByteTransform::ByteSwap16 => {
-            for chunk in buf.chunks_exact_mut(2) {
+            for chunk in buf.as_chunks_mut::<2>().0 {
                 chunk.reverse();
             }
         }
         ByteTransform::ByteSwap32 => {
-            for chunk in buf.chunks_exact_mut(4) {
+            for chunk in buf.as_chunks_mut::<4>().0 {
                 chunk.reverse();
             }
         }
         ByteTransform::ByteSwap64 => {
-            for chunk in buf.chunks_exact_mut(8) {
+            for chunk in buf.as_chunks_mut::<8>().0 {
                 chunk.reverse();
             }
         }

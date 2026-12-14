@@ -239,7 +239,12 @@ pub(crate) fn expand_leaf_box(
             {
                 let compat_len = (box_end - compat_off).min(64);
                 if let Some(raw) = read_vec_bounded(source, compat_off, compat_len as usize) {
-                    let brands: Vec<String> = raw.chunks_exact(4).map(format_ascii_fixed).collect();
+                    let brands: Vec<String> = raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| format_ascii_fixed(c))
+                        .collect();
                     children.push(StructureNode::leaf(
                         ids,
                         "Compatible Brands",
