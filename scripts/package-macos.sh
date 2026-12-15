@@ -111,15 +111,36 @@ notarize_artifact() {
     return 1
 }
 
+SIGN_ID=""
+KEYCHAIN_ARGS=()
+if [[ -n "${APPLE_KEYCHAIN_PATH:-}" ]]; then
+    KEYCHAIN_ARGS=(--keychain "$APPLE_KEYCHAIN_PATH")
+fi
+
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${APP_BUNDLE}/Contents/MacOS/nybble"
-    codesign --deep --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+    if [[ -n "${APPLE_KEYCHAIN_PATH:-}" ]]; then
+        FIND_OUT="$(security find-identity -v -p codesigning "$APPLE_KEYCHAIN_PATH")"
+    else
+        FIND_OUT="$(security find-identity -v -p codesigning)"
+    fi
+    SIGN_ID="$APPLE_SIGNING_IDENTITY"
+    if ! printf '%s\n' "$FIND_OUT" | grep -Fq "$SIGN_ID"; then
+        RESOLVED_SHA="$(printf '%s\n' "$FIND_OUT" | awk '/Developer ID Application:/ { print $2; exit }')"
+        if [[ -n "$RESOLVED_SHA" ]]; then
+            SIGN_ID="$RESOLVED_SHA"
+        fi
+    fi
+fi
+
+if [[ -n "$SIGN_ID" ]]; then
+    codesign "${KEYCHAIN_ARGS[@]}" --force --options runtime --timestamp --sign "$SIGN_ID" "${APP_BUNDLE}/Contents/MacOS/nybble"
+    codesign "${KEYCHAIN_ARGS[@]}" --deep --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
 else
     codesign --deep --force --sign - "$APP_BUNDLE"
 fi
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+if [[ -n "$SIGN_ID" ]]; then
     NOTARY_ZIP="${OUT_DIR}/Nybble-notary.zip"
     ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
     if notarize_artifact "$NOTARY_ZIP"; then
@@ -155,8 +176,8 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
     rm -f "${OUT_DIR}/${DMG_NAME}"
     hdiutil create -volname "Nybble ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "${OUT_DIR}/${DMG_NAME}"
 
-    if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-        codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${OUT_DIR}/${DMG_NAME}"
+    if [[ -n "$SIGN_ID" ]]; then
+        codesign "${KEYCHAIN_ARGS[@]}" --force --timestamp --sign "$SIGN_ID" "${OUT_DIR}/${DMG_NAME}"
         if notarize_artifact "${OUT_DIR}/${DMG_NAME}"; then
             xcrun stapler staple "${OUT_DIR}/${DMG_NAME}"
         fi
