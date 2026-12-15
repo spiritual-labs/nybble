@@ -83,36 +83,58 @@ cp "${ROOT_DIR}/schemas/"*.toml "${APP_BUNDLE}/Contents/Resources/schemas/"
 sed -e "s|@VERSION@|${VERSION}|g" -e "s|@BUNDLE_VERSION@|${BUNDLE_VERSION}|g" \
     "${ROOT_DIR}/packaging/macos/Info.plist.template" > "${APP_BUNDLE}/Contents/Info.plist"
 
+notarize_artifact() {
+    local target="$1"
+    if [[ -n "${APPLE_API_KEY_P8:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+        local key_file="${WORK_TMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+        if [[ "$APPLE_API_KEY_P8" == *"BEGIN PRIVATE KEY"* ]]; then
+            printf '%s\n' "$APPLE_API_KEY_P8" > "$key_file"
+        else
+            python3 -c 'import base64, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(os.environ["APPLE_API_KEY_P8"].strip()))' "$key_file"
+        fi
+        chmod 600 "$key_file"
+        xcrun notarytool submit "$target" \
+            --key "$key_file" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID" \
+            --wait
+        rm -f "$key_file"
+        return 0
+    elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+        xcrun notarytool submit "$target" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+        return 0
+    fi
+    return 1
+}
+
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${APP_BUNDLE}/Contents/MacOS/nybble"
     codesign --deep --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
 else
     codesign --deep --force --sign - "$APP_BUNDLE"
 fi
-codesign --verify --strict --verbose=2 "$APP_BUNDLE"
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     NOTARY_ZIP="${OUT_DIR}/Nybble-notary.zip"
     ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
-    xcrun notarytool submit "$NOTARY_ZIP" \
-        --apple-id "$APPLE_ID" \
-        --team-id "$APPLE_TEAM_ID" \
-        --password "$APPLE_APP_PASSWORD" \
-        --wait
-    xcrun stapler staple "$APP_BUNDLE"
+    if notarize_artifact "$NOTARY_ZIP"; then
+        xcrun stapler staple "$APP_BUNDLE"
+        spctl --assess --type execute --verbose=2 "$APP_BUNDLE"
+    fi
     rm -f "$NOTARY_ZIP"
 fi
 
-# Portable CLI tarball (includes standalone signed binary, example schemas, and licenses)
+# Portable CLI tarball (reuses signed/notarized binary from app bundle, plus schemas and licenses)
 TAR_STAGE="${OUT_DIR}/stage-tar"
 rm -rf "$TAR_STAGE"
 mkdir -p "${TAR_STAGE}/schemas"
-cp "$BINARY_PATH" "${TAR_STAGE}/nybble"
+cp "${APP_BUNDLE}/Contents/MacOS/nybble" "${TAR_STAGE}/nybble"
 chmod +x "${TAR_STAGE}/nybble"
-if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${TAR_STAGE}/nybble"
-else
-    codesign --force --sign - "${TAR_STAGE}/nybble"
-fi
 codesign --verify --strict "${TAR_STAGE}/nybble"
 cp "${ROOT_DIR}/schemas/"*.toml "${TAR_STAGE}/schemas/"
 cp "${ROOT_DIR}/LICENSE-MIT" "${ROOT_DIR}/LICENSE-APACHE" "${ROOT_DIR}/README.md" "${TAR_STAGE}/"
@@ -135,14 +157,9 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
 
     if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
         codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${OUT_DIR}/${DMG_NAME}"
-    fi
-    if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
-        xcrun notarytool submit "${OUT_DIR}/${DMG_NAME}" \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --wait
-        xcrun stapler staple "${OUT_DIR}/${DMG_NAME}"
+        if notarize_artifact "${OUT_DIR}/${DMG_NAME}"; then
+            xcrun stapler staple "${OUT_DIR}/${DMG_NAME}"
+        fi
     fi
     (cd "$OUT_DIR" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
     rm -rf "$DMG_STAGE"
