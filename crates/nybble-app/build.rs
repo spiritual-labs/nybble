@@ -40,6 +40,7 @@ fn main() {
     if let Some(rc_exe) = find_rc_exe(arch) {
         let res_path = out_dir.join("nybble.res");
         let status = Command::new(&rc_exe)
+            .current_dir(&win_pkg)
             .arg("/nologo")
             .arg("/I")
             .arg(&win_pkg)
@@ -66,6 +67,7 @@ fn main() {
     {
         let obj_path = out_dir.join("nybble.o");
         let status = Command::new(&windres)
+            .current_dir(&win_pkg)
             .arg("-I")
             .arg(&win_pkg)
             .arg(&rc_path)

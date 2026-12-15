@@ -1,7 +1,7 @@
 use iced::overlay::menu;
 use iced::theme::Palette;
 use iced::widget::{button, container, pick_list, rule};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme};
 use nybble_formats::ColorTag;
 use serde::{Deserialize, Serialize};
 
@@ -505,16 +505,14 @@ pub fn subtle_button(mode: ThemeMode, active: bool, status: button::Status) -> b
     };
 
     let (bg, fg, width) = match (active, status) {
-        (_, button::Status::Disabled) => (None, fg_normal.scale_alpha(0.45), 0.0),
-        (true, _) => (Some(bg_active), fg_active, 1.0),
-        (false, button::Status::Hovered | button::Status::Pressed) => {
-            (Some(bg_hover), fg_normal, 1.0)
-        }
-        (false, button::Status::Active) => (None, fg_normal, 0.0),
+        (_, button::Status::Disabled) => (Color::TRANSPARENT, fg_normal.scale_alpha(0.45), 0.0),
+        (true, _) => (bg_active, fg_active, 1.0),
+        (false, button::Status::Hovered | button::Status::Pressed) => (bg_hover, fg_normal, 1.0),
+        (false, button::Status::Active) => (Color::TRANSPARENT, fg_normal, 0.0),
     };
 
     button::Style {
-        background: bg.map(Background::Color),
+        background: Some(Background::Color(bg)),
         text_color: fg,
         border: Border {
             color: border_col,
@@ -621,23 +619,22 @@ pub fn pick_list_menu_style(mode: ThemeMode) -> menu::Style {
         background: Background::Color(bg),
         border: Border {
             color: border_col,
-            width: 1.0,
+            width: 1.5,
             radius: 5.0.into(),
         },
         text_color: fg,
         selected_text_color: sel_fg,
         selected_background: Background::Color(sel_bg),
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
+        // Avoid quad drop shadows under iced_tiny_skia 0.14: `Engine::draw_quad` composites
+        // shadow pixmaps without `clip_mask`, causing cumulative darkening across partial-damage frames.
+        shadow: Shadow::default(),
     }
 }
 
 pub fn menu_trigger_button(mode: ThemeMode, open: bool, status: button::Status) -> button::Style {
-    let (hover_bg, open_bg, fg, open_fg, border_col) = match mode {
+    let (idle_bg, hover_bg, open_bg, fg, open_fg, border_col) = match mode {
         ThemeMode::Dark => (
+            Color::from_rgb8(0x1D, 0x22, 0x2B),
             Color::from_rgb8(0x2A, 0x31, 0x3E),
             Color::from_rgb8(0x88, 0xC0, 0xD0),
             Color::from_rgb8(0xE5, 0xE9, 0xF0),
@@ -645,6 +642,7 @@ pub fn menu_trigger_button(mode: ThemeMode, open: bool, status: button::Status) 
             Color::from_rgb8(0x3B, 0x42, 0x52),
         ),
         ThemeMode::Light => (
+            Color::from_rgb8(0xE2, 0xE8, 0xF0),
             Color::from_rgb8(0xCB, 0xD5, 0xE1),
             Color::from_rgb8(0x02, 0x84, 0xC7),
             Color::from_rgb8(0x0F, 0x17, 0x2A),
@@ -652,6 +650,7 @@ pub fn menu_trigger_button(mode: ThemeMode, open: bool, status: button::Status) 
             Color::from_rgb8(0x94, 0xA3, 0xB8),
         ),
         ThemeMode::HighContrast => (
+            Color::from_rgb8(0x0F, 0x13, 0x1A),
             Color::from_rgb8(0x1E, 0x26, 0x33),
             Color::from_rgb8(0x00, 0xFF, 0xFF),
             Color::from_rgb8(0xFF, 0xFF, 0xFF),
@@ -661,13 +660,13 @@ pub fn menu_trigger_button(mode: ThemeMode, open: bool, status: button::Status) 
     };
 
     let (bg, text_color, brd_width) = match (open, status) {
-        (true, _) => (Some(open_bg), open_fg, 1.0),
-        (false, button::Status::Hovered | button::Status::Pressed) => (Some(hover_bg), fg, 1.0),
-        (false, _) => (None, fg, 0.0),
+        (true, _) => (open_bg, open_fg, 1.0),
+        (false, button::Status::Hovered | button::Status::Pressed) => (hover_bg, fg, 1.0),
+        (false, _) => (idle_bg, fg, 0.0),
     };
 
     button::Style {
-        background: bg.map(Background::Color),
+        background: Some(Background::Color(bg)),
         text_color,
         border: Border {
             color: border_col,
@@ -682,7 +681,7 @@ pub fn menu_popover(mode: ThemeMode) -> container::Style {
     let (bg, border) = match mode {
         ThemeMode::Dark => (
             Color::from_rgb8(0x1D, 0x22, 0x2B),
-            Color::from_rgb8(0x4C, 0x56, 0x6A),
+            Color::from_rgb8(0x5E, 0x6B, 0x82),
         ),
         ThemeMode::Light => (
             Color::from_rgb8(0xFF, 0xFF, 0xFF),
@@ -697,43 +696,46 @@ pub fn menu_popover(mode: ThemeMode) -> container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
             color: border,
-            width: 1.0,
+            width: 1.5,
             radius: 6.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.38),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 16.0,
-        },
+        // Avoid quad drop shadows under iced_tiny_skia 0.14: `Engine::draw_quad` composites
+        // shadow pixmaps without `clip_mask`, causing cumulative darkening across partial-damage frames.
+        shadow: Shadow::default(),
         ..container::Style::default()
     }
 }
 
 pub fn menu_item_button(mode: ThemeMode, status: button::Status) -> button::Style {
-    let (hover_bg, hover_fg, fg) = match mode {
+    let (idle_bg, hover_bg, hover_fg, fg) = match mode {
         ThemeMode::Dark => (
+            Color::from_rgb8(0x1D, 0x22, 0x2B),
             Color::from_rgb8(0x2E, 0x3B, 0x4E),
             Color::from_rgb8(0xEC, 0xEF, 0xF4),
             Color::from_rgb8(0xD8, 0xDE, 0xE9),
         ),
         ThemeMode::Light => (
+            Color::from_rgb8(0xFF, 0xFF, 0xFF),
             Color::from_rgb8(0xE0, 0xF2, 0xFE),
             Color::from_rgb8(0x03, 0x69, 0xA1),
             Color::from_rgb8(0x0F, 0x17, 0x2A),
         ),
         ThemeMode::HighContrast => (
+            Color::from_rgb8(0x0F, 0x13, 0x1A),
             Color::from_rgb8(0x00, 0xFF, 0xFF),
             Color::from_rgb8(0x00, 0x00, 0x00),
             Color::from_rgb8(0xFF, 0xFF, 0xFF),
         ),
     };
+    // Always paint an opaque quad (even when inactive/disabled) so hover transitions keep
+    // `layer.quads` indices stable and avoid cascading partial-damage redraws on Linux softbuffer.
     let (bg, text_color) = match status {
-        button::Status::Disabled => (None, fg.scale_alpha(0.4)),
-        button::Status::Hovered | button::Status::Pressed => (Some(hover_bg), hover_fg),
-        button::Status::Active => (None, fg),
+        button::Status::Disabled => (idle_bg, fg.scale_alpha(0.4)),
+        button::Status::Hovered | button::Status::Pressed => (hover_bg, hover_fg),
+        button::Status::Active => (idle_bg, fg),
     };
     button::Style {
-        background: bg.map(Background::Color),
+        background: Some(Background::Color(bg)),
         text_color,
         border: Border {
             color: Color::TRANSPARENT,
@@ -741,5 +743,38 @@ pub fn menu_item_button(mode: ThemeMode, status: button::Status) -> button::Styl
             radius: 4.0.into(),
         },
         ..button::Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_styles_avoid_shadows_and_keep_opaque_backgrounds_for_partial_damage() {
+        let modes = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::HighContrast];
+        let statuses = [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ];
+        for mode in modes {
+            assert_eq!(menu_popover(mode).shadow.color.a, 0.0);
+            assert_eq!(pick_list_menu_style(mode).shadow.color.a, 0.0);
+            for status in statuses {
+                assert!(menu_item_button(mode, status).background.is_some());
+                assert!(
+                    menu_trigger_button(mode, false, status)
+                        .background
+                        .is_some()
+                );
+                assert!(menu_trigger_button(mode, true, status).background.is_some());
+                assert!(subtle_button(mode, false, status).background.is_some());
+                assert!(subtle_button(mode, true, status).background.is_some());
+                assert!(pill_button(mode, false, status).background.is_some());
+                assert!(pill_button(mode, true, status).background.is_some());
+            }
+        }
     }
 }
