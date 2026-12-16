@@ -257,9 +257,9 @@ pub struct Nybble512Png {
 
 ## Installation
 
-Prebuilt native bundles (`.dmg` universal macOS, `.AppImage`/`.tar.gz` Linux, `.msi`/`.zip` Windows) and SHA-256 checksums are published on [GitHub Releases](https://github.com/spiritual-labs/nybble/releases). Packaging manifests are maintained under [`packaging/manifests`](packaging/manifests):
+Prebuilt native bundles (`.dmg` universal macOS, `.AppImage`/`.tar.gz` Linux, `.msi`/`.zip` Windows), SHA-256 checksums, and rendered package-manager manifests (`nybble-v*-package-manifests.tar.gz`) are published on [GitHub Releases](https://github.com/spiritual-labs/nybble/releases). Manifest templates (`@VERSION@` / `@SHA256_*@`) are maintained under [`packaging/manifests`](packaging/manifests):
 
-| Platform / Manager | Package / Bundle | Location |
+| Platform / Manager | Package / Bundle | Location / Template |
 | :--- | :--- | :--- |
 | **macOS / Linux / Windows** | Native `.dmg`, `.AppImage`, `.msi`, `.zip` archives | [GitHub Releases](https://github.com/spiritual-labs/nybble/releases) |
 | **Homebrew (macOS & Linux)** | Formula `nybble` · macOS Cask `nybble` | [`nybble.rb`](packaging/manifests/homebrew/nybble.rb) · [`nybble-cask.rb`](packaging/manifests/homebrew/nybble-cask.rb) |
