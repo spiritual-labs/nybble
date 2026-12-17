@@ -721,30 +721,6 @@ fn unescape_double_quoted(s: &str) -> Result<(String, Vec<u8>), KsyError> {
                 ));
             };
             match esc {
-                b'\\' => {
-                    out_str.push('\\');
-                    out_raw.push(b'\\');
-                }
-                b'"' => {
-                    out_str.push('"');
-                    out_raw.push(b'"');
-                }
-                b'n' => {
-                    out_str.push('\n');
-                    out_raw.push(b'\n');
-                }
-                b'r' => {
-                    out_str.push('\r');
-                    out_raw.push(b'\r');
-                }
-                b't' => {
-                    out_str.push('\t');
-                    out_raw.push(b'\t');
-                }
-                b'0' => {
-                    out_str.push('\0');
-                    out_raw.push(0);
-                }
                 b'x' => {
                     if i + 2 >= bytes.len()
                         || !bytes[i + 1].is_ascii_hexdigit()
@@ -764,9 +740,51 @@ fn unescape_double_quoted(s: &str) -> Result<(String, Vec<u8>), KsyError> {
                     }
                     i += 2;
                 }
-                other => {
-                    out_str.push(other as char);
-                    out_raw.push(other);
+                b'u' | b'U' => {
+                    let width = if esc == b'u' { 4 } else { 8 };
+                    let ch = bytes
+                        .get(i + 1..i + 1 + width)
+                        .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                        .and_then(|hex| std::str::from_utf8(hex).ok())
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .and_then(char::from_u32)
+                        .ok_or_else(|| {
+                            KsyError::YamlParse(format!(
+                                "invalid \\{} escape in YAML string (expected {width} hex digits \
+                                 naming a Unicode scalar value)",
+                                esc as char
+                            ))
+                        })?;
+                    push_utf8(&mut out_str, &mut out_raw, ch);
+                    i += width;
+                }
+                _ => {
+                    // The preceding `\` is ASCII, so `i` is on a char boundary: decode the
+                    // escaped character as a full UTF-8 scalar so a multi-byte one is never split.
+                    let escaped = s[i..].chars().next().ok_or_else(|| {
+                        KsyError::YamlParse("invalid escape in double-quoted string".to_owned())
+                    })?;
+                    let ch = match escaped {
+                        '0' => '\0',
+                        'a' => '\u{07}',
+                        'b' => '\u{08}',
+                        't' => '\t',
+                        'n' => '\n',
+                        'v' => '\u{0B}',
+                        'f' => '\u{0C}',
+                        'r' => '\r',
+                        'e' => '\u{1B}',
+                        'N' => '\u{85}',
+                        '_' => '\u{A0}',
+                        'L' => '\u{2028}',
+                        'P' => '\u{2029}',
+                        // `\\`, `\"`, `\/`, `\ ` and `\<TAB>` stand for the character itself;
+                        // unknown escapes are leniently kept verbatim the same way.
+                        other => other,
+                    };
+                    push_utf8(&mut out_str, &mut out_raw, ch);
+                    // The shared `i += 1` below steps past the escape's final byte.
+                    i += escaped.len_utf8() - 1;
                 }
             }
             i += 1;
@@ -775,14 +793,18 @@ fn unescape_double_quoted(s: &str) -> Result<(String, Vec<u8>), KsyError> {
                 .chars()
                 .next()
                 .ok_or_else(|| KsyError::YamlParse("invalid UTF-8 escape boundary".to_owned()))?;
-            let mut enc = [0u8; 4];
-            let utf8 = ch.encode_utf8(&mut enc);
-            out_str.push(ch);
-            out_raw.extend_from_slice(utf8.as_bytes());
+            push_utf8(&mut out_str, &mut out_raw, ch);
             i += ch.len_utf8();
         }
     }
     Ok((out_str, out_raw))
+}
+
+/// Appends `ch` to the decoded text and its UTF-8 encoding to the raw bytes.
+fn push_utf8(out_str: &mut String, out_raw: &mut Vec<u8>, ch: char) {
+    let mut enc = [0u8; 4];
+    out_str.push(ch);
+    out_raw.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
 }
 
 fn parse_yaml_int(s: &str) -> Option<i128> {

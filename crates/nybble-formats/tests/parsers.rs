@@ -2379,3 +2379,39 @@ types:
             .any(|r| r.name == "streaminfo_bits_bits" && r.length == 8)
     );
 }
+
+#[test]
+fn ksy_importer_keeps_escaped_multibyte_chars_without_panicking() {
+    // Regression (found by fuzzing): `\` followed by a multi-byte UTF-8 character used to
+    // advance a single byte and then slice the string at a non-char boundary, panicking.
+    let ksy = "meta:\n  id: esc\n  title: \"caf\\é \\\u{FFFD} done\"\nseq:\n  - id: magic\n    contents: \"\\é\"\n";
+    let report = import_ksy_to_toml(ksy).unwrap();
+    assert_eq!(report.name, "café \u{FFFD} done");
+
+    let spec = SchemaSpec::from_toml(&report.toml).unwrap();
+    let src = SliceSource::from("é".as_bytes().to_vec());
+    assert!(spec.matches_with_path(&src, None));
+
+    // Minimized fuzzer reproducer: must return Ok or Err instead of panicking.
+    let _ = import_ksy_to_toml("\u{2}\"n:\n\"l?\u{FFFD}W\\\u{FFFD}2\0\u{FFFD}\" :");
+}
+
+#[test]
+fn ksy_importer_decodes_yaml_unicode_and_control_escapes() {
+    // `\u`/`\U` code points used to be kept verbatim ("caf\u00e9" imported as "cafu00e9").
+    // String `contents` are UTF-8 encoded, matching Kaitai Struct.
+    let ksy = "meta:\n  id: uni\n  title: \"caf\\u00e9 \\U0001F600 a\\/b\\ttab \\e\\N end\"\nseq:\n  - id: magic\n    contents: \"\\u00e9\\e\\a\\_\"\n";
+    let report = import_ksy_to_toml(ksy).unwrap();
+    assert_eq!(report.name, "café \u{1F600} a/b\ttab \u{1B}\u{85} end");
+
+    let spec = SchemaSpec::from_toml(&report.toml).unwrap();
+    assert_eq!(spec.name, report.name);
+    let src = SliceSource::from(vec![0xC3, 0xA9, 0x1B, 0x07, 0xC2, 0xA0]);
+    assert!(spec.matches_with_path(&src, None));
+
+    // Truncated, non-hex, surrogate and out-of-range code points are errors, as in YAML.
+    for bad in [r"\u00e", r"\u00zz", r"\uD800", r"\U00110000"] {
+        let ksy = format!("meta:\n  id: bad\n  title: \"{bad}\"\nseq:\n  - id: x\n    type: u1\n");
+        assert!(import_ksy_to_toml(&ksy).is_err(), "{bad} should be rejected");
+    }
+}

@@ -7,3 +7,5 @@ crates/nybble-core/fuzz/artifacts/
 crates/nybble-core/fuzz/corpus/
 crates/nybble-formats/fuzz/artifacts/
 crates/nybble-formats/fuzz/corpus/
+crates/*/fuzz/Cargo.lock
+crates/*/fuzz/coverage/

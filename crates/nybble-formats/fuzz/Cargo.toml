@@ -7,6 +7,11 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+# Standalone workspace: this crate sits inside a workspace member directory, which the
+# root manifest's `workspace.exclude` cannot exclude, so cargo-fuzz needs its own root.
+[workspace]
+members = ["."]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 nybble-core = { path = "../../nybble-core" }
@@ -90,4 +95,9 @@ doc = false
 [[bin]]
 name = "fuzz_protobuf"
 path = "fuzz_targets/fuzz_protobuf.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ksy"
+path = "fuzz_targets/fuzz_ksy.rs"
 doc = false
