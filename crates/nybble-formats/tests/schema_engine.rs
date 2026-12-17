@@ -481,6 +481,244 @@ item_fields = [
     );
 }
 
+/// Applies the integrity scan's proposed repairs to `data` until it proposes none, and returns how
+/// many rounds of repairs that took.
+fn rounds_of_repairs(spec: &SchemaSpec, data: &mut [u8]) -> usize {
+    let reg = SchemaRegistry::new();
+    for round in 0..8 {
+        let source = SliceSource::from(data.to_vec());
+        let issues = scan_integrity_issues(&source, None, Some(spec), &reg);
+        if issues.is_empty() {
+            return round;
+        }
+        for issue in issues {
+            let at = issue.offset as usize;
+            data[at..at + issue.expected_bytes.len()].copy_from_slice(&issue.expected_bytes);
+        }
+    }
+    panic!("repairs still change checksums after 8 rounds");
+}
+
+/// The verdict at the end of each checksum's summary (without the expected value of a mismatch),
+/// and whether a repair is offered for it, for the top-level fields and those of top-level structs.
+fn checksum_verdicts(spec: &SchemaSpec, data: &[u8]) -> Vec<(String, String, bool)> {
+    let source = SliceSource::from(data.to_vec());
+    let doc = ParsedDocument::parse_with_schema(&source, ParseLimits::default(), spec);
+    let fields = doc
+        .roots
+        .iter()
+        .flat_map(|root| std::iter::once(root).chain(&root.children));
+    fields
+        .filter_map(|node| {
+            let at = node.summary.find(" [")?;
+            let verdict = node.summary[at + 1..].split(" expected").next().unwrap();
+            Some((
+                node.name.clone(),
+                verdict.to_owned(),
+                node.repair_bytes.is_some(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn checksums_that_depend_on_each_other_in_a_loop_are_left_unverified() {
+    let crc = |name: &str, start: u64, len: u64| {
+        format!(
+            "{{ name = \"{name}\", kind = \"u32\", verify = {{ algo = \"crc32\", start = {start}, len = {len} }} }}"
+        )
+    };
+    let peek = |inner: String| {
+        format!(
+            "{{ name = \"Peek\", kind = \"struct\", restore_cursor = true, fields = [ {inner} ] }}"
+        )
+    };
+    let checked = |name: &str| (name.to_owned(), "[MISMATCH".to_owned(), true);
+    let covers = |name: &str| {
+        let verdict = "[UNVERIFIED: range covers checksum field]".to_owned();
+        (name.to_owned(), verdict, false)
+    };
+    let overlaps = |name: &str| {
+        let verdict = "[UNVERIFIED: overlaps checksum field]".to_owned();
+        (name.to_owned(), verdict, false)
+    };
+
+    // (what, fields, verdicts on 16 zero bytes, rounds of repairs until the scan finds nothing)
+    let cases = [
+        (
+            "two checksums that cover each other",
+            vec![crc("A", 4, 4), crc("B", 0, 4)],
+            vec![checked("A"), covers("B")],
+            1,
+        ),
+        (
+            "a loop through three checksums",
+            vec![crc("A", 4, 4), crc("B", 8, 4), crc("C", 0, 4)],
+            vec![checked("A"), checked("B"), covers("C")],
+            2,
+        ),
+        (
+            "a loop closed by a checksum that is read last but comes first in the file",
+            vec![
+                peek(format!(
+                    "{{ name = \"Pad\", kind = \"u32\" }}, {}",
+                    crc("A", 0, 4)
+                )),
+                crc("B", 4, 4),
+            ],
+            vec![checked("A"), covers("B")],
+            1,
+        ),
+        (
+            "checksums that share bytes",
+            vec![
+                crc("A", 8, 4),
+                crc("B", 12, 4).replace("kind", "offset = 2, kind"),
+            ],
+            vec![checked("A"), overlaps("B")],
+            1,
+        ),
+        (
+            "checksums at the same offset over different ranges",
+            vec![peek(crc("A", 4, 4)), crc("B", 4, 8)],
+            vec![checked("A"), overlaps("B")],
+            1,
+        ),
+        (
+            "checksums at the same offset in different byte orders",
+            vec![
+                peek(crc("A", 4, 4).replace("kind", "endian = \"big\", kind")),
+                crc("B", 4, 4),
+            ],
+            vec![checked("A"), overlaps("B")],
+            1,
+        ),
+        (
+            "the same checksum read twice",
+            vec![peek(crc("A", 4, 4)), crc("A", 4, 4)],
+            vec![checked("A"), checked("A")],
+            1,
+        ),
+        (
+            "nested checksums, outermost first",
+            vec![crc("Outer", 4, 12), crc("Mid", 8, 8), crc("Inner", 12, 4)],
+            vec![checked("Outer"), checked("Mid"), checked("Inner")],
+            3,
+        ),
+        (
+            "nested checksums, outermost last",
+            vec![
+                "{ name = \"Hdr\", kind = \"u32\" }".to_owned(),
+                crc("Inner", 0, 4),
+                crc("Mid", 0, 8),
+                crc("Outer", 0, 12),
+            ],
+            vec![checked("Inner"), checked("Mid"), checked("Outer")],
+            3,
+        ),
+        (
+            "a checksum over a header that holds the next checksum",
+            vec![crc("Start", 4, 8), crc("Next", 12, 4)],
+            vec![checked("Start"), checked("Next")],
+            2,
+        ),
+        (
+            "a checksum over no bytes, at an offset inside another checksum",
+            vec![
+                crc("Empty", 9, 0),
+                peek(crc("Next", 8, 4).replace("kind", "offset = 12, kind")),
+                "{ name = \"Pad\", kind = \"u32\" }".to_owned(),
+                crc("Start", 0, 4),
+            ],
+            vec![
+                ("Empty".to_owned(), "[OK]".to_owned(), false),
+                checked("Next"),
+                checked("Start"),
+            ],
+            2,
+        ),
+    ];
+    for (what, fields, verdicts, rounds) in cases {
+        let spec = SchemaSpec::from_toml(&format!(
+            "name = \"Loops\"\nid = \"loops\"\nendian = \"little\"\nfields = [\n{}\n]\n",
+            fields.join(",\n")
+        ))
+        .unwrap();
+        let mut data = vec![0u8; 16];
+        assert_eq!(checksum_verdicts(&spec, &data), verdicts, "{what}");
+        assert_eq!(rounds_of_repairs(&spec, &mut data), rounds, "{what}");
+        // Afterwards the checked fields match, and the others are still left unverified.
+        for (name, verdict, _) in checksum_verdicts(&spec, &data) {
+            assert!(
+                verdict == "[OK]" || verdict.starts_with("[UNVERIFIED: "),
+                "{what}: {name} {verdict}"
+            );
+        }
+    }
+
+    // A checksum in an array item and one in an array inside it, each covering the other: the
+    // integrity scan checks all items with one budget, so it finds loops across arrays too.
+    let spec = SchemaSpec::from_toml(
+        r#"
+name = "R4856"
+id = "r4856"
+endian = "big"
+fields = [
+  { name = "a2", kind = "array", count = 3, item_fields = [ { name = "v1", kind = "struct", fields = [ { name = "v4", kind = "u32", verify = { algo = "crc32", start = 5, len = 7 } } ] }, { name = "v5", kind = "u32" }, { name = "a7", kind = "array", count = 1, item_fields = [ { name = "v8", kind = "u32", enum_values = { "0x0" = "E0", "1" = "E1" }, verify = { algo = "crc32c", start = 1, len = 2 } } ] } ] }
+]
+"#,
+    )
+    .unwrap();
+    let mut data = vec![
+        0x01, 0x04, 0x04, 0x01, 0xA2, 0x02, 0xA8, 0x02, 0xD8, 0x02, 0x02, 0x01, 0x12, 0x00, 0x01,
+        0x03,
+    ];
+    let reg = SchemaRegistry::new();
+    let issues = scan_integrity_issues(&SliceSource::from(data.clone()), None, Some(&spec), &reg);
+    let found: Vec<_> = issues
+        .iter()
+        .map(|i| (i.label.as_str(), i.offset))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Schema: a2/Item #0/v1/v4", 0),
+            ("Schema: a2/Item #1/v1/v4", 12)
+        ]
+    );
+    assert_eq!(rounds_of_repairs(&spec, &mut data), 1);
+}
+
+#[test]
+fn checksums_over_everything_before_them_are_all_checked() {
+    // Each record's checksum covers the file up to it, and so every checksum before it: telling
+    // whether one closes a loop looks at each of those once, and all of them are checked.
+    let spec = SchemaSpec::from_toml(
+        r#"
+name = "Running"
+id = "running"
+endian = "little"
+[[fields]]
+name = "Blocks"
+kind = "array"
+count = 2
+item_fields = [ { name = "Recs", kind = "array", count = 1000, item_fields = [
+  { name = "Crc", kind = "u32", verify = { algo = "crc32", start = 0 } },
+] } ]
+"#,
+    )
+    .unwrap();
+    let source = SliceSource::from(vec![0u8; 2 * 1000 * 4]);
+    let issues = scan_integrity_issues(&source, None, Some(&spec), &SchemaRegistry::new());
+    // The first checksum covers no bytes, and the CRC-32 of none is the 0 stored there.
+    assert_eq!(issues.len(), 2 * 1000 - 1);
+    assert_eq!(
+        issues[1998].label,
+        "Schema: Blocks/Item #1/Recs/Item #999/Crc"
+    );
+    assert_eq!(issues[1998].detail, "0 [MISMATCH expected 0x9360C7E6]");
+}
+
 #[test]
 fn oversized_names_references_keys_and_labels_are_rejected() {
     let long = |len: usize| "n".repeat(len);
@@ -586,6 +824,55 @@ fn oversized_names_references_keys_and_labels_are_rejected() {
             ok,
         );
     }
+}
+
+#[test]
+fn length_errors_name_the_bitfield_at_fault() {
+    let error = |field: &str| {
+        SchemaSpec::from_toml(&format!(
+            "name = \"Caps\"\nid = \"caps\"\n[[fields]]\nname = \"B\"\nkind = \"u8\"\n{field}\n"
+        ))
+        .unwrap_err()
+        .to_string()
+    };
+    let key = format!("{}1", " ".repeat(256));
+    let label = "n".repeat(1025);
+    assert_eq!(
+        error(&format!(
+            "bits = [ {{ name = \"b\", offset = 0, width = 1, enum_values = {{ \"{key}\" = \"one\" }} }} ]"
+        )),
+        format!(
+            "invalid schema: bitfield 'b' in 'B' enum key '{}...' is longer than 256 bytes",
+            " ".repeat(32)
+        )
+    );
+    assert_eq!(
+        error(&format!(
+            "bits = [ {{ name = \"b\", offset = 0, width = 1, enum_values = {{ \"1\" = \"{label}\" }} }} ]"
+        )),
+        format!(
+            "invalid schema: bitfield 'b' in 'B' enum label '{}...' is longer than 1024 bytes",
+            "n".repeat(32)
+        )
+    );
+    // The field's own keys and labels, and its bitfields' names, still name the field.
+    assert_eq!(
+        error(&format!("enum_values = {{ \"1\" = \"{label}\" }}")),
+        format!(
+            "invalid schema: field 'B' enum label '{}...' is longer than 1024 bytes",
+            "n".repeat(32)
+        )
+    );
+    assert_eq!(
+        error(&format!(
+            "bits = [ {{ name = \"{}\", offset = 0, width = 1 }} ]",
+            "n".repeat(257)
+        )),
+        format!(
+            "invalid schema: field 'B' bitfield name '{}...' is longer than 256 bytes",
+            "n".repeat(32)
+        )
+    );
 }
 
 /// `(name, offset, length, summary)` of each top-level node of `data` parsed with `toml`, after
@@ -748,4 +1035,267 @@ format = "hex"
         .find(|n| n.name == "Blocks")
         .unwrap();
     assert_eq!(blocks.summary, "1 items (extent unknown)");
+}
+
+#[test]
+fn restore_cursor_arrays_leave_the_measure_pool_to_later_arrays() {
+    // The reviewer's peektable.toml: `Index` puts the cursor back after itself, and each of its
+    // 8,000 items peeks at the file header. Walking them all takes more field evaluations than
+    // one parse may spend measuring, which used to leave none for `Recs`, so the trailer after it
+    // was left out. Where `Index` ends only changes its own span.
+    let peek_table = r#"
+name = "PeekTable"
+id = "peektable"
+endian = "little"
+[[fields]]
+name = "Count"
+kind = "u16"
+[[fields]]
+name = "Index"
+kind = "array"
+count_from = "Count"
+restore_cursor = true
+item_fields = [
+  { name = "Len", kind = "u8" },
+  { name = "Peek", kind = "struct", restore_cursor = true, fields = [ { name = "Hdr", kind = "u16", offset = 0 } ] },
+  { name = "Data", kind = "bytes", len_from = "Len" },
+]
+[[fields]]
+name = "Recs"
+kind = "array"
+count = 2
+item_fields = [
+  { name = "Len", kind = "u8" },
+  { name = "Data", kind = "bytes", len_from = "Len" },
+]
+[[fields]]
+name = "Trailer"
+kind = "u32"
+format = "hex"
+"#;
+    let mut data = 8000u16.to_le_bytes().to_vec();
+    data.extend_from_slice(&[0, 0]);
+    data.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    data.resize(8008, 0);
+    assert_eq!(
+        top_level(peek_table, &data, "Recs"),
+        [
+            node("Count", 0, 2, "8000"),
+            node(
+                "Index",
+                2,
+                8006,
+                "8000 items (extent unknown: measure budget)"
+            ),
+            node("Recs", 2, 2, "2 items"),
+            node("Trailer", 4, 4, "0xDEADBEEF"),
+        ]
+    );
+
+    // Measuring the items around such an array does not walk it at all: each record here reads
+    // a 9,000-entry table at offset 0 and leaves it again, which used to use up the pool while
+    // measuring `Recs`.
+    let peek_records = r#"
+name = "PeekRecords"
+id = "peekrecords"
+[[fields]]
+name = "Count"
+kind = "u8"
+[[fields]]
+name = "Recs"
+kind = "array"
+count_from = "Count"
+item_fields = [
+  { name = "Len", kind = "u8" },
+  { name = "Data", kind = "bytes", len_from = "Len" },
+  { name = "Table", kind = "array", count = 9000, offset = 0, restore_cursor = true, item_fields = [
+    { name = "Entry", kind = "u8" },
+    { name = "Extra", kind = "bytes", len_from = "Unset" },
+  ] },
+]
+[[fields]]
+name = "Trailer"
+kind = "u32"
+format = "hex"
+"#;
+    let mut data = b"\x02\x02ab\x01c\xEF\xBE\xAD\xDE".to_vec();
+    data.resize(9000, 0);
+    assert_eq!(
+        top_level(peek_records, &data, "Recs"),
+        [
+            node("Count", 0, 1, "2"),
+            node("Recs", 1, 5, "2 items"),
+            node("Trailer", 6, 4, "0xDEADBEEF"),
+        ]
+    );
+}
+
+#[test]
+fn arrays_in_restore_cursor_structs_leave_the_measure_pool_to_later_arrays() {
+    // The reviewer's wrap.toml: `Index` has no restore_cursor of its own, but sits in a struct or
+    // switch that puts the cursor back, so where it ends only changes what is shown inside it.
+    // Walking its 9,000 items takes more field evaluations than one parse may spend measuring,
+    // which used to leave none for `Recs`, so the trailer after it was left out.
+    let wrap = |kind: &str, fields: &str| {
+        format!(
+            r#"
+name = "PeekWrap"
+id = "peekwrap"
+endian = "little"
+[[fields]]
+name = "Count"
+kind = "u16"
+[[fields]]
+name = "Wrap"
+kind = "{kind}"
+restore_cursor = true
+{fields} = [
+  {{ name = "Index", kind = "array", count_from = "Count", item_fields = [
+    {{ name = "Len", kind = "u8" }},
+    {{ name = "Data", kind = "bytes", len_from = "Len" }},
+  ] }},
+]
+[[fields]]
+name = "Recs"
+kind = "array"
+count = 2
+item_fields = [
+  {{ name = "Len", kind = "u8" }},
+  {{ name = "Data", kind = "bytes", len_from = "Len" }},
+]
+[[fields]]
+name = "Trailer"
+kind = "u32"
+format = "hex"
+"#
+        )
+    };
+    let mut data = 9000u16.to_le_bytes().to_vec();
+    data.extend_from_slice(&[0, 0]);
+    data.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    data.resize(9010, 0);
+    for (kind, fields, summary) in [
+        ("struct", "fields", "1 fields, 9008 B"),
+        (
+            "switch",
+            "switch_on = \"Count\"\ndefault",
+            "case 9000 (9008 B)",
+        ),
+    ] {
+        assert_eq!(
+            top_level(&wrap(kind, fields), &data, "Recs"),
+            [
+                node("Count", 0, 2, "9000"),
+                node("Wrap", 2, 9008, summary),
+                node("Recs", 2, 2, "2 items"),
+                node("Trailer", 4, 4, "0xDEADBEEF"),
+            ],
+            "{kind}"
+        );
+    }
+    // With fewer items it is measured as before: `Index` and `Recs` read the same two records.
+    let wrap = wrap("struct", "fields");
+    let mut data = 2u16.to_le_bytes().to_vec();
+    data.extend_from_slice(b"\x01a\x00\xEF\xBE\xAD\xDE");
+    assert_eq!(
+        top_level(&wrap, &data, "Recs"),
+        [
+            node("Count", 0, 2, "2"),
+            node("Wrap", 2, 3, "1 fields, 3 B"),
+            node("Recs", 2, 3, "2 items"),
+            node("Trailer", 5, 4, "0xDEADBEEF"),
+        ]
+    );
+    let spec = SchemaSpec::from_toml(&wrap).unwrap();
+    let doc =
+        ParsedDocument::parse_with_schema(&SliceSource::from(data), ParseLimits::default(), &spec);
+    let index = &doc.roots[1].children[0];
+    assert_eq!(
+        (index.offset, index.length, index.summary.as_str()),
+        (2, 3, "2 items")
+    );
+}
+
+#[test]
+fn bitfields_draw_on_a_node_budget_of_their_own() {
+    // The reviewer's bits64.toml, scaled down: 1,024 records of one u64 with 64 labelled
+    // bitfields. Bitfield nodes did not count against anything, so expanding the array built
+    // 1,024 x 66 nodes (and with four such fields per record and 1 KiB labels, one click built
+    // 267,265 nodes and 583 MiB).
+    let bits: Vec<String> = (0..64)
+        .map(|i| {
+            format!(
+                "{{ name = \"b{i}\", offset = {i}, width = 1, enum_values = {{ \"0\" = \"clear\", \"1\" = \"set\" }} }}"
+            )
+        })
+        .collect();
+    let spec = SchemaSpec::from_toml(&format!(
+        r#"
+name = "Bits"
+id = "bits"
+[[fields]]
+name = "Arr"
+kind = "array"
+count = 1024
+item_fields = [ {{ name = "v", kind = "u64", bits = [ {} ] }} ]
+"#,
+        bits.join(", ")
+    ))
+    .unwrap();
+    let src = SliceSource::from(vec![0x5A; 8 * 1024]);
+    let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+    let id = doc.roots[0].id;
+    assert!(doc.expand_node(&src, id));
+
+    // One expansion builds at most 16,384 bitfield nodes: those of the first 256 records. The
+    // other records are still shown, with their values, but without their bitfields.
+    let items = &doc.roots[0].children;
+    assert_eq!(items.len(), 1024);
+    for (idx, item) in items.iter().enumerate() {
+        let field = &item.children[0];
+        if idx < 256 {
+            assert_eq!(field.children.len(), 64);
+            assert_eq!(field.summary, "6510615555426900570");
+        } else {
+            assert!(field.children.is_empty());
+            assert_eq!(
+                field.summary,
+                "6510615555426900570 (bitfields not shown: budget)"
+            );
+        }
+    }
+    assert_eq!(doc.total_loaded_nodes(), 1 + 2 * 1024 + 256 * 64);
+    let first = &items[0].children[0].children;
+    assert_eq!(
+        (first[1].name.as_str(), first[1].summary.as_str()),
+        ("b1 [1]", "set (1)")
+    );
+
+    // The reviewer's regmap.toml: 301 registers of 16 bitfields each in one flat struct. Counting
+    // bitfields as field evaluations left out the last 60 registers; all of them are shown.
+    let bits: Vec<String> = (0..16)
+        .map(|i| format!("{{ name = \"b{i}\", offset = {}, width = 2 }}", 2 * i))
+        .collect();
+    let registers: Vec<String> = (0..301)
+        .map(|r| {
+            format!(
+                "[[fields]]\nname = \"R{r}\"\nkind = \"u32\"\nbits = [ {} ]\n",
+                bits.join(", ")
+            )
+        })
+        .collect();
+    let spec = SchemaSpec::from_toml(&format!(
+        "name = \"RegMap\"\nid = \"regmap\"\n{}",
+        registers.concat()
+    ))
+    .unwrap();
+    let src = SliceSource::from(vec![0xE4; 4 * 301]);
+    let doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+    assert_eq!(doc.roots.len(), 301);
+    assert_eq!(doc.roots[300].name, "R300");
+    assert_eq!(doc.roots[300].offset, 1200);
+    for register in &doc.roots {
+        assert_eq!(register.children.len(), 16);
+        assert_eq!(register.children[1].summary, "1");
+    }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
 use std::path::Path;
@@ -24,6 +24,12 @@ const MAX_VERIFY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VERIFY_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Field evaluations one evaluation may spend measuring variable-width arrays (see [`EvalBudget`]).
 const MAX_MEASURE_STEPS: usize = 4 * MAX_EVAL_STEPS;
+/// Bitfield nodes one evaluation may build (see [`EvalBudget`]): 16 for each of 1,024 fields, as
+/// many as one expansion shows side by side.
+const MAX_BITFIELD_NODES: usize = 4 * MAX_EVAL_STEPS;
+/// Checked `verify` fields one evaluation may look at to tell whether a checksum closes a loop
+/// (see [`CheckedSums`]).
+const MAX_CHECKED_SUM_VISITS: usize = 1 << 20;
 /// Largest schema file [`SchemaSpec::from_file`] reads; stays above the `.ksy` importer's output cap.
 const MAX_SCHEMA_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Largest total of the schema files one [`SchemaRegistry::load_dir`] or
@@ -37,7 +43,20 @@ const MAX_SCHEMA_DIR_BYTES: u64 = 2 * MAX_SCHEMA_FILE_BYTES;
 pub(crate) const MAX_NAME_BYTES: usize = 256;
 /// Longest `enum_values` label: labels are copied into the summary of every value they name.
 pub(crate) const MAX_LABEL_BYTES: usize = 1024;
-/// Most `bits` one field may declare: each one is a node of every evaluation of the field.
+/// Longest schema `name`, shown as the format of every file the schema matches. Room for a name
+/// made from any file name, as starter schemas are.
+pub(crate) const MAX_SCHEMA_NAME_BYTES: usize = 1024;
+/// Longest schema `id`, which is looked up and saved under as a file name.
+pub(crate) const MAX_SCHEMA_ID_BYTES: usize = 256;
+/// Longest `hex` text of a magic rule, room for its at most 256 bytes written as `0xFF, ` each.
+const MAX_MAGIC_HEX_BYTES: usize = 2048;
+/// Most `extensions` one schema may declare.
+pub(crate) const MAX_EXTENSIONS: usize = 32;
+/// Longest schema extension, without its leading dot: no file name is longer on common file
+/// systems, so a longer one could never match.
+pub(crate) const MAX_EXTENSION_BYTES: usize = 255;
+/// Most `bits` one field may declare: each one is a node of every evaluation of the field that
+/// shows its bitfields (see [`EvalBudget`]).
 const MAX_BITFIELDS: usize = 64;
 
 /// Errors produced when loading or validating declarative `.toml` format schemas.
@@ -46,9 +65,10 @@ pub enum SchemaError {
     /// Underlying filesystem error.
     #[error("schema I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// TOML syntax or deserialization error.
+    /// TOML syntax or deserialization error, rendered with the line and column it was found at.
+    /// It quotes at most 200 characters of the line, and of each end of a long message.
     #[error("schema TOML parse error: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(String),
     /// Semantic validation error (bad magic hex, invalid nesting, missing length).
     #[error("invalid schema: {0}")]
     Validation(String),
@@ -200,6 +220,9 @@ impl KeyIndex {
 }
 
 /// Facts about a [`FieldSpec`] that follow from the schema alone, worked out on first use.
+///
+/// A field holds them behind a pointer that is only allocated once the field is evaluated, so
+/// fields that never are (most of a large schema, in any one parse) cost no more than that pointer.
 #[derive(Debug, Clone, Default)]
 struct FieldLookups {
     enum_labels: KeyIndex,
@@ -281,13 +304,18 @@ pub struct FieldSpec {
     pub verify: Option<ChecksumVerifySpec>,
     /// Kept with the field so evaluating it costs the same however large the schema is.
     #[serde(skip)]
-    lookups: FieldLookups,
+    lookups: OnceLock<Box<FieldLookups>>,
 }
 
 impl FieldSpec {
+    /// This field's [`FieldLookups`], allocated on first use.
+    fn lookups(&self) -> &FieldLookups {
+        self.lookups.get_or_init(Box::default)
+    }
+
     /// The `enum_values` label for `val`.
     fn enum_label(&self, val: i128) -> Option<&str> {
-        self.lookups
+        self.lookups()
             .enum_labels
             .get(&self.enum_values, val)
             .map(String::as_str)
@@ -295,7 +323,10 @@ impl FieldSpec {
 
     /// The `cases` branch for `val`.
     fn case_branch(&self, val: i128) -> Option<&[FieldSpec]> {
-        self.lookups.cases.get(&self.cases, val).map(Vec::as_slice)
+        self.lookups()
+            .cases
+            .get(&self.cases, val)
+            .map(Vec::as_slice)
     }
 
     /// Bytes each item of this array spans wherever it is placed, if that does not depend on the
@@ -303,14 +334,14 @@ impl FieldSpec {
     /// tree still get their fixed width.
     fn item_width(&self) -> Option<u64> {
         *self
-            .lookups
+            .lookups()
             .item_width
             .get_or_init(|| fixed_fields_width(&self.item_fields, 1))
     }
 
     /// The variables this field sets and reads, hashed once.
     fn var_keys(&self) -> &FieldVarKeys {
-        self.lookups.var_keys.get_or_init(|| {
+        self.lookups().var_keys.get_or_init(|| {
             let key = |name: &Option<String>| name.as_deref().map(VarKey::new);
             let verify = self.verify.as_ref();
             FieldVarKeys {
@@ -336,7 +367,9 @@ where
 /// Declarative, non-Turing-complete binary format specification loaded from TOML.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SchemaSpec {
+    /// Display name, at most 1 KiB once trimmed.
     pub name: String,
+    /// Stable identifier, at most 256 bytes once trimmed.
     pub id: String,
     #[serde(default)]
     pub endian: SchemaEndian,
@@ -344,7 +377,8 @@ pub struct SchemaSpec {
     pub magic: Option<MagicRule>,
     #[serde(default)]
     pub magics: Vec<MagicRule>,
-    /// Optional fallback/scoped file extensions (e.g. `["sav", "pak"]`, case-insensitive).
+    /// Optional fallback/scoped file extensions (e.g. `["sav", "pak"]`, case-insensitive), at most
+    /// 32 of at most 255 bytes each.
     #[serde(default)]
     pub extensions: Vec<String>,
     /// When `true`, auto-detect tests this schema before built-in sniffers (e.g. for custom RIFF/ZIP containers).
@@ -357,7 +391,8 @@ pub struct SchemaSpec {
 impl SchemaSpec {
     /// Parses and validates a declarative TOML schema string.
     pub fn from_toml(toml_src: &str) -> Result<Self, SchemaError> {
-        let mut spec: SchemaSpec = toml::from_str(toml_src)?;
+        let mut spec: SchemaSpec = toml::from_str(toml_src)
+            .map_err(|err| SchemaError::Toml(toml_error_text(toml_src, &err)))?;
         spec.validate()?;
         Ok(spec)
     }
@@ -487,12 +522,14 @@ impl SchemaSpec {
                 "schema `name` must be non-empty".to_owned(),
             ));
         }
+        check_len("schema", "`name`", &self.name, MAX_SCHEMA_NAME_BYTES)?;
         self.id = self.id.trim().to_owned();
         if self.id.is_empty() {
             return Err(SchemaError::Validation(
                 "schema `id` must be non-empty".to_owned(),
             ));
         }
+        check_len("schema", "`id`", &self.id, MAX_SCHEMA_ID_BYTES)?;
 
         if let Some(m) = &mut self.magic {
             compile_magic(m)?;
@@ -501,6 +538,12 @@ impl SchemaSpec {
             compile_magic(m)?;
         }
 
+        if self.extensions.len() > MAX_EXTENSIONS {
+            return Err(SchemaError::Validation(format!(
+                "schema declares {} extensions (at most {MAX_EXTENSIONS})",
+                self.extensions.len()
+            )));
+        }
         for ext in &mut self.extensions {
             let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
             if normalized.is_empty()
@@ -510,9 +553,10 @@ impl SchemaSpec {
             {
                 return Err(SchemaError::Validation(format!(
                     "invalid schema extension '{}'",
-                    ext
+                    error_excerpt(ext)
                 )));
             }
+            check_len("schema", "extension", &normalized, MAX_EXTENSION_BYTES)?;
             *ext = normalized;
         }
 
@@ -573,27 +617,30 @@ fn check_static_verify_ranges(
     Ok(cursor)
 }
 
-/// Reads a schema file as UTF-8, refusing files larger than `cap` bytes without reading them in full.
-fn read_schema_file(path: &Path, cap: u64) -> Result<String, SchemaError> {
+fn schema_file_too_large(cap: u64) -> SchemaError {
+    SchemaError::Validation(format!(
+        "schema file exceeds the {} MiB size limit",
+        cap / (1024 * 1024)
+    ))
+}
+
+/// Reads the rest of `file` as UTF-8, or `None` if it holds more than `limit` bytes, reading at
+/// most `limit + 1` of them. Adds the bytes it read to `read`, whether or not it then fails.
+fn read_utf8_at_most(
+    file: std::fs::File,
+    limit: u64,
+    read: &mut u64,
+) -> Result<Option<String>, SchemaError> {
     use std::io::Read as _;
 
-    let too_large = || {
-        SchemaError::Validation(format!(
-            "schema file exceeds the {} MiB size limit",
-            cap / (1024 * 1024)
-        ))
-    };
-    let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() > cap {
-        return Err(too_large());
-    }
-    // `metadata` can under-report (pipes, files growing underneath us), so bound the read too.
     let mut bytes = Vec::new();
-    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(too_large());
+    let result = file.take(limit.saturating_add(1)).read_to_end(&mut bytes);
+    *read = read.saturating_add(bytes.len() as u64);
+    result?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
     }
-    String::from_utf8(bytes).map_err(|_| {
+    String::from_utf8(bytes).map(Some).map_err(|_| {
         SchemaError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "stream did not contain valid UTF-8",
@@ -601,9 +648,19 @@ fn read_schema_file(path: &Path, cap: u64) -> Result<String, SchemaError> {
     })
 }
 
+/// Reads a schema file as UTF-8, refusing files larger than `cap` bytes without reading them in full.
+fn read_schema_file(path: &Path, cap: u64) -> Result<String, SchemaError> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > cap {
+        return Err(schema_file_too_large(cap));
+    }
+    // `metadata` can under-report (pipes, files growing underneath us), so bound the read too.
+    read_utf8_at_most(file, cap, &mut 0)?.ok_or_else(|| schema_file_too_large(cap))
+}
+
 /// Reads one schema file of a directory load that may read `left` more bytes (of `total`), and takes
-/// the file's size from `left`. A file that does not fit is refused without reading it, unless it is
-/// too large for any load, which [`read_schema_file`] reports instead.
+/// the bytes it reads from `left`, whether or not the file then loads. A file that does not fit is
+/// refused without reading it.
 fn read_dir_schema_file(path: &Path, left: &mut u64, total: u64) -> Result<String, SchemaError> {
     let over_total = || {
         SchemaError::Validation(format!(
@@ -611,21 +668,34 @@ fn read_dir_schema_file(path: &Path, left: &mut u64, total: u64) -> Result<Strin
             total / (1024 * 1024)
         ))
     };
-    let size = std::fs::metadata(path)?.len();
-    if size <= MAX_SCHEMA_FILE_BYTES && size > *left {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_SCHEMA_FILE_BYTES {
+        return Err(schema_file_too_large(MAX_SCHEMA_FILE_BYTES));
+    }
+    if size > *left {
         return Err(over_total());
     }
-    let content = read_schema_file(path, MAX_SCHEMA_FILE_BYTES)?;
-    // The file can have grown since `metadata`: charge what was actually read.
-    *left = left
-        .checked_sub(content.len() as u64)
-        .ok_or_else(over_total)?;
-    Ok(content)
+    // The file can have grown since `metadata`, so the read stops just past what is left too.
+    let limit = (*left).min(MAX_SCHEMA_FILE_BYTES);
+    let mut read = 0;
+    let content = read_utf8_at_most(file, limit, &mut read);
+    *left = left.saturating_sub(read);
+    match content? {
+        Some(content) => Ok(content),
+        None if limit == MAX_SCHEMA_FILE_BYTES => Err(schema_file_too_large(limit)),
+        None => Err(over_total()),
+    }
 }
 
 fn compile_magic(rule: &mut MagicRule) -> Result<(), SchemaError> {
-    let bytes = parse_hex_pattern(&rule.hex)
-        .map_err(|e| SchemaError::Validation(format!("invalid magic hex '{}': {e}", rule.hex)))?;
+    check_len("magic", "`hex`", &rule.hex, MAX_MAGIC_HEX_BYTES)?;
+    let bytes = parse_hex_pattern(&rule.hex).map_err(|e| {
+        SchemaError::Validation(format!(
+            "invalid magic hex '{}': {e}",
+            error_excerpt(&rule.hex)
+        ))
+    })?;
     if bytes.len() > 256 {
         return Err(SchemaError::Validation(
             "magic pattern exceeds 256 bytes".to_owned(),
@@ -633,6 +703,86 @@ fn compile_magic(rule: &mut MagicRule) -> Result<(), SchemaError> {
     }
     rule.compiled = bytes;
     Ok(())
+}
+
+/// Most characters of the offending line a TOML parse error quotes, and of each end of its message.
+const MAX_ERROR_QUOTE_CHARS: usize = 200;
+
+/// Renders `err`, found in `src`, as `toml` does, except that it quotes at most
+/// [`MAX_ERROR_QUOTE_CHARS`] characters of the offending line, around the error, and of each end
+/// of a longer message, marking what it leaves out with `...`. However long the line or a value
+/// the message names, the text stays short, and keeps the line and column of the error.
+fn toml_error_text(src: &str, err: &toml::de::Error) -> String {
+    const MAX: usize = MAX_ERROR_QUOTE_CHARS;
+    let Some(span) = err.span() else {
+        return cut_middle(&err.to_string(), MAX);
+    };
+    let (line, column) = toml_position(src.as_bytes(), span.start);
+    let line_num = line + 1;
+    let content = src.split('\n').nth(line).unwrap_or("");
+    // Like `toml`, which allows the highlight to go one past the line.
+    let mut highlight = span
+        .end
+        .saturating_sub(span.start)
+        .min(content.len().saturating_sub(column));
+    let chars = content.chars().count();
+    let (quoted, caret) = if chars <= MAX {
+        (content.to_owned(), column)
+    } else {
+        let start = column.saturating_sub(MAX / 2).min(chars - MAX);
+        let end = start + MAX;
+        let mut quoted = if start > 0 {
+            "...".to_owned()
+        } else {
+            String::new()
+        };
+        quoted.extend(content.chars().skip(start).take(MAX));
+        if end < chars {
+            quoted.push_str("...");
+        }
+        highlight = highlight.min(end.saturating_sub(column));
+        (quoted, column - start + if start > 0 { 3 } else { 0 })
+    };
+    let gutter = " ".repeat(line_num.to_string().len() + 1);
+    format!(
+        "TOML parse error at line {line_num}, column {}\n{gutter}|\n{line_num} | {quoted}\n\
+         {gutter}|{}{}\n{}\n",
+        column + 1,
+        " ".repeat(caret + 1),
+        "^".repeat(highlight.max(1)),
+        cut_middle(err.message(), MAX)
+    )
+}
+
+/// The line and column (both counted from 0, the column in characters) of byte `index` of
+/// `input`, worked out as `toml` does for its errors.
+fn toml_position(input: &[u8], index: usize) -> (usize, usize) {
+    if input.is_empty() {
+        return (0, index);
+    }
+    let safe_index = index.min(input.len() - 1);
+    let column_offset = index - safe_index;
+    let line_start = input[..safe_index]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |nl| nl + 1);
+    let line = input[..line_start].iter().filter(|&&b| b == b'\n').count();
+    let column = std::str::from_utf8(&input[line_start..=safe_index])
+        .map(|s| s.chars().count() - 1)
+        .unwrap_or(safe_index - line_start);
+    (line, column + column_offset)
+}
+
+/// `s` if it has at most `2 * keep` characters, else its first and last `keep` characters with
+/// `...` between them.
+fn cut_middle(s: &str, keep: usize) -> String {
+    let chars = s.chars().count();
+    if chars <= 2 * keep {
+        return s.to_owned();
+    }
+    let head: String = s.chars().take(keep).collect();
+    let tail: String = s.chars().skip(chars - keep).collect();
+    format!("{head}...{tail}")
 }
 
 /// The first 32 characters of `s` (marked when cut short), for naming an over-long value in an error.
@@ -646,25 +796,25 @@ fn error_excerpt(s: &str) -> String {
     }
 }
 
-/// Rejects `value`, the `what` of field `field`, if it is longer than `max` bytes.
-fn check_len(field: &str, what: &str, value: &str, max: usize) -> Result<(), SchemaError> {
+/// Rejects `value`, the `what` of `owner` (such as `field 'A'`), if it is longer than `max` bytes.
+fn check_len(owner: &str, what: &str, value: &str, max: usize) -> Result<(), SchemaError> {
     if value.len() > max {
         return Err(SchemaError::Validation(format!(
-            "field '{field}' {what} '{}' is longer than {max} bytes",
+            "{owner} {what} '{}' is longer than {max} bytes",
             error_excerpt(value)
         )));
     }
     Ok(())
 }
 
-/// Checks the key and label lengths of an `enum_values` map of field `field`.
+/// Checks the key and label lengths of the `enum_values` map of `owner` (such as `field 'A'`).
 fn check_enum_lengths(
-    field: &str,
+    owner: &str,
     enum_values: &HashMap<String, String>,
 ) -> Result<(), SchemaError> {
     for (key, label) in enum_values {
-        check_len(field, "enum key", key, MAX_NAME_BYTES)?;
-        check_len(field, "enum label", label, MAX_LABEL_BYTES)?;
+        check_len(owner, "enum key", key, MAX_NAME_BYTES)?;
+        check_len(owner, "enum label", label, MAX_LABEL_BYTES)?;
     }
     Ok(())
 }
@@ -687,6 +837,7 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
             "field `name` must be non-empty".to_owned(),
         ));
     }
+    let owner = format!("field '{}'", field.name);
 
     let verify = field.verify.as_ref();
     let references = [
@@ -705,11 +856,11 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
     ];
     for (what, reference) in references {
         if let Some(reference) = reference {
-            check_len(&field.name, what, reference, MAX_NAME_BYTES)?;
+            check_len(&owner, what, reference, MAX_NAME_BYTES)?;
         }
     }
 
-    check_enum_lengths(&field.name, &field.enum_values)?;
+    check_enum_lengths(&owner, &field.enum_values)?;
     for key in field.enum_values.keys() {
         parse_key_i128(key).ok_or_else(|| {
             SchemaError::Validation(format!(
@@ -758,7 +909,7 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
                 )));
             }
             for (k, branch) in &field.cases {
-                check_len(&field.name, "case key", k, MAX_NAME_BYTES)?;
+                check_len(&owner, "case key", k, MAX_NAME_BYTES)?;
                 parse_key_i128(k).ok_or_else(|| {
                     SchemaError::Validation(format!(
                         "switch field '{}' has non-integer case key '{k}'",
@@ -797,8 +948,11 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
             )));
         }
         for bf in &field.bits {
-            check_len(&field.name, "bitfield name", &bf.name, MAX_NAME_BYTES)?;
-            check_enum_lengths(&field.name, &bf.enum_values)?;
+            check_len(&owner, "bitfield name", &bf.name, MAX_NAME_BYTES)?;
+            check_enum_lengths(
+                &format!("bitfield '{}' in '{}'", bf.name, field.name),
+                &bf.enum_values,
+            )?;
             if bf.name.trim().is_empty() {
                 return Err(SchemaError::Validation(format!(
                     "bitfield in '{}' must have a non-empty `name`",
@@ -1369,34 +1523,212 @@ impl VarScope {
 pub(crate) struct EvalBudget {
     /// Field evaluations left.
     pub(crate) steps: usize,
+    /// Bitfield nodes left to build. A field whose bitfields do not all fit is shown without them,
+    /// with a note, so however many bitfields fields declare, they cannot make an evaluation build
+    /// more than [`MAX_BITFIELD_NODES`] nodes, nor leave fields out.
+    pub(crate) bitfield_nodes: usize,
     /// Bytes `verify` checksums may still hash; past it they render `[UNVERIFIED: budget]`.
     pub(crate) verify_bytes: u64,
     /// Field evaluations left for walking variable-width arrays to find where they end. A separate
     /// pool, so measuring never starves the fields that are actually displayed.
     pub(crate) measure_steps: usize,
+    /// Like `measure_steps`, for arrays that put the cursor back afterwards (`restore_cursor`),
+    /// themselves or through a struct or switch around them. Where those end does not move the
+    /// cursor past the field that puts it back, so they draw on a pool of their own and cannot
+    /// leave the arrays after that field unmeasured.
+    pub(crate) restore_measure_steps: usize,
     /// Set while measuring: `steps` is then the measure pool, and fields only move the cursor and
     /// record their values (no nodes, labels or checksums).
     measuring: bool,
     /// Set while measuring once part of the walk cannot be done: where it ends is then unknown.
     measure_failure: Option<ExtentUnknown>,
-    /// While measuring: fields around the one being walked, inside the measured item, that put
-    /// the cursor back afterwards (`restore_cursor`). Where anything inside them ends cannot move
-    /// the end of the item, so backward jumps and arrays of unknown extent there do not fail the
-    /// walk.
+    /// Structs and switches around the field being evaluated that put the cursor back afterwards
+    /// (`restore_cursor`): in the evaluation shown, or while measuring, inside the measured item.
+    /// Where anything inside them ends does not move the cursor past them, so arrays there draw on
+    /// `restore_measure_steps`, and while measuring, backward jumps and arrays of unknown extent
+    /// there do not fail the walk.
     restoring: usize,
+    /// The `verify` fields checked so far.
+    checked_sums: CheckedSums,
 }
 
 impl Default for EvalBudget {
     fn default() -> Self {
         Self {
             steps: MAX_EVAL_STEPS,
+            bitfield_nodes: MAX_BITFIELD_NODES,
             verify_bytes: MAX_VERIFY_TOTAL_BYTES,
             measure_steps: MAX_MEASURE_STEPS,
+            restore_measure_steps: MAX_MEASURE_STEPS,
             measuring: false,
             measure_failure: None,
             restoring: 0,
+            checked_sums: CheckedSums::default(),
         }
     }
+}
+
+/// A `verify` field that was checked: where its u32 is and in which byte order, and the range its
+/// checksum covers and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckedSum {
+    position: u64,
+    little_endian: bool,
+    range: std::ops::Range<u64>,
+    algo: ChecksumAlgo,
+}
+
+/// Why a checksum is left unverified rather than closing a loop (see [`CheckedSums`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SumLoop {
+    /// It shares bytes with a checked field that is not the same check: repairing either can
+    /// change the other.
+    Overlaps,
+    /// Its range covers checked fields that, through the ranges of those they cover, cover it.
+    Covers,
+}
+
+/// The `verify` fields an evaluation has checked, to tell whether another one would depend on
+/// itself. A checked field depends on the checked fields in its range, as repairing them changes
+/// its checksum, and on those that share its bytes, as repairing them changes its value. Repairs
+/// of fields that depend on each other in a loop change what the others are checked against, so
+/// they never settle. The field that would close a loop is left unverified instead: checked
+/// fields then depend on each other only as nested checksums do, and repairs settle.
+#[derive(Debug, Default)]
+struct CheckedSums {
+    sums: Vec<CheckedSum>,
+    /// Index into `sums` of the field at each position. Checked fields never share bytes: one that
+    /// would is left unverified, unless it is the same check reached again (as through a field
+    /// that puts the cursor back), which is not recorded twice.
+    by_position: BTreeMap<u64, usize>,
+    /// The bytes the ranges of `sums` cover, as disjoint ranges `start -> end`. A field outside
+    /// them is in the range of no checked field, so checking it closes no loop.
+    covered: BTreeMap<u64, u64>,
+    /// For each of `sums`, the last `find_loop` query that reached it.
+    reached: Vec<u64>,
+    query: u64,
+    /// Checked fields looked at by all queries so far.
+    visits: usize,
+}
+
+impl CheckedSums {
+    /// Whether checking `sum` would close a loop of fields that depend on each other. `Err(())`
+    /// once the queries of this evaluation have looked at [`MAX_CHECKED_SUM_VISITS`] fields.
+    fn find_loop(&mut self, sum: &CheckedSum) -> Result<Option<SumLoop>, ()> {
+        let Self {
+            sums,
+            by_position,
+            covered,
+            reached,
+            query,
+            visits,
+        } = self;
+        *query += 1;
+        let mut visit = || {
+            *visits += 1;
+            if *visits > MAX_CHECKED_SUM_VISITS {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        // The checked fields whose u32s overlap `bytes`: those starting up to 3 bytes before it.
+        let overlapping = |bytes: &std::ops::Range<u64>| {
+            by_position
+                .range(bytes.start.saturating_sub(3)..bytes.end)
+                .map(|(_, &index)| index)
+        };
+
+        let field = sum.position..sum.position.saturating_add(4);
+        if let Some(index) = overlapping(&field).next() {
+            visit()?;
+            // A field that shares bytes with the same check has no others to share them with, and
+            // whether that check closes a loop was settled when it was recorded.
+            return Ok((sums[index] != *sum).then_some(SumLoop::Overlaps));
+        }
+        // The checked fields whose ranges cover the field, if any, are those a loop would go
+        // through. With none, there is no need to look for them: as for checksums that each cover
+        // the ones before them, or that cover no others.
+        let in_a_range = covered
+            .range(..field.end)
+            .next_back()
+            .is_some_and(|(_, &end)| end > field.start);
+        if !in_a_range {
+            return Ok(None);
+        }
+        // Look in the range of each field reached, from the range of `sum` on, for the fields it
+        // depends on in turn; only in bytes not looked in yet, so each is reached once.
+        let mut seen = BTreeMap::new();
+        let mut todo = vec![sum.range.clone()];
+        while let Some(bytes) = todo.pop() {
+            for unseen in add_unseen(&mut seen, bytes) {
+                for index in overlapping(&unseen) {
+                    visit()?;
+                    // A field that also overlaps bytes looked in before was reached then.
+                    if reached[index] == *query {
+                        continue;
+                    }
+                    reached[index] = *query;
+                    let range = &sums[index].range;
+                    if !range.is_empty() && range.start < field.end && field.start < range.end {
+                        return Ok(Some(SumLoop::Covers));
+                    }
+                    todo.push(range.clone());
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Records a checked field that [`Self::find_loop`] found closes no loop.
+    fn record(&mut self, sum: CheckedSum) {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.by_position.entry(sum.position)
+        {
+            entry.insert(self.sums.len());
+            add_unseen(&mut self.covered, sum.range.clone());
+            self.sums.push(sum);
+            self.reached.push(0);
+        }
+    }
+}
+
+/// Adds `bytes` to `seen`, disjoint ranges kept as `start -> end`, and returns the parts of it that
+/// were not in them yet.
+fn add_unseen(
+    seen: &mut BTreeMap<u64, u64>,
+    bytes: std::ops::Range<u64>,
+) -> Vec<std::ops::Range<u64>> {
+    let mut unseen = Vec::new();
+    let within_seen = seen
+        .range(..=bytes.start)
+        .next_back()
+        .is_some_and(|(_, &end)| end >= bytes.end);
+    if bytes.is_empty() || within_seen {
+        return unseen;
+    }
+    // The ranges that overlap or touch `bytes`, last first: as they are disjoint, their ends are
+    // in the same order as their starts.
+    let touching: Vec<(u64, u64)> = seen
+        .range(..=bytes.end)
+        .rev()
+        .take_while(|&(_, &end)| end >= bytes.start)
+        .map(|(&start, &end)| (start, end))
+        .collect();
+    let (mut merged, mut at) = (bytes.clone(), bytes.start);
+    for &(start, end) in touching.iter().rev() {
+        if at < start {
+            unseen.push(at..start);
+        }
+        at = at.max(end);
+        merged = merged.start.min(start)..merged.end.max(end);
+        seen.remove(&start);
+    }
+    if at < bytes.end {
+        unseen.push(at..bytes.end);
+    }
+    seen.insert(merged.start, merged.end);
+    unseen
 }
 
 /// Why a variable-width array's end could not be found. The array then claims the rest of the
@@ -1422,10 +1754,11 @@ impl ExtentUnknown {
 }
 
 impl EvalBudget {
-    /// Gives the next evaluation of a multi-expansion operation its own field evaluations, while
-    /// the verify and measure pools stay shared by the whole operation.
+    /// Gives the next evaluation of a multi-expansion operation its own field evaluations and
+    /// bitfield nodes, while the verify and measure pools stay shared by the whole operation.
     pub(crate) fn refill_steps(&mut self) {
         self.steps = MAX_EVAL_STEPS;
+        self.bitfield_nodes = MAX_BITFIELD_NODES;
     }
 }
 
@@ -1517,8 +1850,9 @@ pub(crate) fn expand_array(
 
 /// Byte length of a variable-width array, found by walking its items the way [`expand_array`]
 /// does, but over all `count` items and without building nodes, labels or checksums. Draws on
-/// `budget.measure_steps`; fails if that runs out before the end is known, or if the items cannot
-/// be walked one after another.
+/// `budget.measure_steps`, or on `budget.restore_measure_steps` for an array that puts the cursor
+/// back afterwards (`restore_cursor`) or sits in a struct or switch that does; fails if that runs
+/// out before the end is known, or if the items cannot be walked one after another.
 #[allow(clippy::too_many_arguments)]
 fn measure_array_len(
     source: &dyn ByteSource,
@@ -1526,6 +1860,7 @@ fn measure_array_len(
     default_endian: SchemaEndian,
     start: u64,
     count: u64,
+    restore_cursor: bool,
     base_vars: Option<&Arc<VarLayer>>,
     limits: &ParseLimits,
     depth: usize,
@@ -1551,13 +1886,21 @@ fn measure_array_len(
         budget.measure_failure = outer_failure;
         return extent;
     }
+    let pool_steps = if restore_cursor || budget.restoring > 0 {
+        &mut budget.restore_measure_steps
+    } else {
+        &mut budget.measure_steps
+    };
     let mut pool = EvalBudget {
-        steps: budget.measure_steps,
+        steps: *pool_steps,
+        bitfield_nodes: 0,
         verify_bytes: 0,
         measure_steps: 0,
+        restore_measure_steps: 0,
         measuring: true,
         measure_failure: None,
         restoring: 0,
+        checked_sums: CheckedSums::default(),
     };
     // Depth counts from the array itself: where it sits in the displayed tree does not change
     // where it ends, and a validated schema then never reaches the depth limit.
@@ -1572,7 +1915,7 @@ fn measure_array_len(
         0,
         &mut pool,
     );
-    budget.measure_steps = pool.steps;
+    *pool_steps = pool.steps;
     extent
 }
 
@@ -1976,6 +2319,9 @@ fn eval_fields(
                     node
                 })
             }
+            // Measuring: where an array that puts the cursor back ends cannot move the walk, and the
+            // variables its items set stay in their own scopes, so there is nothing to walk.
+            FieldKind::Array if budget.measuring && field.restore_cursor => None,
             FieldKind::Array => {
                 let count = if let Some(c) = field.count {
                     c
@@ -2005,6 +2351,7 @@ fn eval_fields(
                                 eff_endian,
                                 *cursor,
                                 count,
+                                field.restore_cursor,
                                 scope.as_ref(),
                                 limits,
                                 depth,
@@ -2013,12 +2360,13 @@ fn eval_fields(
                                 Ok(len) => len,
                                 Err(reason) => {
                                     // While measuring, the walk this array is part of fails too,
-                                    // unless the cursor is put back after the array or a field
-                                    // around it, so that where the array ends does not matter
-                                    // there. Out of budget, that walk cannot go on either way.
+                                    // unless the cursor is put back after a field around the
+                                    // array, so that where the array ends does not matter there.
+                                    // (Arrays that put it back themselves are not walked then.)
+                                    // Out of budget, that walk cannot go on either way.
                                     if budget.measuring
                                         && (reason == ExtentUnknown::Budget
-                                            || (budget.restoring == 0 && !field.restore_cursor))
+                                            || budget.restoring == 0)
                                     {
                                         budget.measure_failure.get_or_insert(reason);
                                     }
@@ -2182,12 +2530,38 @@ where
                     formatted.push_str(" [UNVERIFIED: budget]");
                     None
                 } else {
-                    budget.verify_bytes -= rl;
-                    let expected = compute_schema_checksum(source, rs, rl, verify.algo);
-                    if expected.is_none() {
-                        formatted.push_str(" [UNVERIFIED]");
+                    let sum = CheckedSum {
+                        position: field_offset,
+                        little_endian: eff_endian.is_le(),
+                        range: rs..rs + rl,
+                        algo: verify.algo,
+                    };
+                    match budget.checked_sums.find_loop(&sum) {
+                        // Repairing it would change what checked fields are checked against,
+                        // and repairing those would change it again.
+                        Ok(Some(SumLoop::Overlaps)) => {
+                            formatted.push_str(" [UNVERIFIED: overlaps checksum field]");
+                            None
+                        }
+                        Ok(Some(SumLoop::Covers)) => {
+                            formatted.push_str(" [UNVERIFIED: range covers checksum field]");
+                            None
+                        }
+                        Err(()) => {
+                            formatted.push_str(" [UNVERIFIED: budget]");
+                            None
+                        }
+                        Ok(None) => {
+                            budget.verify_bytes -= rl;
+                            let expected = compute_schema_checksum(source, rs, rl, verify.algo);
+                            if expected.is_none() {
+                                formatted.push_str(" [UNVERIFIED]");
+                            } else {
+                                budget.checked_sums.record(sum);
+                            }
+                            expected
+                        }
                     }
-                    expected
                 }
             }
             _ => {
@@ -2233,7 +2607,12 @@ where
         });
     }
 
-    if !field.bits.is_empty() {
+    if field.bits.len() > budget.bitfield_nodes {
+        // Each bitfield is a node of its own: past the evaluation's bitfield nodes, fields are
+        // still shown, but without them.
+        node.summary.push_str(" (bitfields not shown: budget)");
+    } else if !field.bits.is_empty() {
+        budget.bitfield_nodes -= field.bits.len();
         let raw_u64 = val as u64;
         for bf in &field.bits {
             let mask = if bf.width >= 64 {
@@ -2501,6 +2880,195 @@ mod tests {
         assert_eq!(SchemaRegistry::new().load_dir_within(&dir, all).unwrap(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_loads_count_files_that_are_read_but_not_text() {
+        let dir =
+            std::env::temp_dir().join(format!("nybble-schema-dir-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file that is not UTF-8 is only found to be so once it has been read, so it takes its
+        // size from the total like a file that loads; otherwise a directory of such files would be
+        // read in full however large it is.
+        let mut bad = vec![b'#'; 600];
+        bad.push(0xFF);
+        let good = "name = \"b\"\nid = \"b\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n";
+        std::fs::write(dir.join("a.toml"), &bad).unwrap();
+        std::fs::write(dir.join("b.toml"), good).unwrap();
+        let total = (bad.len() + good.len()) as u64;
+
+        let (loaded, errors) = SchemaRegistry::new().load_dir_lenient_within(&dir, total);
+        assert_eq!(loaded, 1, "{errors:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("a.toml") && errors[0].contains("valid UTF-8"));
+
+        let (loaded, errors) = SchemaRegistry::new().load_dir_lenient_within(&dir, total - 1);
+        assert_eq!(loaded, 0, "{errors:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("a.toml") && errors[0].contains("valid UTF-8"));
+        assert!(errors[1].contains("b.toml") && errors[1].contains("total size limit"));
+        let err = SchemaRegistry::new()
+            .load_dir_within(&dir, total)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("valid UTF-8"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksums_in_no_checked_range_need_no_loop_search() {
+        // 4,096 checksums that each cover the one before, so that each reaches all those before
+        // it. No checked range covers any of them, so none can close a loop, and none is looked
+        // through to find one.
+        let chain = |first: &str| {
+            let crcs: Vec<String> = (0..4)
+                .map(|i| {
+                    format!(
+                        "{{ name = \"C{i}\", kind = \"u32\", verify = {{ algo = \"crc32\", start_from = \"C{i}\", len = 4 }} }}"
+                    )
+                })
+                .collect();
+            SchemaSpec::from_toml(&format!(
+                "name = \"Chain\"\nid = \"chain\"\nendian = \"little\"\n{first}\n[[fields]]\nname = \"Recs\"\nkind = \"array\"\ncount = 1024\nitem_fields = [ {} ]\n",
+                crcs.join(", ")
+            ))
+            .unwrap()
+        };
+        // Data for the chain from offset `start` on: each field holds the offset of the one before.
+        let chain_data = |start: u32| -> Vec<u8> {
+            let offsets = (0..4096u32).map(|k| start + 4 * k);
+            offsets
+                .flat_map(|at| at.wrapping_sub(4).to_le_bytes())
+                .collect()
+        };
+        let expand = |spec: &SchemaSpec, data: Vec<u8>| {
+            let src = SliceSource::from(data);
+            let mut budget = EvalBudget::default();
+            let limits = ParseLimits::default();
+            let roots = parse_top(&src, spec, &mut IdGen::new(1), &limits, &mut budget);
+            budget.refill_steps();
+            let items = expand_root_array(&src, &roots, "Recs", &mut budget);
+            let mut verdicts = BTreeMap::new();
+            for field in items.iter().flat_map(|item| &item.children) {
+                let at = field.summary.find(" [").unwrap();
+                let verdict = field.summary[at + 1..].split(" expected").next().unwrap();
+                *verdicts.entry(verdict.to_owned()).or_insert(0) += 1;
+            }
+            (verdicts, budget.checked_sums.visits)
+        };
+        let counts = |pairs: &[(&str, usize)]| -> BTreeMap<String, usize> {
+            let pairs = pairs.iter().map(|&(verdict, n)| (verdict.to_owned(), n));
+            pairs.collect()
+        };
+
+        // The first field's range starts before the file.
+        let (verdicts, visits) = expand(&chain(""), chain_data(0));
+        assert_eq!(
+            verdicts,
+            counts(&[("[MISMATCH", 4095), ("[UNVERIFIED]", 1)])
+        );
+        assert_eq!(visits, 0);
+
+        // Under a checksum over all of them, each is looked through, which the visit budget
+        // bounds: past it, those that reach a checked field are left unverified, and every other
+        // one (whose field before it was left unverified) is still checked.
+        let first = "[[fields]]\nname = \"All\"\nkind = \"u32\"\nverify = { algo = \"crc32\", start = 4, len = 16384 }";
+        let mut data = vec![0; 4];
+        data.extend_from_slice(&chain_data(4));
+        let (verdicts, visits) = expand(&chain(first), data);
+        assert_eq!(
+            verdicts,
+            counts(&[
+                ("[MISMATCH", 2771),
+                ("[UNVERIFIED: budget]", 1324),
+                ("[UNVERIFIED: range covers checksum field]", 1),
+            ])
+        );
+        assert_eq!(visits, MAX_CHECKED_SUM_VISITS + 1324);
+    }
+
+    #[test]
+    fn loop_checks_look_in_each_byte_once_and_within_a_budget() {
+        let mut seen = BTreeMap::new();
+        let mut unseen = |bytes| {
+            let parts = add_unseen(&mut seen, bytes).into_iter();
+            parts.map(|part| (part.start, part.end)).collect::<Vec<_>>()
+        };
+        assert_eq!(unseen(10..20), [(10, 20)]);
+        assert_eq!(unseen(12..18), []);
+        assert_eq!(unseen(30..40), [(30, 40)]);
+        assert_eq!(unseen(5..45), [(5, 10), (20, 30), (40, 45)]);
+        assert_eq!(unseen(45..50), [(45, 50)]);
+        assert_eq!(unseen(60..60), []);
+        assert_eq!(unseen(55..58), [(55, 58)]);
+        assert_eq!(unseen(0..56), [(0, 5), (50, 55)]);
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [(0, 58)]);
+
+        let sum = |position, range| CheckedSum {
+            position,
+            little_endian: true,
+            range,
+            algo: ChecksumAlgo::Crc32,
+        };
+        let mut sums = CheckedSums::default();
+        sums.record(sum(0, 8..12));
+        assert_eq!(sums.find_loop(&sum(8, 0..4)), Ok(Some(SumLoop::Covers)));
+        assert_eq!(sums.find_loop(&sum(8, 20..24)), Ok(None));
+        sums.record(sum(8, 20..24));
+        assert_eq!(sums.find_loop(&sum(20, 1..2)), Ok(Some(SumLoop::Covers)));
+        assert_eq!(sums.find_loop(&sum(0, 8..12)), Ok(None));
+        sums.record(sum(0, 8..12));
+        assert_eq!(sums.sums.len(), 2);
+        assert_eq!(sums.find_loop(&sum(0, 8..16)), Ok(Some(SumLoop::Overlaps)));
+        assert_eq!(
+            sums.find_loop(&sum(11, 30..34)),
+            Ok(Some(SumLoop::Overlaps))
+        );
+        assert_eq!(sums.find_loop(&sum(12, 30..34)), Ok(None));
+
+        // A checksum in the range of no checked field closes no loop, whatever its range holds,
+        // and is found to without a look at any checked field.
+        let visits = sums.visits;
+        assert_eq!(sums.find_loop(&sum(16, 0..64)), Ok(None));
+        assert_eq!(sums.visits, visits);
+
+        // Once the queries have looked at as many checked fields as they may, a checksum in the
+        // range of one and whose range holds one is left unverified; others need no look.
+        sums.visits = MAX_CHECKED_SUM_VISITS;
+        assert_eq!(sums.find_loop(&sum(20, 0..4)), Err(()));
+        assert_eq!(sums.find_loop(&sum(20, 40..44)), Ok(None));
+        assert_eq!(sums.find_loop(&sum(16, 0..4)), Ok(None));
+
+        // An empty range covers nothing: it closes no loop and puts no field in a range.
+        let mut sums = CheckedSums::default();
+        sums.record(sum(0, 9..9));
+        sums.record(sum(16, 8..12));
+        assert_eq!(sums.find_loop(&sum(8, 0..8)), Ok(None));
+        assert_eq!(sums.covered.iter().collect::<Vec<_>>(), [(&8, &12)]);
+    }
+
+    #[test]
+    fn fields_allocate_their_lookups_only_when_evaluated() {
+        // A loaded schema keeps every field for as long as it is registered, and a large one has
+        // far more fields than one parse evaluates. What a field works out when evaluated lives
+        // behind a pointer, so a field costs about 500 bytes until then (792 when it was inline).
+        let size = std::mem::size_of::<FieldSpec>();
+        assert!(size <= 512, "FieldSpec is {size} bytes");
+
+        let spec = SchemaSpec::from_toml(
+            "name = \"Lazy\"\nid = \"lazy\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n\
+             [[fields]]\nname = \"Past\"\nkind = \"u8\"\noffset = 64\n",
+        )
+        .unwrap();
+        assert!(spec.fields.iter().all(|f| f.lookups.get().is_none()));
+        // `Past` lies beyond the end of the data, so only `A` is evaluated.
+        let src = SliceSource::from(vec![7u8; 4]);
+        let doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+        assert_eq!(doc.roots.len(), 1);
+        assert!(spec.fields[0].lookups.get().is_some());
+        assert!(spec.fields[1].lookups.get().is_none());
     }
 
     #[test]
@@ -2845,10 +3413,11 @@ item_fields = [
         }
         data.extend_from_slice(b"\x03\x01a\x01b\x01c\xEE\xEE");
         let src = SliceSource::from(data);
-        let expand = |measure_steps| {
+        let expand = |measure_steps, restore_measure_steps| {
             let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
             let mut budget = EvalBudget {
                 measure_steps,
+                restore_measure_steps,
                 ..EvalBudget::default()
             };
             doc.expand_to_depth_with_budget(&src, 3, 8192, &mut budget);
@@ -2862,6 +3431,7 @@ item_fields = [
                 extents("Chunks/*/Records"),
                 extents("Chunks/*/Records/*/Tags"),
                 budget.measure_steps,
+                budget.restore_measure_steps,
             )
         };
         let known = |len, count| (len, format!("{count} items"));
@@ -2871,24 +3441,39 @@ item_fields = [
                 format!("{count} items (extent unknown: measure budget)"),
             )
         };
+        const MAX: usize = MAX_MEASURE_STEPS;
 
-        // Measuring a record takes eight field evaluations: the record is 7 bytes, its tags 6.
+        // `Records` puts the cursor back, so measuring one takes eight field evaluations from the
+        // pool for such arrays: the record is 7 bytes. Measuring its tags once it is shown takes
+        // six from the other pool: they are 6 bytes.
         assert_eq!(
-            expand(MAX_MEASURE_STEPS),
+            expand(MAX, MAX),
             (
                 vec![known(7, 1); 4],
                 vec![known(6, 3); 4],
-                MAX_MEASURE_STEPS - 4 * 8 - 4 * 6
+                MAX - 4 * 6,
+                MAX - 4 * 8
             )
         );
-        // Twenty evaluations measure two records for the whole call; everything measured later,
-        // in the other expansions too, claims the rest of the file (9 and 8 bytes) instead.
+        // Twenty evaluations measure two records, or three tag arrays, for the whole call; arrays
+        // measured later, in the other expansions too, claim the rest of the file (9 and 8 bytes)
+        // instead. Running out of one pool leaves what the other measures alone.
         assert_eq!(
-            expand(20),
+            expand(MAX, 20),
             (
                 vec![known(7, 1), known(7, 1), unknown(9, 1), unknown(9, 1)],
-                vec![unknown(8, 3); 4],
+                vec![known(6, 3); 4],
+                MAX - 4 * 6,
                 0
+            )
+        );
+        assert_eq!(
+            expand(20, MAX),
+            (
+                vec![known(7, 1); 4],
+                vec![known(6, 3), known(6, 3), known(6, 3), unknown(8, 3)],
+                0,
+                MAX - 4 * 8
             )
         );
     }
@@ -2989,7 +3574,8 @@ kind = "u8"
         assert_eq!(shown_budget.verify_bytes, MAX_VERIFY_TOTAL_BYTES - 2);
 
         // Measuring ends in the same place with the same variables, but builds no nodes and
-        // hashes nothing. Its 18 steps are the 14 fields above plus the 4 fields of `Var`'s items.
+        // hashes nothing. Showing the fields takes 14 steps and builds `Op`'s bitfield; measuring
+        // takes 18, the 14 fields plus the 4 fields of `Var`'s items.
         let (walked, walked_end, walked_values, walked_budget) = eval(true);
         assert!(walked.is_empty());
         assert_eq!(walked_end, shown_end);
@@ -2997,6 +3583,8 @@ kind = "u8"
         assert_eq!(walked_budget.verify_bytes, MAX_VERIFY_TOTAL_BYTES);
         assert_eq!(shown_budget.steps, MAX_EVAL_STEPS - 14);
         assert_eq!(walked_budget.steps, MAX_EVAL_STEPS - 18);
+        assert_eq!(shown_budget.bitfield_nodes, MAX_BITFIELD_NODES - 1);
+        assert_eq!(walked_budget.bitfield_nodes, MAX_BITFIELD_NODES);
     }
 
     #[test]

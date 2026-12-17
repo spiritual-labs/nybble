@@ -401,21 +401,123 @@ fn scan_wav_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
         return;
     }
     let stored = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    let expected = (file_len - 8) as u32;
+    let covers_file = (file_len - 8) as u32;
     let riff_end = 8 + u64::from(stored);
     // `riff_size == 0` marks streamed / unknown-length WAV capture headers. A RIFF chunk that ends
     // before EOF may be followed by trailing data rather than have a stale size.
-    if stored != 0
-        && stored != expected
-        && (riff_end > file_len || riff_size_is_stale(source, riff_end))
+    if stored == 0
+        || stored == covers_file
+        || (riff_end <= file_len && !riff_size_is_stale(source, riff_end))
     {
-        out.push(IntegrityIssue {
-            label: "WAV RIFF Chunk Size".to_owned(),
-            detail: format!("{stored} B (0x{stored:08X}) -> {expected} B (0x{expected:08X})"),
-            offset: 4,
-            current_bytes: stored.to_le_bytes().to_vec(),
-            expected_bytes: expected.to_le_bytes().to_vec(),
+        return;
+    }
+    // A stale size is repaired to cover the chunks, which is the whole file unless trailing data
+    // follows them: repairing must not pull a tag appended to the file into the RIFF chunk.
+    let expected =
+        wav_chunks_end_before_trailer(source, riff_end).map_or(covers_file, |end| (end - 8) as u32);
+    if expected == stored {
+        return;
+    }
+    out.push(IntegrityIssue {
+        label: "WAV RIFF Chunk Size".to_owned(),
+        detail: format!("{stored} B (0x{stored:08X}) -> {expected} B (0x{expected:08X})"),
+        offset: 4,
+        current_bytes: stored.to_le_bytes().to_vec(),
+        expected_bytes: expected.to_le_bytes().to_vec(),
+    });
+}
+
+/// IDs of the WAVE sub-chunks that writers commonly put in, or append after, the RIFF chunk.
+const WAV_CHUNK_IDS: [&[u8; 4]; 18] = [
+    b"data", b"fmt ", b"fact", b"LIST", b"cue ", b"plst", b"smpl", b"inst", b"bext", b"iXML",
+    b"axml", b"cart", b"id3 ", b"ID3 ", b"JUNK", b"junk", b"PAD ", b"PEAK",
+];
+
+fn is_wav_chunk_id(id: &[u8]) -> bool {
+    WAV_CHUNK_IDS.iter().any(|known| id == &known[..])
+}
+
+/// Where the chunks of a WAVE file end if trailing data, such as a 128-byte ID3v1 tag, follows
+/// them. Walking the chunks from offset 12 stops at the first bytes that are not a chunk: an ID3
+/// tag, an ID that is not four printable ASCII characters, or a chunk that does not fit in the file.
+/// `None` if the RIFF chunk should cover the whole file instead: the chunks reach EOF, hold no audio
+/// (a non-empty `data` chunk; an unfinalized header followed by its audio), end in a known WAVE
+/// chunk cut short by EOF (a truncated file), or are more than [`MAX_WAV_CHUNKS_SCAN`].
+///
+/// Readers skip the byte after an odd-sized chunk, its pad byte, whatever its value, so the walk
+/// does too, unless the writer evidently left it out: the walk goes on better without it (see
+/// [`wav_walk_resumes_at`]). Where it goes on as well either way, the stored RIFF size decides:
+/// ending right after the chunk, it means the pad byte was left out.
+fn wav_chunks_end_before_trailer(source: &dyn ByteSource, riff_end: u64) -> Option<u64> {
+    let file_len = source.len();
+    let mut cursor = 12u64;
+    let mut has_audio = false;
+    for _ in 0..MAX_WAV_CHUNKS_SCAN {
+        if cursor >= file_len {
+            return None;
+        }
+        let Some((id, size, end)) = wav_chunk_at(source, cursor) else {
+            let cut_short = read_bytes::<4>(source, cursor).is_some_and(|id| is_wav_chunk_id(&id));
+            return (has_audio && !cut_short).then_some(cursor);
+        };
+        has_audio |= &id == b"data" && size > 0;
+        cursor = end;
+        if size & 1 == 1 {
+            let (unpadded, padded) = (
+                wav_walk_resumes_at(source, end),
+                wav_walk_resumes_at(source, end + 1),
+            );
+            if padded > unpadded || (padded == unpadded && end != riff_end) {
+                cursor += 1;
+            }
+        }
+    }
+    None
+}
+
+/// The chunk at `offset` as [`wav_chunks_end_before_trailer`] walks it: its ID, size and end, if
+/// its ID is four printable ASCII characters, it is not an ID3v1 tag, and it fits in the file.
+fn wav_chunk_at(source: &dyn ByteSource, offset: u64) -> Option<([u8; 4], u64, u64)> {
+    if id3v1_tag_at(source, offset) {
+        return None;
+    }
+    let hdr = read_bytes::<8>(source, offset)?;
+    let id = [hdr[0], hdr[1], hdr[2], hdr[3]];
+    let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+    let end = offset + 8 + size;
+    (id.iter().all(|b| (0x20..=0x7E).contains(b)) && end <= source.len()).then_some((id, size, end))
+}
+
+/// `true` if a 128-byte ID3v1 tag that ends the file starts at `offset`.
+fn id3v1_tag_at(source: &dyn ByteSource, offset: u64) -> bool {
+    source.len().checked_sub(offset) == Some(128)
+        && read_bytes::<3>(source, offset) == Some(*b"TAG")
+}
+
+/// `true` if an ID3v2 tag that fits in the file starts at `offset`: "ID3", a major version of 2 to
+/// 4, and a tag size of four 7-bit bytes.
+fn id3v2_tag_at(source: &dyn ByteSource, offset: u64) -> bool {
+    read_bytes::<10>(source, offset).is_some_and(|hdr| {
+        let size = hdr[6..10].iter().try_fold(0u64, |size, &b| {
+            (b < 0x80).then_some(size << 7 | u64::from(b))
         });
+        &hdr[..3] == b"ID3"
+            && (2..=4).contains(&hdr[3])
+            && size.is_some_and(|size| offset + 10 + size <= source.len())
+    })
+}
+
+/// How well the walk of [`wav_chunks_end_before_trailer`] goes on at `offset`, to tell whether the
+/// byte at an odd-sized chunk's end is its pad byte or the start of what follows: 3 at EOF or at an
+/// ID3 tag, 2 at a known WAVE chunk, 1 at another chunk the walk accepts, 0 otherwise.
+fn wav_walk_resumes_at(source: &dyn ByteSource, offset: u64) -> u8 {
+    if offset == source.len() || id3v1_tag_at(source, offset) || id3v2_tag_at(source, offset) {
+        return 3;
+    }
+    match wav_chunk_at(source, offset) {
+        Some((id, _, _)) if is_wav_chunk_id(&id) => 2,
+        Some(_) => 1,
+        None => 0,
     }
 }
 
@@ -454,13 +556,9 @@ fn riff_size_is_stale(source: &dyn ByteSource, riff_end: u64) -> bool {
 
 /// `true` if a known WAVE sub-chunk that fits in the file starts at `offset`.
 fn starts_wav_chunk(source: &dyn ByteSource, offset: u64) -> bool {
-    const IDS: [&[u8; 4]; 18] = [
-        b"data", b"fmt ", b"fact", b"LIST", b"cue ", b"plst", b"smpl", b"inst", b"bext", b"iXML",
-        b"axml", b"cart", b"id3 ", b"ID3 ", b"JUNK", b"junk", b"PAD ", b"PEAK",
-    ];
     read_bytes::<8>(source, offset).is_some_and(|hdr| {
         let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
-        IDS.iter().any(|id| hdr[..4] == id[..]) && offset + 8 + size <= source.len()
+        is_wav_chunk_id(&hdr[..4]) && offset + 8 + size <= source.len()
     })
 }
 

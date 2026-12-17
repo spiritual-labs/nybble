@@ -6,7 +6,10 @@ use std::rc::Rc;
 
 use thiserror::Error;
 
-use crate::schema::{MAX_LABEL_BYTES, SchemaError, SchemaSpec};
+use crate::schema::{
+    MAX_EXTENSION_BYTES, MAX_EXTENSIONS, MAX_LABEL_BYTES, MAX_SCHEMA_ID_BYTES,
+    MAX_SCHEMA_NAME_BYTES, SchemaError, SchemaSpec,
+};
 
 const MAX_KSY_DEPTH: usize = 6;
 /// Deepest YAML nesting (block indentation plus `[`/`{` flow levels) the YAML subset parser accepts.
@@ -177,20 +180,40 @@ fn convert_ksy(ksy_src: &str, limits: KsyLimits) -> Result<ConvertedKsy, KsyErro
     };
 
     let meta = map_get(root_entries, "meta");
+    let mut warnings = Vec::new();
     let raw_id = meta
         .and_then(|m| map_get_str(m, "id"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("imported_ksy");
-    let id = normalize_id(raw_id);
-    let name = meta
+    let mut id = normalize_id(raw_id);
+    if id.len() > MAX_SCHEMA_ID_BYTES {
+        // `normalize_id` keeps only ASCII, so any length is a character boundary.
+        id.truncate(MAX_SCHEMA_ID_BYTES);
+        id.truncate(id.trim_end_matches('_').len());
+        warnings.push(format!(
+            "shortened `meta.id` to the schema limit of {MAX_SCHEMA_ID_BYTES} bytes"
+        ));
+    }
+    let name = match meta
         .and_then(|m| map_get_str(m, "title"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| humanize_ident(&id));
+    {
+        Some(title) if title.len() > MAX_SCHEMA_NAME_BYTES => {
+            let mut end = MAX_SCHEMA_NAME_BYTES;
+            while !title.is_char_boundary(end) {
+                end -= 1;
+            }
+            warnings.push(format!(
+                "shortened `meta.title` to the schema limit of {MAX_SCHEMA_NAME_BYTES} bytes"
+            ));
+            title[..end].trim_end().to_owned()
+        }
+        Some(title) => title.to_owned(),
+        None => humanize_ident(&id),
+    };
 
-    let mut warnings = Vec::new();
     let provenance = ksy_provenance(ksy_src, meta, &mut warnings);
     let endian = match meta.and_then(|m| match m {
         YamlValue::Map(entries) => map_get(entries, "endian"),
@@ -210,27 +233,37 @@ fn convert_ksy(ksy_src: &str, limits: KsyLimits) -> Result<ConvertedKsy, KsyErro
     let bit_endian_le = matches!(meta.and_then(|m| map_get_str(m, "bit-endian")), Some("le"));
 
     let mut extensions = Vec::new();
+    let mut extensions_dropped = 0usize;
+    let mut add_extension = |raw: &str| {
+        if let Some(clean) = normalize_ext(raw) {
+            if clean.len() <= MAX_EXTENSION_BYTES && extensions.len() < MAX_EXTENSIONS {
+                extensions.push(clean);
+            } else {
+                extensions_dropped += 1;
+            }
+        }
+    };
     if let Some(ext_val) = meta.and_then(|m| match m {
         YamlValue::Map(entries) => map_get(entries, "file-extension"),
         _ => None,
     }) {
         match ext_val {
-            YamlValue::Str(s) => {
-                if let Some(clean) = normalize_ext(s) {
-                    extensions.push(clean);
-                }
-            }
+            YamlValue::Str(s) => add_extension(s),
             YamlValue::Seq(items) => {
                 for item in items {
-                    if let Some(s) = item.as_scalar_string()
-                        && let Some(clean) = normalize_ext(&s)
-                    {
-                        extensions.push(clean);
+                    if let Some(s) = item.as_scalar_string() {
+                        add_extension(&s);
                     }
                 }
             }
             _ => {}
         }
+    }
+    if extensions_dropped > 0 {
+        warnings.push(format!(
+            "dropped {extensions_dropped} `meta.file-extension` value(s): a schema may declare at \
+             most {MAX_EXTENSIONS} extensions of at most {MAX_EXTENSION_BYTES} bytes each"
+        ));
     }
 
     if map_get(root_entries, "instances").is_some() {
