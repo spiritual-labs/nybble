@@ -524,11 +524,12 @@ impl AtomicFile {
 /// instead.
 ///
 /// A rename keeps a link's owner and links, so these checks cannot tell who gave a link its
-/// name: a link that passes them and is in a directory that another user can write (and that
-/// has no sticky bit) can be renamed by that user to the name of the output, or of a directory
-/// on the way to it, in any directory on the same filesystem that they can write, and is then
-/// followed. A link of root's to a file or directory under `/etc`, kept in a group-writable
-/// project share, thus lets any member of the group redirect root's outputs there.
+/// name: a link that passes them and is in a directory that another user can write and that
+/// either has no sticky bit or belongs to that user can be renamed by that user to the name of
+/// the output, or of a directory on the way to it, in any directory on the same filesystem that
+/// they can write, and is then followed. A link of root's to a file or directory under `/etc`,
+/// kept in a group-writable project share, thus lets any member of the group redirect root's
+/// outputs there.
 ///
 /// The links are checked before the output is written. A directory or link on the way that
 /// another user replaces with a link of theirs while the output is written (one who can write
@@ -716,9 +717,9 @@ fn check_output_dir(dir: &Path, links_left: &mut usize) -> std::io::Result<()> {
 /// user who created it), has no other hard links (see [`link_chain_is_owned`]), and is not in
 /// a world-writable directory without the sticky bit, where anyone can replace it. Its owner
 /// need not have given it its name, though: such a link in a directory that another user can
-/// write (and that has no sticky bit) can be renamed by them to the name of a directory on the
-/// way to an output, in any directory on the same filesystem that they can write, and is then
-/// trusted.
+/// write and that either has no sticky bit or belongs to that user can be renamed by them to the
+/// name of a directory on the way to an output, in any directory on the same filesystem that
+/// they can write, and is then trusted.
 #[cfg(unix)]
 fn untrusted_dir_link(
     base: &Path,

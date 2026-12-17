@@ -882,8 +882,9 @@ pub const MAX_WORKSPACE_BOOKMARKS: usize = 10_000;
 
 /// Takes the bookmarks of a workspace's tabs, at most [`MAX_WORKSPACE_BOOKMARKS`] in all: each tab,
 /// in the order the workspace lists them, keeps its bookmarks with the lowest offsets until that
-/// many are kept. Only bookmarks taken from the workspace file count: those of a tab that is not
-/// opened, or that shows the bookmarks stored for its file instead, are not taken.
+/// many are kept. Only bookmarks taken from the workspace file count: those of a tab whose file
+/// cannot be opened, or that shows the bookmarks stored for its file instead, are not taken; the
+/// entries kept without being opened take theirs after the opened tabs.
 #[derive(Debug)]
 pub struct WorkspaceBookmarkBudget {
     left: usize,

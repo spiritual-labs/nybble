@@ -387,12 +387,31 @@ fn parse_with_schema_resolution(
         if let Some(udir) = user_schema_dir
             && udir.is_dir()
         {
-            let _ = reg.load_dir_lenient(udir);
+            let (_, errors) = reg.load_dir_lenient(udir);
+            warn_user_schema_errors(&errors);
         }
         parse_registry_with_builtins(doc, limits, reg, SchemaOrigin::User)
     };
     parsed.expand_to_depth(doc, depth, max_nodes);
     Ok((parsed, matched))
+}
+
+/// Prints the load errors of the user schema folder to standard error, once per run, as `diff`
+/// reads the folder for each of its files. Without them, a schema that fails to load, or that is
+/// past the folder's 16 MiB total, would be skipped without a word.
+fn warn_user_schema_errors(errors: &[String]) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if errors.is_empty() {
+        return;
+    }
+    WARNED.call_once(|| {
+        for err in errors {
+            eprintln!(
+                "warning: user schema not loaded: {}",
+                display_escape_multiline(err)
+            );
+        }
+    });
 }
 
 fn parse_document_with_optional_schema(
@@ -2301,7 +2320,8 @@ fn display_escape(text: &str) -> Cow<'_, str> {
 
 /// `text` as a Markdown code span. The fence is one backtick longer than the longest run of
 /// backticks in `text`, so none of them can end the span early, and a space pads each side when
-/// `text` starts or ends with a backtick (CommonMark then removes one space from each side).
+/// `text` starts or ends with a backtick, or with a space and is not all spaces: CommonMark
+/// removes one space from each side of a span that starts and ends with one and is not all spaces.
 fn md_code(text: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
@@ -2310,7 +2330,8 @@ fn md_code(text: &str) -> String {
         longest = longest.max(run);
     }
     let fence = "`".repeat(longest + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    let at_an_end = |ch: char| text.starts_with(ch) || text.ends_with(ch);
+    let pad = if at_an_end('`') || (at_an_end(' ') && text.contains(|c| c != ' ')) {
         " "
     } else {
         ""
@@ -2319,9 +2340,20 @@ fn md_code(text: &str) -> String {
 }
 
 /// `text` for a cell of a Markdown table: `|` would end the cell, even inside a code span, so it
-/// is written as `\|`.
+/// is written as `\|`. Some readers (pandoc, marked) end the cell at a `|` after an even number
+/// of backslashes, so a backslash right before a `|` is written as `\u{5c}`, as
+/// [`display_escape`] writes the characters it escapes: each `|` then follows one backslash.
 fn md_table_cell(text: &str) -> String {
-    text.replace('|', "\\|")
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => out.push_str("\\u{5c}"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// [`display_escape`] for a path shown in text-mode output.
@@ -4095,22 +4127,27 @@ len = 16
         assert_eq!(json_unquote(&json[deltas_at..]).0, raw_section);
     }
 
-    /// The cells of a Markdown table row as GFM splits it: at each `|` not written as `\|`, which
-    /// then stands for a `|` in the cell.
+    /// The cells of a Markdown table row, with each `\|` in them read as `|`. GFM ends a cell at
+    /// each `|` without a backslash right before it, pandoc and marked at each `|` after an even
+    /// number of backslashes (none included): both must read the row the same.
     fn md_table_cells(row: &str) -> Vec<String> {
-        let mut cells = vec![String::new()];
-        let mut chars = row.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' if chars.peek() == Some(&'|') => {
-                    chars.next();
-                    cells.last_mut().unwrap().push('|');
+        let split = |ends_cell: fn(usize) -> bool| {
+            let mut cells = vec![String::new()];
+            let mut backslashes = 0;
+            for ch in row.chars() {
+                if ch == '|' && ends_cell(backslashes) {
+                    cells.push(String::new());
+                } else {
+                    cells.last_mut().unwrap().push(ch);
                 }
-                '|' => cells.push(String::new()),
-                _ => cells.last_mut().unwrap().push(ch),
+                backslashes = if ch == '\\' { backslashes + 1 } else { 0 };
             }
-        }
-        cells
+            let cells = cells.into_iter().map(|cell| cell.replace("\\|", "|"));
+            cells.collect::<Vec<_>>()
+        };
+        let gfm = split(|backslashes| backslashes == 0);
+        assert_eq!(split(|backslashes| backslashes % 2 == 0), gfm, "{row}");
+        gfm
     }
 
     /// The text of `md` if it is exactly one code span, as CommonMark reads it: the span ends at
@@ -4158,6 +4195,35 @@ len = 16
         assert_eq!(super::md_code("a``b"), "```a``b```");
         assert_eq!(super::md_code("`a"), "`` `a ``");
         assert_eq!(super::md_table_cell("`a|b`"), "`a\\|b`");
+    }
+
+    #[test]
+    fn markdown_code_spans_keep_spaces_at_their_ends() {
+        // CommonMark removes one space from each end of a span that starts and ends with one,
+        // unless it is all spaces.
+        for text in [" both ", "  two  ", "trail ", " lead", " `x` ", " ", "   "] {
+            let span = super::md_code(text);
+            assert_eq!(md_code_span_text(&span).as_deref(), Some(text), "{span:?}");
+        }
+        assert_eq!(super::md_code(" a "), "`  a  `");
+        assert_eq!(super::md_code("  "), "`  `");
+    }
+
+    #[test]
+    fn markdown_table_cells_hold_backslashes_before_pipes() {
+        // Each `|` follows exactly one backslash, so every reader keeps it in the cell; a
+        // backslash that was right before it is shown as `\u{5c}`.
+        for (text, shown) in [
+            ("`a|b`", "`a|b`"),
+            ("`a\\|b`", "`a\\u{5c}|b`"),
+            ("`a\\\\|b`", "`a\\\\u{5c}|b`"),
+            ("`|\\|\\\\`", "`|\\u{5c}|\\\\`"),
+            ("`C:\\dir\\x`", "`C:\\dir\\x`"),
+        ] {
+            let row = format!("| {} | 1 |", super::md_table_cell(text));
+            let cells = md_table_cells(&row);
+            assert_eq!(cells, ["", &format!(" {shown} "), " 1 ", ""], "{row}");
+        }
     }
 
     #[test]
@@ -4226,6 +4292,84 @@ len = 16
             }
         }
         assert!(strings >= 4 && sections >= 1, "{md}");
+    }
+
+    #[test]
+    fn diff_markdown_keeps_a_backslash_before_a_pipe_in_its_cell() {
+        // A `|` in a cell was written `\|` whatever came before it, so a name with a backslash
+        // before a `|` gave `\\|`, where pandoc and marked end the cell: the name split its row
+        // into more cells there.
+        const NAME: &str = "a\\| [click me](https://example.invalid/) \\\\| b";
+        let dir = tempdir().unwrap();
+        let left = dir.path().join("left.zip");
+        let right = dir.path().join("right.zip");
+        std::fs::write(&left, build_stored_zip(&[(NAME.as_bytes(), b"old")])).unwrap();
+        std::fs::write(&right, build_stored_zip(&[(NAME.as_bytes(), b"new")])).unwrap();
+        let mut out = Vec::new();
+        diff_to_writer_with_options(
+            &left,
+            &right,
+            "aligned",
+            None,
+            None,
+            false,
+            DiffCliOptions {
+                markdown: true,
+                attribute_sections: true,
+                ..DiffCliOptions::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let md = String::from_utf8(out).unwrap();
+
+        let row = md
+            .lines()
+            .find(|l| l.starts_with("| ") && l.contains("Compressed Data"))
+            .unwrap_or_else(|| panic!("no section row in {md}"));
+        let cells = md_table_cells(row);
+        assert_eq!(cells.len(), 4, "{row}");
+        // The backslash right before each `|` is shown as an escape, as other unsafe text is.
+        let section = format!("Central Directory/{NAME}/Compressed Data");
+        let shown = section.replace("\\|", "\\u{5c}|");
+        assert_eq!(md_code_span_text(&cells[1]), Some(shown), "{row}");
+        assert_eq!(cells[2], " 3 ", "{row}");
+    }
+
+    #[test]
+    fn diff_markdown_code_spans_keep_spaces_at_their_ends() {
+        // CommonMark removes one space from each end of a code span that starts and ends with a
+        // space, so strings such as " new one " were shown without them.
+        let dir = tempdir().unwrap();
+        let left = dir.path().join("left.bin");
+        let right = dir.path().join("right.bin");
+        std::fs::write(&left, b"\0 old one \0").unwrap();
+        std::fs::write(&right, b"\0 new one \0").unwrap();
+        let mut out = Vec::new();
+        diff_to_writer_with_options(
+            &left,
+            &right,
+            "aligned",
+            None,
+            None,
+            false,
+            DiffCliOptions {
+                markdown: true,
+                diff_strings: true,
+                min_string_len: 4,
+                ..DiffCliOptions::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let md = String::from_utf8(out).unwrap();
+        let entry = |sign: &str| {
+            let prefix = format!("- `{sign}` ");
+            let line = md.lines().find_map(|l| l.strip_prefix(prefix.as_str()));
+            md_code_span_text(line.unwrap_or_else(|| panic!("no {prefix:?} in {md}")))
+        };
+        assert_eq!(entry("+").as_deref(), Some(" new one "), "{md}");
+        assert_eq!(entry("-").as_deref(), Some(" old one "), "{md}");
     }
 
     #[test]

@@ -1932,7 +1932,7 @@ fn outputs_never_follow_a_link_another_user_could_have_placed() {
     for planted in [&link, &part_link] {
         symlink("../home/important.txt", planted).unwrap();
         if as_root {
-            // Placed by another user, as in the reported attack.
+            // Owned by another user, who placed it to redirect the output into the file.
             std::os::unix::fs::lchown(planted, Some(4321), Some(4321)).unwrap();
         }
     }
@@ -2429,6 +2429,33 @@ fn outputs_go_through_as_many_links_as_the_kernel_follows() {
             assert_too_many_links(&format!("{count} links"), result);
             assert!(dir_entries(&real).is_empty());
         }
+    }
+
+    // Nested links to directories and then a chain of three links to a file, as many links in
+    // all as the kernel follows in one path, and one more: each link is counted once, however
+    // many links come before it.
+    for count in [37, 38] {
+        let links = count + 3;
+        let (real, via) = nested_dir_links(&dir.path().join(format!("chain{count}")), count);
+        let file = real.join("target.bin");
+        std::fs::write(&file, b"old").unwrap();
+        symlink("target.bin", real.join("h3")).unwrap();
+        symlink(format!("../real{count}/h3"), real.join("h2")).unwrap();
+        symlink("h2", real.join("h1")).unwrap();
+        let result = write(&via.join("h1"));
+        if std::fs::metadata(via.join("h1")).is_ok() {
+            result.unwrap_or_else(|err| panic!("{links} links: {err}"));
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        } else {
+            assert_too_many_links(&format!("{links} links"), result);
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        }
+        assert!(
+            ["h1", "h2", "h3"]
+                .iter()
+                .all(|link| is_symlink(&real.join(link)))
+        );
+        assert_eq!(dir_entries(&real), ["h1", "h2", "h3", "target.bin"]);
     }
 
     // A loop of links, to a directory or to a file, is refused.

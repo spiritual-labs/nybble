@@ -1325,8 +1325,9 @@ impl NybbleApp {
                         (
                             d,
                             format!(
-                                "Failed to open {}: {err} (loaded demo buffer)",
-                                path.display()
+                                "Failed to open {}: {} (loaded demo buffer)",
+                                status_path_text(path),
+                                status_error_text(&err)
                             ),
                             false,
                         )
@@ -1356,6 +1357,9 @@ impl NybbleApp {
         }
 
         let mut tabs_after = Vec::new();
+        // The first of these files that fails to open is named, later ones are counted: a long
+        // command line can name many paths.
+        let mut failed = 0usize;
         for extra_path in cfg.files.iter().skip(1) {
             match open_regular_file(extra_path, initial_ro, page_cache_bytes, max_undo_steps) {
                 Ok(extra_doc) => {
@@ -1374,13 +1378,20 @@ impl NybbleApp {
                     }
                     tabs_after.push(snap);
                 }
+                Err(_) if failed > 0 => failed += 1,
                 Err(err) => {
+                    failed = 1;
                     status_message = format!(
-                        "{status_message} | Failed to open {}: {err}",
-                        extra_path.display()
+                        "{status_message} | Failed to open {}: {}",
+                        status_path_text(extra_path),
+                        status_error_text(&err)
                     );
                 }
             }
+        }
+        if failed > 1 {
+            let more = failed - 1;
+            status_message = format!("{status_message} | {more} more file(s) failed to open");
         }
         if let Some(dir) = &cfg.config_dir
             && (opened_cleanly || !tabs_after.is_empty())
@@ -1397,7 +1408,10 @@ impl NybbleApp {
             None => (0, None),
         };
         if let Some(err) = boot_offset_err {
-            status_message = format!("{status_message} | Offset error: {err}");
+            status_message = format!(
+                "{status_message} | Offset error: {}",
+                status_error_text(&err)
+            );
         }
 
         let watch_mode = cfg.watch && doc.path().is_some();
@@ -2015,7 +2029,7 @@ impl NybbleApp {
                         return self.refresh_selection_stats();
                     }
                     Err(e) => {
-                        self.status_message = format!("Go-To error: {e}");
+                        self.status_message = format!("Go-To error: {}", status_error_text(&e));
                     }
                 }
                 Task::none()
@@ -3252,10 +3266,11 @@ impl NybbleApp {
                 self.bookmark_input.clear();
                 self.recompute_grid_layout();
                 self.refresh_grid();
+                let shown = truncate_chars(&label, MAX_STATUS_LABEL_CHARS);
                 self.status_message = if bm_len > 1 {
-                    format!("Bookmarked 0x{bm_off:X} ({bm_len} B): {label}")
+                    format!("Bookmarked 0x{bm_off:X} ({bm_len} B): {shown}")
                 } else {
-                    format!("Bookmarked 0x{bm_off:X}: {label}")
+                    format!("Bookmarked 0x{bm_off:X}: {shown}")
                 };
                 Task::none()
             }
@@ -3361,7 +3376,8 @@ impl NybbleApp {
                         self.status_message = format!("Virtual base address set to 0x{va:X}");
                     }
                     Err(e) => {
-                        self.status_message = format!("Base address error: {e}");
+                        self.status_message =
+                            format!("Base address error: {}", status_error_text(&e));
                     }
                 }
                 Task::none()
@@ -3546,7 +3562,8 @@ impl NybbleApp {
                         return Task::none();
                     }
                     Err(err) => {
-                        self.status_message = format!("Chunk size error: {err}");
+                        self.status_message =
+                            format!("Chunk size error: {}", status_error_text(&err));
                         return Task::none();
                     }
                 }
@@ -3568,7 +3585,8 @@ impl NybbleApp {
                         return Task::none();
                     }
                     Err(err) => {
-                        self.status_message = format!("Chunk size error: {err}");
+                        self.status_message =
+                            format!("Chunk size error: {}", status_error_text(&err));
                         return Task::none();
                     }
                 };
@@ -6827,11 +6845,16 @@ impl NybbleApp {
         }
 
         if !self.schema_load_errors.is_empty() {
+            // The errors are about files in the user schema folder, named above.
+            let user_dir = self.config_dir.as_deref().map(user_schemas_dir);
             let err_summary = self
                 .schema_load_errors
                 .iter()
                 .take(2)
-                .map(|e| truncate_chars(e, 86))
+                .map(|e| match &user_dir {
+                    Some(dir) => error_text_within(&without_schema_folder(e, dir), 86),
+                    None => error_text_within(e, 86),
+                })
                 .collect::<Vec<_>>()
                 .join(" | ");
             card_col = card_col.push(
@@ -10606,7 +10629,8 @@ impl NybbleApp {
             ActivePane::Hex => match parse_smart_paste(&raw_text) {
                 Ok((b, _kind)) => b,
                 Err(err) => {
-                    self.status_message = format!("Paste error: {err}");
+                    // The error can quote a whole line of the pasted text.
+                    self.status_message = format!("Paste error: {}", status_error_text(&err));
                     return Task::none();
                 }
             },
@@ -11425,7 +11449,9 @@ impl NybbleApp {
                 let (loaded, errs) = self.schema_registry.load_dir_lenient_with_paths(&user_dir);
                 loaded_total += loaded.len();
                 error_total += errs.len();
-                first_error = errs.first().cloned();
+                first_error = errs
+                    .first()
+                    .map(|err| without_schema_folder(err, &user_dir).to_owned());
                 self.installed_schemas = InstalledSchemaEntry::catalog(loaded);
                 self.schema_load_errors = errs;
             }
@@ -11437,7 +11463,9 @@ impl NybbleApp {
             loaded_total += loaded;
             error_total += errs.len();
             if first_error.is_none() {
-                first_error = errs.into_iter().next();
+                first_error = errs
+                    .first()
+                    .map(|err| without_schema_folder(err, cli_dir).to_owned());
             }
         }
         if let Some(path) = &self.explicit_schema_path {
@@ -11449,7 +11477,7 @@ impl NybbleApp {
                 Err(err) => {
                     error_total += 1;
                     if first_error.is_none() {
-                        first_error = Some(format!("{}: {err}", path.display()));
+                        first_error = Some(format!("{}: {err}", status_file_name_text(path)));
                     }
                 }
             }
@@ -11469,7 +11497,7 @@ impl NybbleApp {
                     Err(err) => {
                         error_total += 1;
                         if first_error.is_none() {
-                            first_error = Some(format!("{}: {err}", path.display()));
+                            first_error = Some(format!("{}: {err}", status_file_name_text(path)));
                         }
                     }
                 }
@@ -11502,12 +11530,47 @@ impl NybbleApp {
         self.status_message = if let Some(err) = first_error {
             format!(
                 "Reloaded {loaded_total} schema(s) + {builtin_total} built-in ({error_total} error(s)): {}",
-                truncate_chars(&err, 96)
+                error_text_within(&err, 96)
             )
         } else {
             format!("Reloaded {loaded_total} schema(s) + {builtin_total} built-in")
         };
         self.spawn_parse_task()
+    }
+
+    /// After [`Self::reload_schemas`]: a note on why the schema in `dest`, a file just written to
+    /// the user schema folder, is not in effect, starting with ", but". The reload may have refused
+    /// the file (as when the folder's files are past their 16 MiB total), or a file that loads
+    /// after it may hold a schema with the same `id`, which then replaces it.
+    fn schema_file_not_in_effect(&self, dest: &Path) -> Option<String> {
+        // A file the reload registered did load, whatever the errors of other files say: one
+        // named `<dest>: x.toml` gives an error that starts like one for `dest`.
+        if let Some(at) = self.installed_schemas.iter().position(|e| e.path == dest) {
+            let id = &self.installed_schemas[at].id;
+            let later = self.installed_schemas[at + 1..]
+                .iter()
+                .find(|e| &e.id == id)?;
+            return Some(format!(
+                ", but {} holds a schema with the same id '{id}' and is used instead",
+                status_file_name_text(&later.path)
+            ));
+        }
+        let prefix = format!("{}: ", dest.display());
+        self.schema_load_errors
+            .iter()
+            .find_map(|err| err.strip_prefix(prefix.as_str()))
+            .map(|err| format!(", but it did not load: {}", status_error_text(&err)))
+    }
+
+    /// After [`Self::reload_schemas`]: its status message, as a note for the status message of
+    /// the change it was run for, when it reported errors (as for a schema that a new file put
+    /// past the folder's 16 MiB total).
+    fn reload_errors_note(&self) -> String {
+        if self.status_message.contains("error(s)") {
+            format!("; {}", self.status_message)
+        } else {
+            String::new()
+        }
     }
 
     fn install_schema_file(&mut self, src: &Path) -> Task<Message> {
@@ -11543,11 +11606,14 @@ impl NybbleApp {
             ""
         };
         let task = self.reload_schemas();
-        self.status_message = format!(
-            "Installed schema '{}' -> {} ({detect_note}){warn_suffix}",
-            spec.name,
-            dest.display()
-        );
+        let installed = format!("Installed schema '{}' -> {}", spec.name, dest.display());
+        self.status_message = match self.schema_file_not_in_effect(&dest) {
+            Some(note) => format!("{installed}{note}"),
+            None => format!(
+                "{installed} ({detect_note}){warn_suffix}{}",
+                self.reload_errors_note()
+            ),
+        };
         task
     }
 
@@ -11555,7 +11621,8 @@ impl NybbleApp {
         let report = match import_ksy_file(src) {
             Ok(r) => r,
             Err(err) => {
-                self.status_message = format!("Kaitai .ksy import failed: {err}");
+                self.status_message =
+                    format!("Kaitai .ksy import failed: {}", status_error_text(&err));
                 return Task::none();
             }
         };
@@ -11582,11 +11649,6 @@ impl NybbleApp {
         }
         self.last_ksy_warnings = report.warnings.clone();
         let task = self.reload_schemas();
-        let reload_note = if self.status_message.contains("error(s)") {
-            format!("; {}", self.status_message)
-        } else {
-            String::new()
-        };
         let warn_note = if let Some(first_w) = report.warnings.first() {
             if report.warnings.len() == 1 {
                 format!(" (note: {})", truncate_chars(first_w, 60))
@@ -11600,12 +11662,16 @@ impl NybbleApp {
         } else {
             String::new()
         };
-        self.status_message = format!(
-            "Imported .ksy '{}' ({} fields) -> {}{warn_note}{reload_note}",
+        let imported = format!(
+            "Imported .ksy '{}' ({} fields) -> {}",
             report.name,
             report.field_count,
             dest.display()
         );
+        self.status_message = match self.schema_file_not_in_effect(&dest) {
+            Some(note) => format!("{imported}{note}"),
+            None => format!("{imported}{warn_note}{}", self.reload_errors_note()),
+        };
         task
     }
 
@@ -11815,7 +11881,7 @@ impl NybbleApp {
             override_builtin,
         );
         if let Err(err) = SchemaSpec::from_toml(&toml_txt) {
-            self.status_message = format!("Starter schema error: {err}");
+            self.status_message = format!("Starter schema error: {}", status_error_text(&err));
             return Task::none();
         }
         let dest = user_dir.join(format!("{id}.toml"));
@@ -11825,10 +11891,17 @@ impl NybbleApp {
         }
         self.schema_create_name.clear();
         let task = self.reload_schemas();
-        self.status_message = format!(
-            "Created starter schema '{display_name}' -> {} (auto-detect enabled)",
+        let created = format!(
+            "Created starter schema '{display_name}' -> {}",
             dest.display()
         );
+        self.status_message = match self.schema_file_not_in_effect(&dest) {
+            Some(note) => format!("{created}{note}"),
+            None => format!(
+                "{created} (auto-detect enabled){}",
+                self.reload_errors_note()
+            ),
+        };
         task
     }
 
@@ -12760,7 +12833,12 @@ impl NybbleApp {
         let patched = match apply_patch(&snap, &raw, fmt) {
             Ok(out) => out,
             Err(e) => {
-                self.status_message = format!("Apply {} patch failed: {e}", fmt.display_name());
+                // The error can quote text of the patch file, such as a hunk span.
+                self.status_message = format!(
+                    "Apply {} patch failed: {}",
+                    fmt.display_name(),
+                    status_error_text(&e)
+                );
                 return Task::none();
             }
         };
@@ -13195,7 +13273,7 @@ impl NybbleApp {
         ) {
             Ok(s) => s,
             Err(err) => {
-                self.status_message = format!("Select start error: {err}");
+                self.status_message = format!("Select start error: {}", status_error_text(&err));
                 return Task::none();
             }
         };
@@ -13214,7 +13292,7 @@ impl NybbleApp {
                     return Task::none();
                 }
                 Err(err) => {
-                    self.status_message = format!("Select end error: {err}");
+                    self.status_message = format!("Select end error: {}", status_error_text(&err));
                     return Task::none();
                 }
             }
@@ -13226,7 +13304,8 @@ impl NybbleApp {
                     return Task::none();
                 }
                 Err(err) => {
-                    self.status_message = format!("Select length error: {err}");
+                    self.status_message =
+                        format!("Select length error: {}", status_error_text(&err));
                     return Task::none();
                 }
             };
@@ -14307,7 +14386,8 @@ impl NybbleApp {
     }
 
     /// For the status bar after a save over the workspace file at `path`: how many of the tabs it
-    /// lists are not among the files `open`, and so are dropped, naming the first of them. `None`
+    /// lists are not among the files `open`, and so are dropped, naming the first of them, or, when
+    /// none of those checked is dropped but some were not checked, how many of them may be. `None`
     /// when there are none, or no such file can be loaded.
     fn tabs_not_open_note(&self, path: &Path, open: &OpenFiles) -> Option<String> {
         ensure_workspace_file(path).ok()?;
@@ -14318,14 +14398,14 @@ impl NybbleApp {
         // and at most this many are resolved: tabs beyond that are left out, and the count is
         // then a lower bound.
         let mut lookups = MAX_WORKSPACE_TABS + MAX_UNOPENED_WORKSPACE_TABS;
-        let mut unchecked = false;
+        let mut unchecked = 0usize;
         let mut count = 0usize;
         let mut first = None;
         for tab in &ws.tabs {
             let tab_path = entries.resolve(&tab.path);
             if open.may_contain(&tab_path) {
                 if lookups == 0 {
-                    unchecked = true;
+                    unchecked += 1;
                     continue;
                 }
                 lookups -= 1;
@@ -14336,8 +14416,16 @@ impl NybbleApp {
             count += 1;
             first.get_or_insert(tab_path);
         }
-        let first = truncate_chars_from_left(&absolute_path(&first?).display().to_string(), 96);
-        let count = if unchecked {
+        let Some(first) = first else {
+            return (unchecked > 0).then(|| {
+                format!(
+                    " (may have dropped tab(s) it listed: {unchecked} with the name of an open \
+                     file were not checked)"
+                )
+            });
+        };
+        let first = truncate_chars_from_left(&absolute_path(&first).display().to_string(), 96);
+        let count = if unchecked > 0 {
             format!("at least {count}")
         } else {
             format!("the {count}")
@@ -15773,7 +15861,7 @@ fn ensure_regular_file(path: &Path) -> std::io::Result<()> {
 /// or is too large (see [`WorkspaceFile::check_size`]). Checked before asking to save changes.
 fn ensure_workspace_file(path: &Path) -> Result<(), String> {
     ensure_regular_file(path)
-        .map_err(|err| format!("failed to read workspace {}: {err}", path.display()))?;
+        .map_err(|err| format!("failed to read workspace {}: {err}", status_path_text(path)))?;
     WorkspaceFile::check_size(path)
 }
 
@@ -15794,6 +15882,33 @@ fn absolute_path(path: &Path) -> PathBuf {
 /// paths name the same file.
 fn file_identity(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path))
+}
+
+/// `path` for a status message: at most its last 96 characters, as a path given on the command
+/// line can be of any length.
+fn status_path_text(path: &Path) -> String {
+    truncate_chars_from_left(&path.display().to_string(), 96)
+}
+
+/// The name of the file at `path` for a status message, at most its last 96 characters, or the
+/// end of the whole path when it has no name (as `..` has not).
+fn status_file_name_text(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => truncate_chars_from_left(&name.to_string_lossy(), 96),
+        None => status_path_text(path),
+    }
+}
+
+/// `err`, an error from loading the schema folder `dir`, without the folder's part of the path of
+/// the file it is about: the error then starts with the file's name, which a cut that keeps the
+/// start of an error keeps (see [`error_text_within`]), where a long folder path would push it
+/// out. An error that does not start with the path of a file in `dir` is returned whole.
+fn without_schema_folder<'a>(err: &'a str, dir: &Path) -> &'a str {
+    // Each error names its file by `dir` joined with the file's name, so it starts with the text
+    // of `dir` joined with any name, without that name.
+    let joined = dir.join("x").display().to_string();
+    let folder = joined.strip_suffix('x').unwrap_or(&joined);
+    err.strip_prefix(folder).unwrap_or(err)
 }
 
 /// `s` cut to its last `max_chars` characters, after "...", when it is longer: for a path, whose
@@ -15817,13 +15932,55 @@ fn copy_format_error(fmt: CopyFormat, text: &str) -> Option<&str> {
     }
 }
 
-/// Most characters of an error's text that a status message quotes. A schema error can quote a
-/// whole line of the file it is about, and a line can be megabytes long.
+/// Most characters of an error's text that a status message quotes. An error can quote a whole
+/// line of the schema or patch file or of the pasted text it is about, and a line can be
+/// megabytes long, as can the text typed or pasted into a field that an error about it quotes.
 const MAX_STATUS_ERROR_CHARS: usize = 300;
 
-/// The text of `err` for a status message, cut to [`MAX_STATUS_ERROR_CHARS`] characters.
+/// Most characters of a bookmark label that a status message quotes: a label can be pasted text
+/// of any length.
+const MAX_STATUS_LABEL_CHARS: usize = 80;
+
+/// The text of `err` for a status message, at most [`MAX_STATUS_ERROR_CHARS`] characters. A
+/// longer text keeps its first line, which says what failed and where, and its last line, which
+/// says why, each cut in the middle when it is too long itself: the lines between them, such as
+/// the line of a schema that a TOML parse error quotes and the caret line under it, are left out.
 fn status_error_text(err: &impl std::fmt::Display) -> String {
-    truncate_chars(&err.to_string(), MAX_STATUS_ERROR_CHARS)
+    error_text_within(err, MAX_STATUS_ERROR_CHARS)
+}
+
+/// [`status_error_text`] with room for `max` characters, for the shorter error quotes of the
+/// schema reload message and the Schema Manager.
+fn error_text_within(err: &impl std::fmt::Display, max: usize) -> String {
+    const GAP: &str = " ... ";
+    let text = err.to_string();
+    if text.chars().count() <= max {
+        return text;
+    }
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    match (lines.next(), lines.next_back()) {
+        (Some(first), Some(last)) => {
+            let first = cut_middle(first, max / 2);
+            let last = cut_middle(last, max - GAP.len() - first.chars().count());
+            format!("{first}{GAP}{last}")
+        }
+        _ => cut_middle(&text, max),
+    }
+}
+
+/// `s` if it has at most `max_chars` characters, else its first and last characters with `...`
+/// between them, `max_chars` characters in all.
+fn cut_middle(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    let kept = max_chars.saturating_sub(3);
+    let head = kept / 2;
+    let mut out: String = s.chars().take(head).collect();
+    out.push_str("...");
+    out.extend(s.chars().skip(count - (kept - head)));
+    out
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -18324,10 +18481,13 @@ color = "signature"
     #[test]
     fn reload_schemas_reports_concrete_error_message() {
         let dir = tempdir().unwrap();
-        let cfg_dir = dir.path().join("cfg_err");
+        // A config folder with a long path, which the error's first line starts with: the message
+        // names the file and gives the reason all the same.
+        let cfg_dir = dir.path().join("c".repeat(100)).join("cfg_err");
         let schemas_dir = user_schemas_dir(&cfg_dir);
         std::fs::create_dir_all(&schemas_dir).unwrap();
-        std::fs::write(schemas_dir.join("broken.toml"), "not valid = toml [").unwrap();
+        let text = "not valid = toml [";
+        std::fs::write(schemas_dir.join("broken.toml"), text).unwrap();
 
         let (mut app, _) = NybbleApp::boot(LaunchConfig {
             bytes_per_row: Some(16),
@@ -18336,28 +18496,103 @@ color = "signature"
         });
 
         let _ = app.update(Message::ReloadSchemas);
-        assert!(app.status_message.contains("1 error(s)"));
-        assert!(app.status_message.contains("broken.toml"));
+        let shown = &app.status_message;
+        assert!(shown.contains("(1 error(s)): broken.toml: "), "{shown}");
+        assert!(shown.contains(&schema_error_reason(text)), "{shown}");
+        assert!(!shown.contains("ccc"), "{shown}");
+    }
+
+    #[test]
+    fn reload_schemas_names_a_schema_file_given_by_path_that_fails() {
+        let dir = tempdir().unwrap();
+        let long = dir.path().join("d".repeat(100));
+        std::fs::create_dir_all(&long).unwrap();
+        let path = long.join("mine.toml");
+        std::fs::write(&path, "name = \"Mine\"\nid = \"mine\"\n").unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            bytes_per_row: Some(16),
+            schema: Some(path.clone()),
+            config_dir: Some(dir.path().join("cfg")),
+            ..LaunchConfig::default()
+        });
+        assert!(app.explicit_schema.is_some(), "{}", app.status_message);
+
+        let text = "not valid = toml [";
+        std::fs::write(&path, text).unwrap();
+        let _ = app.update(Message::ReloadSchemas);
+        let shown = &app.status_message;
+        assert!(shown.contains("(1 error(s)): mine.toml: "), "{shown}");
+        assert!(shown.contains(&schema_error_reason(text)), "{shown}");
+    }
+
+    /// The last line of the error that `text` fails to load as a schema with: for a TOML parse
+    /// error, the reason, which follows the line it quotes and the caret line under that.
+    fn schema_error_reason(text: &str) -> String {
+        let err = nybble_formats::SchemaSpec::from_toml(text)
+            .unwrap_err()
+            .to_string();
+        let reason = err.lines().rfind(|line| !line.trim().is_empty());
+        reason.unwrap_or_else(|| panic!("{err}")).to_owned()
+    }
+
+    #[test]
+    fn status_error_text_keeps_the_reason_of_a_long_error() {
+        // A parse error near the end of a line of 100 characters: the error quotes the line and
+        // puts a caret line under it, which took up the whole status message before the reason.
+        let text = format!("name = \"{}\" junk\n", "A".repeat(90));
+        let reason = schema_error_reason(&text);
+        let err = nybble_formats::SchemaSpec::from_toml(&text).unwrap_err();
+        assert!(err.to_string().chars().count() > super::MAX_STATUS_ERROR_CHARS);
+        let shown = super::status_error_text(&err);
+        assert!(
+            shown.chars().count() <= super::MAX_STATUS_ERROR_CHARS,
+            "{shown}"
+        );
+        assert!(
+            shown.starts_with("schema TOML parse error: TOML parse error at line 1, column "),
+            "{shown}"
+        );
+        assert!(shown.ends_with(&format!(" ... {reason}")), "{shown}");
+        assert!(!shown.contains('\n') && !shown.contains("AAAA"), "{shown}");
+
+        // Shorter errors are shown whole; a long line on its own keeps both of its ends.
+        let short = "invalid schema: magic pattern exceeds 256 bytes";
+        assert_eq!(super::status_error_text(&short), short);
+        let long = format!("expected a mapping, found {}!", "x".repeat(1_000));
+        let shown = super::status_error_text(&long);
+        assert_eq!(shown.chars().count(), super::MAX_STATUS_ERROR_CHARS);
+        assert!(
+            shown.starts_with("expected a mapping, found xxx"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("x...x") && shown.ends_with("xxx!"),
+            "{shown}"
+        );
     }
 
     #[test]
     fn schema_errors_in_the_status_bar_are_cut_short() {
         // A TOML parse error quotes the whole line it is on, so a schema with one long bad line
-        // put hundreds of kilobytes into the status bar, which is laid out on every frame.
+        // put hundreds of kilobytes into the status bar, which is laid out on every frame. Cut
+        // short, it still says why the schema did not load.
         let dir = tempdir().unwrap();
         let bad = dir.path().join("long_line.toml");
-        std::fs::write(&bad, format!("name = \"{}\" junk\n", "A".repeat(100_000))).unwrap();
+        let text = format!("name = \"{}\" junk\n", "A".repeat(100_000));
+        std::fs::write(&bad, &text).unwrap();
+        let reason = schema_error_reason(&text);
         let check = |status: &str, prefix: &str| {
             let at = status
                 .find(prefix)
                 .unwrap_or_else(|| panic!("no {prefix:?} in status"));
             let quoted = &status[at + prefix.len()..];
             assert!(
-                quoted.starts_with("schema TOML parse error"),
+                quoted.starts_with("schema TOML parse error: TOML parse error at line 1"),
                 "{quoted:.200}"
             );
             let chars = quoted.chars().count();
-            assert!(chars <= 303 && quoted.ends_with("..."), "{chars} chars");
+            assert!(chars <= super::MAX_STATUS_ERROR_CHARS, "{chars} chars");
+            assert!(quoted.ends_with(&format!(" ... {reason}")), "{quoted}");
         };
 
         let (mut app, _) = NybbleApp::boot(LaunchConfig {
@@ -18370,6 +18605,135 @@ color = "signature"
         check(&app.status_message, "Schema load failed: ");
         let _ = app.update(Message::InstallSchemaPicked(Some(bad)));
         check(&app.status_message, "Schema validation failed: ");
+
+        // A .ksy file that does not convert: its error quotes the line that is no `key: value`
+        // entry.
+        let ksy = dir.path().join("long_line.ksy");
+        let ksy_text = format!("meta:\n  id: long_line\n{}\n", "A".repeat(100_000));
+        std::fs::write(&ksy, ksy_text).unwrap();
+        let _ = app.update(Message::ImportKsyPicked(Some(ksy)));
+        let quoted = app
+            .status_message
+            .strip_prefix("Kaitai .ksy import failed: ")
+            .unwrap_or_else(|| panic!("{:.200}", app.status_message));
+        assert!(
+            quoted.starts_with("Kaitai YAML parse error: line 3: "),
+            "{quoted:.200}"
+        );
+        let chars = quoted.chars().count();
+        assert!(chars <= super::MAX_STATUS_ERROR_CHARS, "{chars} chars");
+    }
+
+    #[test]
+    fn status_messages_cut_long_typed_text() {
+        // A bookmark label, or the text in a field that an error about it quotes, can be pasted
+        // text megabytes long, and the status bar, laid out on every frame, quoted it whole.
+        let long = "é".repeat(100_000);
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            offset: Some(format!("0x{long}")),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        // An error keeps the start of the text it quotes, and its reason.
+        let check = |status: &str, prefix: &str| {
+            let at = status
+                .find(prefix)
+                .unwrap_or_else(|| panic!("no {prefix:?} in {status:.200}"));
+            let quoted = &status[at + prefix.len()..];
+            let chars = quoted.chars().count();
+            assert!(
+                chars <= super::MAX_STATUS_ERROR_CHARS,
+                "{prefix}: {chars} chars"
+            );
+            assert!(
+                quoted.starts_with("invalid ")
+                    && quoted.contains("éé...éé")
+                    && quoted.ends_with("': invalid digit found in string"),
+                "{prefix}{quoted}"
+            );
+        };
+        check(&app.status_message, " | Offset error: ");
+        let _ = app.update(Message::GoToInputChanged(format!("0x{long}")));
+        let _ = app.update(Message::SubmitGoTo);
+        check(&app.status_message, "Go-To error: ");
+        let _ = app.update(Message::BaseAddressInputChanged(format!("0x{long}")));
+        let _ = app.update(Message::ApplyBaseAddress);
+        check(&app.status_message, "Base address error: ");
+        let _ = app.update(Message::SplitChunkSizeChanged(long.clone()));
+        let _ = app.update(Message::RequestSplitFile);
+        check(&app.status_message, "Chunk size error: ");
+        let _ = app.update(Message::SelectStartInputChanged(long.clone()));
+        let _ = app.update(Message::SubmitSelectRange);
+        check(&app.status_message, "Select start error: ");
+        let _ = app.update(Message::SelectStartInputChanged("0".to_owned()));
+        let _ = app.update(Message::SelectLenInputChanged(long.clone()));
+        let _ = app.update(Message::SubmitSelectRange);
+        check(&app.status_message, "Select length error: ");
+        let _ = app.update(Message::ToggleSelectByEnd);
+        let _ = app.update(Message::SubmitSelectRange);
+        check(&app.status_message, "Select end error: ");
+
+        // A bookmark keeps its whole label; the status message quotes the start of it.
+        assert_eq!(app.cursor, 0);
+        let _ = app.update(Message::BookmarkInputChanged(long.clone()));
+        let _ = app.update(Message::AddBookmark);
+        assert_eq!(app.bookmarks.len(), 1);
+        assert_eq!(app.bookmarks[0].label, long);
+        let shown = "é".repeat(super::MAX_STATUS_LABEL_CHARS);
+        assert_eq!(app.status_message, format!("Bookmarked 0x0: {shown}..."));
+    }
+
+    #[test]
+    fn paste_and_patch_errors_in_the_status_bar_are_cut_short() {
+        // A paste error quotes a whole Intel HEX or S-Record line, and records pasted without
+        // their line breaks are one line; an error about a unified hex patch quotes a hunk span
+        // of the file. Each can be megabytes long, and the status bar quoted it whole.
+        let check = |status: &str, prefix: &str, start: &str, end: &str| {
+            let quoted = status
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("{status:.200}"));
+            let chars = quoted.chars().count();
+            assert!(
+                chars <= super::MAX_STATUS_ERROR_CHARS,
+                "{prefix}: {chars} chars"
+            );
+            assert!(
+                quoted.starts_with(start) && quoted.contains("...") && quoted.ends_with(end),
+                "{status}"
+            );
+        };
+        let mut app = test_app();
+        let before = app.doc.read_vec(0, app.doc.len() as usize).unwrap();
+
+        let _ = app.update(Message::ClipboardPaste(Some(
+            ":04000000DEADBEEFC4".repeat(50_000),
+        )));
+        check(
+            &app.status_message,
+            "Paste error: ",
+            "invalid hex pattern: invalid hex record body '04000000DEADBEEFC4:04000000",
+            "DEADBEEFC4'",
+        );
+        let srecord = format!("S107000012345678E4\nS1{}", "Z".repeat(1_000_000));
+        let _ = app.update(Message::ClipboardPaste(Some(srecord)));
+        check(
+            &app.status_message,
+            "Paste error: ",
+            "invalid hex pattern: invalid hex record body 'ZZZ",
+            "ZZZ'",
+        );
+
+        let dir = tempdir().unwrap();
+        let patch = dir.path().join("long_span.hexpatch");
+        std::fs::write(&patch, format!("@@ -{} +0,1 @@\n", "A".repeat(1_000_000))).unwrap();
+        let _ = app.update(Message::ImportPatchPicked(Some(patch)));
+        check(
+            &app.status_message,
+            "Apply Unified Hex patch failed: ",
+            "patch error: malformed hunk span 'AAA",
+            "AAA' at line 1",
+        );
+        assert_eq!(app.doc.read_vec(0, app.doc.len() as usize).unwrap(), before);
     }
 
     #[test]
@@ -18442,6 +18806,90 @@ color = "signature"
         let _ = app.update(Message::OpenSchemaManager);
         assert!(app.schema_manager_open);
         check(&app);
+    }
+
+    #[test]
+    fn adding_a_user_schema_says_when_the_folder_has_no_room_for_it() {
+        // The registry reads at most 16 MiB of schema files from the user schema folder, in
+        // file-name order. Installing, importing or creating a schema said it was added even when
+        // the reload after it refused the new file for that total, or refused a schema that the
+        // new file had taken the room of.
+        const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let schemas_dir = user_schemas_dir(&cfg_dir);
+        std::fs::create_dir_all(&schemas_dir).unwrap();
+        let schema = |id: &str| {
+            format!("name = \"{id}\"\nid = \"{id}\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n")
+        };
+        // Two schemas padded with a comment to the largest size a file may have fill the folder.
+        for id in ["a", "b"] {
+            let mut text = schema(id);
+            text.push('#');
+            text.push_str(&"x".repeat(MAX_FILE_BYTES - text.len() - 1));
+            text.push('\n');
+            std::fs::write(schemas_dir.join(format!("{id}.toml")), text).unwrap();
+        }
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir),
+            ..LaunchConfig::default()
+        });
+        let ids = |app: &NybbleApp| {
+            let ids = app.installed_schemas.iter().map(|e| e.id.clone());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app), ["a", "b"]);
+        let in_folder = |name: &str| schemas_dir.join(name).display().to_string();
+        let no_room = "but it did not load: invalid schema: schema files in one directory exceed \
+                       the 16 MiB total size limit";
+
+        // A file that comes after them is refused, however it was added.
+        let src = dir.path().join("c.toml");
+        std::fs::write(&src, schema("c")).unwrap();
+        let _ = app.update(Message::InstallSchemaPicked(Some(src)));
+        assert_eq!(
+            app.status_message,
+            format!("Installed schema 'c' -> {}, {no_room}", in_folder("c.toml"))
+        );
+        let ksy = dir.path().join("c.ksy");
+        std::fs::write(&ksy, "meta:\n  id: c_ksy\nseq:\n  - id: a\n    type: u1\n").unwrap();
+        let _ = app.update(Message::ImportKsyPicked(Some(ksy)));
+        assert_eq!(
+            app.status_message,
+            format!(
+                "Imported .ksy 'C Ksy' (1 fields) -> {}, {no_room}",
+                in_folder("c-ksy.toml")
+            )
+        );
+        let _ = app.update(Message::SchemaCreateNameChanged("C starter".to_owned()));
+        let _ = app.update(Message::CreateStarterSchemaFromFile);
+        assert_eq!(
+            app.status_message,
+            format!(
+                "Created starter schema 'C starter' -> {}, {no_room}",
+                in_folder("c-starter.toml")
+            )
+        );
+        assert_eq!(ids(&app), ["a", "b"]);
+
+        // One that comes between them is loaded, in the place of the one after it.
+        for added in ["c.toml", "c-ksy.toml", "c-starter.toml"] {
+            std::fs::remove_file(schemas_dir.join(added)).unwrap();
+        }
+        let src = dir.path().join("a0.toml");
+        std::fs::write(&src, schema("a0")).unwrap();
+        let _ = app.update(Message::InstallSchemaPicked(Some(src)));
+        assert_eq!(ids(&app), ["a", "a0"]);
+        let refused: Vec<_> = app.schema_load_errors.iter().map(String::as_str).collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with(&in_folder("b.toml")), "{refused:?}");
+        let installed = format!("Installed schema 'a0' -> {} (", in_folder("a0.toml"));
+        let status = &app.status_message;
+        assert!(status.starts_with(&installed), "{status}");
+        assert!(
+            status.contains("; Reloaded 2 schema(s) + ") && status.contains(" (1 error(s)): "),
+            "{status}"
+        );
     }
 
     #[test]
@@ -20948,6 +21396,155 @@ kind = "u32"
 
     #[cfg(unix)]
     #[test]
+    fn install_reports_a_schema_that_loaded_whatever_other_files_fail() {
+        // ':' may appear in a Unix file name, so another file's load error can start with the
+        // installed file's path and ": ", like an error about the installed file itself.
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let user_dir = user_schemas_dir(&cfg_dir);
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("c.toml: x.toml"), "not = = toml\n").unwrap();
+        let src = dir.path().join("src.toml");
+        let schema = "name = \"C\"\nid = \"c\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n";
+        std::fs::write(&src, schema).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::InstallSchemaPicked(Some(src)));
+        let ids: Vec<&str> = app
+            .installed_schemas
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c"], "{}", app.status_message);
+        assert!(
+            app.status_message.starts_with("Installed schema 'C'")
+                && !app.status_message.contains("did not load")
+                && app.status_message.contains("error(s)"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn install_says_when_a_later_file_with_the_same_id_is_used_instead() {
+        // The user folder loads in file-name order and a later schema with the same id replaces
+        // an earlier one, so `d.toml` holding id `c` wins over a newly installed `c.toml`.
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let user_dir = user_schemas_dir(&cfg_dir);
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let schema = |name: &str| {
+            format!("name = \"{name}\"\nid = \"c\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n")
+        };
+        std::fs::write(user_dir.join("d.toml"), schema("Old")).unwrap();
+        let src = dir.path().join("src.toml");
+        std::fs::write(&src, schema("New")).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::InstallSchemaPicked(Some(src)));
+        assert!(user_dir.join("c.toml").is_file(), "{}", app.status_message);
+        assert!(
+            app.status_message.starts_with("Installed schema 'New'")
+                && app.status_message.ends_with(
+                    ", but d.toml holds a schema with the same id 'c' and is used instead"
+                ),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn short_error_quotes_keep_the_reason_of_a_schema_load_error() {
+        let folder = std::path::Path::new("home")
+            .join("someone")
+            .join(".config")
+            .join("nybble");
+        let folder = user_schemas_dir(&folder);
+        let err = format!(
+            "{}: schema TOML parse error: TOML parse error at line 1, column 13\n  |\n1 | not valid = toml [\n  |             ^\nkey with no value, expected `=`\n",
+            folder.join("broken.toml").display()
+        );
+        for max in [86, 96] {
+            let shown = super::error_text_within(&super::without_schema_folder(&err, &folder), max);
+            assert!(shown.chars().count() <= max, "{shown}");
+            assert!(shown.starts_with("broken.toml: schema "), "{shown}");
+            assert!(
+                shown.ends_with(" ... key with no value, expected `=`"),
+                "{shown}"
+            );
+        }
+        assert_eq!(super::error_text_within(&"short", 86), "short");
+
+        // Errors that are not about a file in the folder are kept whole: one about the folder
+        // itself, and one about a file elsewhere.
+        let about_folder = format!("{}: Permission denied (os error 13)", folder.display());
+        assert_eq!(
+            super::without_schema_folder(&about_folder, &folder),
+            about_folder
+        );
+        let elsewhere = format!(
+            "{}: bad",
+            std::path::Path::new("other").join("x.toml").display()
+        );
+        assert_eq!(super::without_schema_folder(&elsewhere, &folder), elsewhere);
+        // A folder given with a separator at its end names its files the same way.
+        let with_separator =
+            std::path::PathBuf::from(format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR));
+        assert!(super::without_schema_folder(&err, &with_separator).starts_with("broken.toml: "));
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_read_is_named_by_the_end_of_its_path() {
+        let dir = tempdir().unwrap();
+        let long = dir
+            .path()
+            .join(format!("{}.nybble-workspace.toml", "w".repeat(5000)));
+        let (mut app, _) = NybbleApp::boot(LaunchConfig::default());
+        let (loaded, _) = app.load_workspace_now(&long);
+        assert!(!loaded);
+        let status = &app.status_message;
+        assert!(status.contains("failed to read workspace ..."), "{status}");
+        assert!(status.contains("w.nybble-workspace.toml: "), "{status}");
+        assert!(status.chars().count() < 600, "{status}");
+    }
+
+    #[test]
+    fn boot_cuts_long_paths_of_files_that_fail_to_open_and_counts_later_ones() {
+        let dir = tempdir().unwrap();
+        let long = dir.path().join(format!("{}.bin", "n".repeat(200)));
+        let missing = |i: usize| dir.path().join(format!("missing-{i}.bin"));
+        let (launched, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![
+                long.clone(),
+                long.clone(),
+                missing(1),
+                missing(2),
+                missing(3),
+            ],
+            ..LaunchConfig::default()
+        });
+        let status = &launched.status_message;
+        assert!(
+            launched.doc.path().is_none(),
+            "demo buffer instead: {status}"
+        );
+        assert!(status.starts_with("Failed to open ..."), "{status}");
+        assert!(status.contains("nnnn.bin: "), "{status}");
+        assert!(!status.contains(&"n".repeat(100)), "{status}");
+        assert_eq!(status.matches("Failed to open").count(), 2, "{status}");
+        assert!(
+            status.ends_with(" | 3 more file(s) failed to open"),
+            "{status}"
+        );
+        assert!(status.chars().count() < 1000, "{status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn patch_import_reads_a_pipe_only_up_to_the_patch_size_limit() {
         use std::io::Write as _;
 
@@ -22735,6 +23332,15 @@ kind = "u32"
             )
         );
 
+        // Every tab it resolved on disk is open, but those beyond that may not be: it says how
+        // many were left out.
+        let lookups = super::MAX_WORKSPACE_TABS + super::MAX_UNOPENED_WORKSPACE_TABS;
+        assert_eq!(
+            save_over("{path=\"./a.bin\"},\n".repeat(lookups + 36)),
+            " (may have dropped tab(s) it listed: 36 with the name of an open file were not \
+             checked)"
+        );
+
         // Saved over the workspace it loaded, none of the tabs it kept unopened being left: here
         // each names a file open in a tab.
         let mut raw = String::from("tabs = [\n");
@@ -23159,6 +23765,95 @@ kind = "u32"
             "{}",
             app.status_message
         );
+    }
+
+    #[test]
+    fn tabs_a_workspace_keeps_unopened_take_bookmarks_after_the_opened_ones() {
+        use super::MAX_WORKSPACE_TABS;
+        use crate::config::{MAX_WORKSPACE_BOOKMARKS, WorkspaceFile};
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        for i in 0..MAX_WORKSPACE_TABS {
+            std::fs::write(bundle.join(format!("f{i}.bin")), vec![i as u8; 1 << 14]).unwrap();
+        }
+        let bookmarks = |count: u64| -> String {
+            (0..count)
+                .rev()
+                .map(|offset| format!("{{offset={offset},label=\"\"}},"))
+                .collect()
+        };
+        // Tabs to open, the first with `first` bookmarks, then two more tabs (whose files need not
+        // exist) with 6,000 bookmarks each.
+        let write_workspace = |name: &str, first: u64| {
+            let mut raw = String::from("tabs = [\n");
+            for i in 0..MAX_WORKSPACE_TABS {
+                let marks = bookmarks(if i == 0 { first } else { 0 });
+                raw.push_str(&format!(
+                    "{{path=\"f{i}.bin\",read_only=true,bookmarks=[{marks}]}},\n"
+                ));
+            }
+            for i in 0..2 {
+                let marks = bookmarks(6_000);
+                raw.push_str(&format!("{{path=\"u{i}.bin\",bookmarks=[{marks}]}},\n"));
+            }
+            raw.push_str("]\n");
+            let path = bundle.join(name);
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        // Opens the workspace, checks the note on its bookmarks, saves over it, and returns how
+        // many bookmarks each tab it wrote has.
+        let mut open_and_save = |path: &std::path::Path, dropped: usize| {
+            let _ = app.update(Message::OpenWorkspacePicked(Some(path.to_path_buf())));
+            assert_eq!(app.tab_count(), MAX_WORKSPACE_TABS);
+            assert!(
+                app.status_message.ends_with(&format!(
+                    "(64 tab(s); 2 more not opened: a workspace opens at most 64 tabs; {dropped} \
+                     bookmark(s) not loaded: a workspace keeps at most 10000)"
+                )),
+                "{}",
+                app.status_message
+            );
+            let _ = app.update(Message::SaveWorkspacePicked(Some(path.to_path_buf())));
+            assert!(
+                app.status_message
+                    .ends_with("(kept the 2 tab(s) it lists that were not opened)"),
+                "{}",
+                app.status_message
+            );
+            let saved = WorkspaceFile::load_from_path(path).unwrap();
+            assert_eq!(saved.tabs.len(), MAX_WORKSPACE_TABS + 2);
+            saved
+        };
+        let per_tab = |saved: &WorkspaceFile| -> Vec<usize> {
+            saved.tabs.iter().map(|tab| tab.bookmarks.len()).collect()
+        };
+
+        // The first of the tabs kept unopened keeps all of its own, the second those of the 10,000
+        // a workspace keeps that are left: those with the lowest offsets.
+        let saved = open_and_save(&write_workspace("carried.nybble-workspace.toml", 0), 2_000);
+        let counts = per_tab(&saved);
+        assert!(counts[..MAX_WORKSPACE_TABS].iter().all(|&n| n == 0));
+        assert_eq!(counts[MAX_WORKSPACE_TABS..], [6_000, 4_000]);
+        let last = |tab: &crate::config::WorkspaceTab| tab.bookmarks.last().unwrap().offset;
+        assert_eq!(last(&saved.tabs[MAX_WORKSPACE_TABS]), 5_999);
+        assert_eq!(last(&saved.tabs[MAX_WORKSPACE_TABS + 1]), 3_999);
+
+        // The tabs it opens take theirs first.
+        let saved = open_and_save(
+            &write_workspace("first.nybble-workspace.toml", 9_000),
+            11_000,
+        );
+        let counts = per_tab(&saved);
+        assert_eq!(counts[0], 9_000);
+        assert!(counts[1..MAX_WORKSPACE_TABS].iter().all(|&n| n == 0));
+        assert_eq!(counts[MAX_WORKSPACE_TABS..], [1_000, 0]);
+        assert_eq!(counts.iter().sum::<usize>(), MAX_WORKSPACE_BOOKMARKS);
     }
 
     #[test]
