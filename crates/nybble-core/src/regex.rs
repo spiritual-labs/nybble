@@ -759,6 +759,12 @@ impl Compiler {
                         });
                     }
                     Some(hi) => {
+                        // The optional copies nest, `x{0,2}` = `(?:x(?:x)?)?`: skipping one copy
+                        // skips all later ones, so a further repetition is only tried after an
+                        // earlier one, as in backtracking engines. (Chaining independent `x?`
+                        // copies matches the same strings but prefers differently when lazy.)
+                        let mut optional: Option<Fragment> = None;
+                        let mut body_outs = Vec::new();
                         for _ in *min..*hi {
                             let opt = self.compile_ast(inner)?;
                             let split = if *lazy {
@@ -766,13 +772,28 @@ impl Compiler {
                             } else {
                                 self.emit(Insn::Split(opt.start, usize::MAX))?
                             };
-                            let mut outs = opt.outs;
-                            outs.push(if *lazy {
+                            let skip = if *lazy {
                                 PatchSlot::SplitLeft(split)
                             } else {
                                 PatchSlot::SplitRight(split)
-                            });
-                            frags.push(Fragment { start: split, outs });
+                            };
+                            match optional.as_mut() {
+                                None => {
+                                    optional = Some(Fragment {
+                                        start: split,
+                                        outs: vec![skip],
+                                    });
+                                }
+                                Some(frag) => {
+                                    self.patch(&body_outs, split);
+                                    frag.outs.push(skip);
+                                }
+                            }
+                            body_outs = opt.outs;
+                        }
+                        if let Some(mut frag) = optional {
+                            frag.outs.extend(body_outs);
+                            frags.push(frag);
                         }
                     }
                 }
@@ -1486,6 +1507,23 @@ mod tests {
         assert_eq!(re.find_all_in_slice(&hay, 8), vec![(1905, 4096)]);
     }
 
+    #[test]
+    fn counted_repetition_tries_further_copies_after_earlier_ones() {
+        // `x{0,2}?` is `(?:x(?:x)??)??`: after a first copy, stopping is tried before a second
+        // copy, and both before the first copy's next alternative, as in backtracking engines.
+        let re = CompiledRegex::compile("(?:ab?){0,2}?b", true).unwrap();
+        assert_eq!(re.find_in_slice(b"abab"), Some((0, 4)));
+        let re = CompiledRegex::compile("(?:ab?){0,2}b", true).unwrap();
+        assert_eq!(re.find_in_slice(b"abab"), Some((0, 4)));
+        let re = CompiledRegex::compile("(?:ab?){1,3}?b", true).unwrap();
+        assert_eq!(re.find_in_slice(b"ababab"), Some((0, 6)));
+        // Matched text is unchanged for patterns where only one copy can apply.
+        let re = CompiledRegex::compile("a{2,4}?", true).unwrap();
+        assert_eq!(re.find_in_slice(b"aaaaa"), Some((0, 2)));
+        let re = CompiledRegex::compile("a{2,4}", true).unwrap();
+        assert_eq!(re.find_in_slice(b"aaaaa"), Some((0, 4)));
+    }
+
     /// A small pattern syntax tree with a backtracking matcher, as an independent oracle.
     enum Re {
         /// The bytes matched, and how the pattern writes them.
@@ -1747,7 +1785,7 @@ mod tests {
         const BOUND: usize = 16;
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let mut compared = 0;
-        'cases: for _ in 0..4000 {
+        'cases: for _ in 0..20_000 {
             let re = random_re(&mut rng, 3);
             let mut pattern = String::new();
             re.render(&mut pattern);
