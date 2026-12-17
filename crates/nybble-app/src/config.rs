@@ -412,7 +412,23 @@ impl WorkspaceFile {
         Ok(ws)
     }
 
+    /// Saves the workspace to a file of the user's choosing; a new file gets the usual mode
+    /// for new files (`0o666` limited by the umask on Unix).
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        self.write_to_path(path, nybble_core::document::NewFileMode::Shared)
+    }
+
+    /// Saves the workspace like [`WorkspaceFile::save_to_path`], except that a new file is
+    /// readable by its owner only; for the session file kept in the configuration directory.
+    pub fn save_private_to_path(&self, path: &Path) -> Result<(), String> {
+        self.write_to_path(path, nybble_core::document::NewFileMode::Private)
+    }
+
+    fn write_to_path(
+        &self,
+        path: &Path,
+        mode: nybble_core::document::NewFileMode,
+    ) -> Result<(), String> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -421,12 +437,12 @@ impl WorkspaceFile {
             .map_err(|e| format!("failed to create workspace dir: {e}"))?;
         let content =
             toml::to_string_pretty(self).map_err(|e| format!("workspace serialize error: {e}"))?;
-        let mut temp =
-            NamedTempFile::new_in(parent).map_err(|e| format!("workspace temp file error: {e}"))?;
-        temp.write_all(content.as_bytes())
-            .and_then(|_| temp.as_file().sync_all())
+        let mut temp = nybble_core::document::AtomicFile::create(path, mode)
+            .map_err(|e| format!("workspace temp file error: {e}"))?;
+        temp.as_file_mut()
+            .write_all(content.as_bytes())
             .map_err(|e| format!("workspace write error: {e}"))?;
-        nybble_core::persist_temp_file(temp, path)
+        temp.commit()
             .map_err(|e| format!("failed to persist workspace {}: {e}", path.display()))?;
         Ok(())
     }

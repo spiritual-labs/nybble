@@ -2266,26 +2266,15 @@ fn parse_patch_format_name(raw: &str) -> Result<PatchFormat, String> {
     }
 }
 
+/// Writes `bytes` to `dest` atomically, creating its parent directory if needed, once the
+/// symbolic links on the way to it have been checked (see
+/// [`nybble_core::document::write_file_atomic`]).
 fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create parent directory {}: {e}",
-                parent.display()
-            )
-        })?;
-    }
-    (|| -> std::io::Result<()> {
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        nybble_core::persist_temp_file(temp, dest)?;
-        Ok(())
-    })()
+    nybble_core::document::write_file_atomic(
+        dest,
+        bytes,
+        nybble_core::document::NewFileMode::Shared,
+    )
     .map_err(|err| format!("failed to write {}: {err}", dest.display()))
 }
 
@@ -2495,6 +2484,300 @@ mod tests {
         let mut patch_out = Vec::new();
         patch_to_writer(&left, &patch, &patched, None, &mut patch_out).unwrap();
         assert_eq!(std::fs::read(&patched).unwrap(), b"HELLO_NYBBLE_9999");
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Runs the test `test_name` (its full path) again in a child process whose umask is
+    /// 027, so that new files get mode 0o640, unlike the 0o600 of a private temporary file,
+    /// whatever the umask of whoever runs the tests. Returns `true` in the child, which
+    /// should run the test body, and `false` in the parent once the child passed.
+    #[cfg(unix)]
+    fn rerun_with_umask_027(test_name: &str) -> bool {
+        const CHILD: &str = "NYBBLE_TEST_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("umask 027 && exec \"$0\" --exact {test_name}"))
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test_name} failed under umask 027:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_outputs_keep_replaced_file_modes_and_new_ones_follow_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !rerun_with_umask_027(
+            "cli_cmd::tests::cli_outputs_keep_replaced_file_modes_and_new_ones_follow_the_umask",
+        ) {
+            return;
+        }
+        // New files get mode 0o666 limited by the umask, like those other tools create.
+        let new_file_mode = 0o666 & !0o027;
+        let dir = tempdir().unwrap();
+
+        let tool = dir.path().join("tool.sh");
+        let tool_v2 = dir.path().join("tool_v2.sh");
+        let patch = dir.path().join("upd.bps");
+        std::fs::write(&tool, b"#!/bin/sh\necho v1\n").unwrap();
+        std::fs::write(&tool_v2, b"#!/bin/sh\necho v2\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut out = Vec::new();
+        diff_to_writer(&tool, &tool_v2, "auto", Some(&patch), None, false, &mut out).unwrap();
+        patch_to_writer(&tool, &patch, &tool, None, &mut out).unwrap();
+        assert_eq!(std::fs::read(&tool).unwrap(), b"#!/bin/sh\necho v2\n");
+        assert_eq!(
+            file_mode(&tool),
+            0o755,
+            "patch -o over an executable keeps +x"
+        );
+
+        let slice = dir.path().join("slice.bin");
+        slice_to_writer(&tool, "0", "4", &slice, &mut out).unwrap();
+        let parts_dir = dir.path().join("parts");
+        split_to_writer(&tool, "8", &parts_dir, Some("seg"), &mut out).unwrap();
+        let mut parts: Vec<PathBuf> = std::fs::read_dir(&parts_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        parts.sort();
+        let joined = dir.path().join("joined.bin");
+        concat_to_writer(&parts, &joined, &mut out).unwrap();
+        assert_eq!(
+            std::fs::read(&joined).unwrap(),
+            std::fs::read(&tool).unwrap()
+        );
+        let ksy = dir.path().join("mini.ksy");
+        std::fs::write(
+            &ksy,
+            "meta:\n  id: mini_fmt\n  endian: le\nseq:\n  - id: magic\n    contents: \"MINI\"\n",
+        )
+        .unwrap();
+        let schema = dir.path().join("mini.toml");
+        run_import_ksy(&ksy, Some(&schema)).unwrap();
+
+        for path in [&patch, &slice, &joined, &schema].into_iter().chain(&parts) {
+            assert_eq!(file_mode(path), new_file_mode, "{}", path.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_outputs_write_through_symlinks() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real.sh");
+        let link = dir.path().join("link.sh");
+        let v2 = dir.path().join("v2.sh");
+        let patch = dir.path().join("fix.bps");
+        std::fs::write(&real, b"#!/bin/sh\necho one\n").unwrap();
+        std::fs::write(&v2, b"#!/bin/sh\necho two\n").unwrap();
+        std::os::unix::fs::symlink("real.sh", &link).unwrap();
+
+        let mut out = Vec::new();
+        diff_to_writer(&link, &v2, "auto", Some(&patch), None, false, &mut out).unwrap();
+        patch_to_writer(&link, &patch, &link, None, &mut out).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("real.sh")
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"#!/bin/sh\necho two\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_outputs_refuse_links_another_user_could_have_placed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("important.txt");
+        let input = dir.path().join("in.bin");
+        let input_v2 = dir.path().join("in_v2.bin");
+        std::fs::write(&victim, b"IMPORTANT").unwrap();
+        std::fs::write(&input, b"AAAABBBB").unwrap();
+        std::fs::write(&input_v2, b"AAAACCCC").unwrap();
+        // A link at a predictable output name in a world-writable directory such as /tmp.
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let link = shared.join("out.bin");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let mut out = Vec::new();
+        let patch = dir.path().join("fix.bps");
+        diff_to_writer(
+            &input,
+            &input_v2,
+            "auto",
+            Some(&patch),
+            None,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        for err in [
+            concat_to_writer(std::slice::from_ref(&input), &link, &mut out).unwrap_err(),
+            slice_to_writer(&input, "0", "2", &link, &mut out).unwrap_err(),
+            patch_to_writer(&input, &patch, &link, None, &mut out).unwrap_err(),
+            diff_to_writer(
+                &input,
+                &input_v2,
+                "auto",
+                Some(&link),
+                Some("bps"),
+                false,
+                &mut out,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(err.contains("another user could have placed"), "{err}");
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"IMPORTANT");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// Outputs into a directory that does not exist yet create it, but not behind a symbolic
+    /// link that another user could have placed: the links on the way are checked before any
+    /// directory is created.
+    #[cfg(unix)]
+    #[test]
+    fn cli_outputs_create_no_directory_behind_a_link_another_user_could_have_placed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown, symlink};
+
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("in.bin");
+        let input_v2 = dir.path().join("in_v2.bin");
+        let ksy = dir.path().join("mini.ksy");
+        std::fs::write(&input, b"AAAABBBB").unwrap();
+        std::fs::write(&input_v2, b"AAAACCCC").unwrap();
+        std::fs::write(
+            &ksy,
+            "meta:\n  id: mini_fmt\n  endian: le\nseq:\n  - id: magic\n    contents: \"MINI\"\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+
+        // Elsewhere, the missing directories are created.
+        let exports = dir.path().join("exports");
+        let patch = exports.join("patches").join("fix.bps");
+        let patched = exports.join("patched").join("in.bin");
+        let schema = exports.join("schemas").join("mini.toml");
+        diff_to_writer(
+            &input,
+            &input_v2,
+            "auto",
+            Some(&patch),
+            None,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        patch_to_writer(&input, &patch, &patched, None, &mut out).unwrap();
+        run_import_ksy(&ksy, Some(&schema)).unwrap();
+        assert_eq!(std::fs::read(&patched).unwrap(), b"AAAACCCC");
+        assert!(schema.is_file());
+
+        // A directory of the user's that outputs must not be redirected into.
+        let protected = dir.path().join("protected");
+        std::fs::create_dir(&protected).unwrap();
+        let assert_nothing_created = |planted: &std::path::Path| {
+            let mut out = Vec::new();
+            let new_dir = planted.join("newdir");
+            for err in [
+                diff_to_writer(
+                    &input,
+                    &input_v2,
+                    "auto",
+                    Some(&new_dir.join("fix.bps")),
+                    None,
+                    false,
+                    &mut out,
+                )
+                .unwrap_err(),
+                patch_to_writer(&input, &patch, &new_dir.join("in.bin"), None, &mut out)
+                    .unwrap_err(),
+                run_import_ksy(&ksy, Some(&new_dir.join("mini.toml"))).unwrap_err(),
+                slice_to_writer(&input, "0", "2", &new_dir.join("slice.bin"), &mut out)
+                    .unwrap_err(),
+                concat_to_writer(
+                    std::slice::from_ref(&input),
+                    &new_dir.join("joined.bin"),
+                    &mut out,
+                )
+                .unwrap_err(),
+                split_to_writer(&input, "4", &new_dir, None, &mut out).unwrap_err(),
+            ] {
+                assert!(err.contains("another user could have placed"), "{err}");
+            }
+            let created: Vec<_> = std::fs::read_dir(&protected).unwrap().collect();
+            assert!(created.is_empty(), "{}: {created:?}", planted.display());
+        };
+
+        // A link in a world-writable directory without the sticky bit, where anyone can put
+        // or replace it.
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        symlink("../protected", open.join("out")).unwrap();
+        assert_nothing_created(&open.join("out"));
+
+        // A group member's link in place of a directory of a group-writable share of root's.
+        if std::fs::metadata(&protected).unwrap().uid() != 0 {
+            eprintln!(
+                "cli_outputs_create_no_directory_behind_a_link_another_user_could_have_placed: \
+                 the part with another user's link skipped, as only root can make one"
+            );
+            return;
+        }
+        let team = dir.path().join("team");
+        std::fs::create_dir(&team).unwrap();
+        chown(&team, Some(0), Some(4321)).unwrap();
+        std::fs::set_permissions(&team, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let planted = team.join("out");
+        symlink("../protected", &planted).unwrap();
+        lchown(&planted, Some(4321), Some(4321)).unwrap();
+        assert_nothing_created(&planted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_outputs_do_not_split_hard_links() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("fw.bin");
+        let other = dir.path().join("fw-link.bin");
+        let v2 = dir.path().join("fw2.bin");
+        let patch = dir.path().join("fw.ips");
+        std::fs::write(&file, b"FIRMWARE-1").unwrap();
+        std::fs::write(&v2, b"FIRMWARE-2").unwrap();
+        std::fs::hard_link(&file, &other).unwrap();
+
+        let mut out = Vec::new();
+        diff_to_writer(&file, &v2, "auto", Some(&patch), None, false, &mut out).unwrap();
+        let err = patch_to_writer(&file, &patch, &file, None, &mut out).unwrap_err();
+        assert!(err.contains("2 hard links"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"FIRMWARE-1");
+        assert_eq!(std::fs::read(&other).unwrap(), b"FIRMWARE-1");
     }
 
     #[test]

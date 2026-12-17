@@ -21,9 +21,7 @@ pub enum CoreError {
     ReadOnly,
 
     /// Backing file changed externally while open.
-    #[error(
-        "backing file modified externally (expected {expected_len} bytes, found {actual_len} bytes)"
-    )]
+    #[error("{}", external_modification_message(*.expected_len, *.actual_len))]
     ExternalModification {
         /// File length when opened or last saved.
         expected_len: u64,
@@ -62,4 +60,20 @@ pub enum CoreError {
     /// Byte fill or bitwise/arithmetic transform failed validation or exceeded limits.
     #[error("transform error: {0}")]
     TransformError(String),
+}
+
+/// Describes [`CoreError::ExternalModification`], which also covers changes that kept the
+/// file's length (a rewrite in place, or a replacement of the same size).
+fn external_modification_message(expected_len: u64, actual_len: u64) -> String {
+    if expected_len == actual_len {
+        format!(
+            "backing file modified externally (still {expected_len} bytes, but changed since \
+             it was opened or saved)"
+        )
+    } else {
+        format!(
+            "backing file modified externally (expected {expected_len} bytes, found \
+             {actual_len} bytes)"
+        )
+    }
 }

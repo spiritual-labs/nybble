@@ -408,7 +408,7 @@ fn snapshot_streaming_save_cancel_and_replace_range_work() {
     assert!(doc.redo().is_some());
     assert_eq!(doc.read_vec(0, 16).unwrap(), b"01XY6789");
 
-    let rev = doc.revision();
+    let epoch = doc.edit_epoch();
     let snap = doc.snapshot();
     let cancel = AtomicBool::new(true);
     let res = snap.write_atomic_to_path(&path, &cancel, |_| {});
@@ -419,10 +419,10 @@ fn snapshot_streaming_save_cancel_and_replace_range_work() {
     snap.write_atomic_to_path(&path, &cancel_ok, |_| {})
         .unwrap();
     // Simulate a raced edit before finalize_saved_file arrives:
-    assert!(!doc.finalize_saved_file(path.clone(), rev + 999).unwrap());
+    assert!(!doc.finalize_saved_file(path.clone(), epoch + 999).unwrap());
     assert!(doc.is_dirty());
-    // Finalizing with matching revision rebinds cleanly and clears dirty:
-    assert!(doc.finalize_saved_file(path.clone(), rev).unwrap());
+    // Finalizing with the snapshot's epoch rebinds cleanly and clears dirty:
+    assert!(doc.finalize_saved_file(path.clone(), epoch).unwrap());
     assert!(!doc.is_dirty());
     assert_eq!(std::fs::read(&path).unwrap(), b"01XY6789");
 }

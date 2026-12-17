@@ -17,6 +17,7 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Point, Size, Subscription,
     Task, Theme, clipboard, stream, window,
 };
+use nybble_core::document::ExternalChange;
 use nybble_core::{
     ByteSource, ByteStats, ByteTransform, CompiledRegex, CopyFormat, CrcParams, DataInspector,
     DiffMode, DiffOptions, DiffResult, Document, DocumentSnapshot, EditMode, Endianness,
@@ -596,7 +597,7 @@ pub enum Message {
     SaveCompleted {
         generation: u64,
         path: PathBuf,
-        saved_revision: u64,
+        saved_epoch: u64,
         result: Result<(), String>,
     },
     Undo,
@@ -969,7 +970,7 @@ pub struct DiffSession {
     hunks_drawer_open: bool,
     sync_scroll: bool,
     diff_gen: u64,
-    diff_left_revision: u64,
+    diff_left_epoch: u64,
     diff_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -1052,6 +1053,8 @@ pub struct NybbleApp {
     histogram_log_scale: bool,
     histogram_hover: Option<u8>,
     external_change_detected: bool,
+    /// How the active document's file changed on disk, as last probed for the banner.
+    external_change: ExternalChange,
     watch_mode: bool,
     watch_reload_count: usize,
     watch_delta: Option<WatchDeltaSummary>,
@@ -1085,8 +1088,14 @@ pub struct NybbleApp {
     crc_result: Option<String>,
 
     op_gen: u64,
+    /// `(epoch before, epoch after)` of the last save that rebound the active document
+    /// without changing its bytes; see [`NybbleApp::doc_epoch_is_current`].
+    saved_epoch_alias: Option<(u64, u64)>,
     active_cancel: Option<Arc<AtomicBool>>,
     active_progress: Option<OpProgress>,
+    /// Generation of the background save of the active document until that save reports
+    /// back, even after it was cancelled; see [`NybbleApp::save_in_progress`].
+    save_in_flight: Option<u64>,
     pending_confirm: Option<PendingAction>,
     after_save_action: Option<PendingAction>,
     integrity_checklist: Option<IntegrityChecklistState>,
@@ -1385,6 +1394,7 @@ impl NybbleApp {
             histogram_log_scale: true,
             histogram_hover: None,
             external_change_detected: false,
+            external_change: ExternalChange::None,
             watch_mode,
             watch_reload_count: 0,
             watch_delta: None,
@@ -1417,8 +1427,10 @@ impl NybbleApp {
             crc_refout: true,
             crc_result: None,
             op_gen: 0,
+            saved_epoch_alias: None,
             active_cancel: None,
             active_progress: None,
+            save_in_flight: None,
             pending_confirm: None,
             after_save_action: None,
             integrity_checklist: None,
@@ -1703,9 +1715,7 @@ impl NybbleApp {
                     if self.watch_mode {
                         return self.poll_watched_file();
                     }
-                    if matches!(self.doc.check_external_modification(), Ok(true))
-                        && !self.external_change_detected
-                    {
+                    if self.probe_external_change() && !self.external_change_detected {
                         self.external_change_detected = true;
                         self.recompute_grid_layout();
                         self.status_message =
@@ -1716,27 +1726,12 @@ impl NybbleApp {
                 window::Event::FileDropped(path) => self.request_open_path(path),
                 window::Event::CloseRequested => {
                     self.close_all_modals();
-                    if self
-                        .active_progress
-                        .as_ref()
-                        .is_some_and(|p| p.label == "Saving")
-                    {
+                    if self.save_in_progress() {
                         self.after_save_action = Some(PendingAction::CloseWindow(id));
                         self.status_message = "Finishing save before closing...".to_owned();
                         Task::none()
-                    } else if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                        let switch_task = if dirty_idx != self.active_tab_index() {
-                            self.switch_to_tab(dirty_idx)
-                        } else {
-                            Task::none()
-                        };
-                        self.pending_confirm = Some(PendingAction::CloseWindow(id));
-                        self.recompute_grid_layout();
-                        self.status_message = "Save changes before closing?".to_owned();
-                        switch_task
                     } else {
-                        self.persist_last_session();
-                        window::close(id)
+                        self.close_window_or_ask_to_save(id)
                     }
                 }
                 _ => Task::none(),
@@ -2065,11 +2060,7 @@ impl NybbleApp {
             Message::NextTab => self.next_tab(),
             Message::PrevTab => self.prev_tab(),
             Message::RequestCloseTab(idx) => {
-                if self
-                    .active_progress
-                    .as_ref()
-                    .is_some_and(|p| p.label == "Saving")
-                {
+                if self.save_in_progress() {
                     self.status_message =
                         "Wait for active save to finish before closing tab".to_owned();
                     return Task::none();
@@ -2174,19 +2165,34 @@ impl NybbleApp {
             Message::SaveCompleted {
                 generation,
                 path,
-                saved_revision,
+                saved_epoch,
                 result,
             } => {
-                if generation != self.op_gen {
+                let in_flight = self.save_in_flight == Some(generation);
+                if in_flight {
+                    self.save_in_flight = None;
+                }
+                if generation == self.op_gen {
+                    self.active_cancel = None;
+                    self.active_progress = None;
+                } else if !in_flight {
+                    // A save of a document that is no longer the active one.
                     return Task::none();
                 }
-                self.active_cancel = None;
-                self.active_progress = None;
+                // A window close requested after the user cancelled the save only waited for
+                // the save to report back, and goes on whatever the save's result.
+                let close_after_cancel = match self.after_save_action {
+                    Some(PendingAction::CloseWindow(id)) if generation != self.op_gen => Some(id),
+                    _ => None,
+                };
+                // A save cancelled by the user can still have completed; its result applies
+                // all the same, so the document's dirty state matches its file.
                 match result {
                     Ok(()) => {
                         let path_changed = self.doc.path() != Some(path.as_path());
-                        match self.doc.finalize_saved_file(path.clone(), saved_revision) {
+                        match self.doc.finalize_saved_file(path.clone(), saved_epoch) {
                             Ok(true) => {
+                                self.saved_epoch_alias = Some((saved_epoch, self.doc.edit_epoch()));
                                 self.tab_title = None;
                                 if path_changed {
                                     self.watch_delta = None;
@@ -2218,16 +2224,22 @@ impl NybbleApp {
                             Err(err) => {
                                 self.status_message = format!("Save finalize error: {err}");
                                 self.after_save_action = None;
-                                return Task::none();
                             }
                         }
                     }
                     Err(e) => {
                         self.after_save_action = None;
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
-                Task::none()
+                match close_after_cancel {
+                    Some(id) => {
+                        self.close_all_modals();
+                        self.close_window_or_ask_to_save(id)
+                    }
+                    None => Task::none(),
+                }
             }
             Message::Undo => self.perform_undo(),
             Message::Redo => self.perform_redo(),
@@ -2324,7 +2336,10 @@ impl NybbleApp {
                 total,
                 hunks,
             } => {
-                if self.diff.as_ref().is_some_and(|d| d.diff_gen == generation) {
+                // Diffs rerun after every edit, also while a save runs, whose progress stays.
+                if self.diff.as_ref().is_some_and(|d| d.diff_gen == generation)
+                    && !self.save_in_progress()
+                {
                     self.active_progress = Some(OpProgress {
                         label: format!("Diffing ({hunks} hunks)"),
                         current: scanned,
@@ -2573,7 +2588,7 @@ impl NybbleApp {
                 self.active_progress = None;
                 match offsets {
                     Ok(found) => {
-                        if revision != self.doc.revision() {
+                        if !self.doc_epoch_is_current(revision) {
                             self.status_message =
                                 "Document changed during search; Replace All aborted".to_owned();
                             return Task::none();
@@ -2673,7 +2688,7 @@ impl NybbleApp {
                 len,
                 stats,
             } => {
-                if generation != self.stats_gen || revision != self.doc.revision() {
+                if generation != self.stats_gen || !self.doc_epoch_is_current(revision) {
                     return Task::none();
                 }
                 self.histogram_hover = None;
@@ -2704,7 +2719,7 @@ impl NybbleApp {
                 }
                 self.active_cancel = None;
                 self.active_progress = None;
-                if revision != self.doc.revision() {
+                if !self.doc_epoch_is_current(revision) {
                     self.status_message =
                         "Document changed during search; Find All discarded".to_owned();
                     return Task::none();
@@ -2752,7 +2767,7 @@ impl NybbleApp {
                 }
                 self.active_cancel = None;
                 self.active_progress = None;
-                if revision != self.doc.revision() {
+                if !self.doc_epoch_is_current(revision) {
                     self.status_message =
                         "Document changed during scan; strings extraction discarded".to_owned();
                     return Task::none();
@@ -2887,7 +2902,7 @@ impl NybbleApp {
                 width,
                 result,
             } => {
-                if generation != self.op_gen || revision != self.doc.revision() {
+                if generation != self.op_gen || !self.doc_epoch_is_current(revision) {
                     return Task::none();
                 }
                 self.active_cancel = None;
@@ -2908,6 +2923,9 @@ impl NybbleApp {
                 Task::none()
             }
             Message::ReloadExternalFile => {
+                if self.refuse_while_saving("reloading") {
+                    return Task::none();
+                }
                 let Some(path) = self.doc.path().map(|p| p.to_path_buf()) else {
                     self.external_change_detected = false;
                     self.recompute_grid_layout();
@@ -2951,6 +2969,37 @@ impl NybbleApp {
                 }
             }
             Message::KeepExternalFile => {
+                // Keeping the buffer is only consistent when the open file is intact (the path
+                // was replaced or removed). After an in-place rewrite, keep the edits on top of
+                // the new contents, which requires the length to be unchanged.
+                if self.probe_external_change()
+                    && matches!(
+                        self.external_change,
+                        ExternalChange::FileModified { .. } | ExternalChange::Appended
+                    )
+                {
+                    return match self.doc.rebase_onto_modified_file() {
+                        Ok(()) => {
+                            self.external_change = ExternalChange::None;
+                            self.external_change_detected = false;
+                            self.recompute_grid_layout();
+                            self.refresh_grid();
+                            self.status_message =
+                                "Kept edits; unedited bytes now come from the modified file"
+                                    .to_owned();
+                            self.after_doc_edit_tasks()
+                        }
+                        Err(e) => {
+                            let next = if self.external_change == ExternalChange::Appended {
+                                "Save As keeps them in another file"
+                            } else {
+                                "reload the file to continue"
+                            };
+                            self.status_message = format!("Cannot keep edits ({e}); {next}");
+                            Task::none()
+                        }
+                    };
+                }
                 self.doc.acknowledge_external_modification();
                 self.external_change_detected = false;
                 self.recompute_grid_layout();
@@ -3130,7 +3179,7 @@ impl NybbleApp {
                 revision,
                 buckets,
             } => {
-                if generation != self.minimap_gen || revision != self.doc.revision() {
+                if generation != self.minimap_gen || !self.doc_epoch_is_current(revision) {
                     return Task::none();
                 }
                 self.minimap_cancel = None;
@@ -3165,6 +3214,9 @@ impl NybbleApp {
                 };
                 let (start, end_inclusive) = if a <= b { (a, b) } else { (b, a) };
                 let total = end_inclusive.saturating_sub(start).saturating_add(1);
+                if self.refuse_while_saving("saving the selection") {
+                    return Task::none();
+                }
                 if let Some(flag) = self.active_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -3317,6 +3369,9 @@ impl NybbleApp {
                         return Task::none();
                     }
                 };
+                if self.refuse_while_saving("splitting the file") {
+                    return Task::none();
+                }
                 if let Some(flag) = self.active_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -3419,6 +3474,9 @@ impl NybbleApp {
             }
             Message::ConcatInputsPicked(None) => Task::none(),
             Message::ConcatDestPicked(inputs, Some(dest)) => {
+                if self.refuse_while_saving("concatenating files") {
+                    return Task::none();
+                }
                 if let Some(flag) = self.active_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -3747,11 +3805,7 @@ impl NybbleApp {
             }
             Message::SaveWorkspacePicked(None) => Task::none(),
             Message::RequestOpenWorkspace => {
-                if self
-                    .active_progress
-                    .as_ref()
-                    .is_some_and(|p| p.label == "Saving")
-                {
+                if self.save_in_progress() {
                     self.status_message =
                         "Wait for active save to finish before opening workspace".to_owned();
                     return Task::none();
@@ -3771,11 +3825,7 @@ impl NybbleApp {
                 pick_open_workspace_task()
             }
             Message::OpenWorkspacePicked(Some(path)) => {
-                if self
-                    .active_progress
-                    .as_ref()
-                    .is_some_and(|p| p.label == "Saving")
-                {
+                if self.save_in_progress() {
                     self.status_message =
                         "Wait for active save to finish before opening workspace".to_owned();
                     return Task::none();
@@ -4215,7 +4265,7 @@ impl NybbleApp {
             },
             Message::ExportLayoutPicked(fmt, Some(path)) => {
                 match self.build_active_layout_export(fmt) {
-                    Ok(rendered) => match std::fs::write(&path, rendered.as_bytes()) {
+                    Ok(rendered) => match write_bytes_atomic(&path, rendered.as_bytes()) {
                         Ok(()) => {
                             self.status_message =
                                 format!("Exported {} to {}", fmt.display_name(), path.display());
@@ -4498,11 +4548,7 @@ impl NybbleApp {
                 Task::none()
             }
             Message::RequestRevertToSaved => {
-                if self
-                    .active_progress
-                    .as_ref()
-                    .is_some_and(|p| p.label == "Saving")
-                {
+                if self.save_in_progress() {
                     self.status_message =
                         "Wait for active save to finish before reverting".to_owned();
                     return Task::none();
@@ -8123,22 +8169,21 @@ impl NybbleApp {
             return None;
         }
         let mode = self.theme_mode;
-        let dirty_note = if self.doc.is_dirty() {
-            " Reloading discards unsaved edits."
-        } else {
-            ""
-        };
+        let (message, keep_label) = self.external_banner_text();
+        let keep_button = keep_label.map(|label| {
+            button(text(label).size(12))
+                .style(move |_, s| theme::pill_button(mode, false, s))
+                .on_press(Message::KeepExternalFile)
+        });
         Some(
             container(
                 row![
-                    text(format!("Backing file updated on disk.{dirty_note}")).size(13),
+                    text(message).size(13),
                     Space::new().width(Length::Fill),
                     button(text("Reload").size(12))
                         .style(move |_, s| theme::accent_button(mode, s))
                         .on_press(Message::ReloadExternalFile),
-                    button(text("Keep").size(12))
-                        .style(move |_, s| theme::pill_button(mode, false, s))
-                        .on_press(Message::KeepExternalFile),
+                    keep_button,
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -8147,6 +8192,40 @@ impl NybbleApp {
             .style(move |_| theme::banner_info(mode))
             .into(),
         )
+    }
+
+    /// Returns the message of the external-change banner and the label of its Keep button, if
+    /// it offers one.
+    fn external_banner_text(&self) -> (String, Option<&'static str>) {
+        let dirty = self.doc.is_dirty();
+        let dirty_note = if dirty {
+            " Reloading discards unsaved edits."
+        } else {
+            ""
+        };
+        // Keep means "keep the buffer" only while the open file is intact; after an in-place
+        // rewrite it keeps the edits over the new contents, and needs an unchanged length.
+        let (message, keep_label) = match self.external_change {
+            ExternalChange::FileModified { same_len: true } => (
+                "File modified in place on disk; Keep edits re-reads the unedited bytes.",
+                Some("Keep edits"),
+            ),
+            ExternalChange::FileModified { same_len: false } => (
+                "File modified in place on disk and resized; reload to continue.",
+                None,
+            ),
+            // The file still has the bytes the edits were made against, but saving over it
+            // would discard what was appended.
+            ExternalChange::Appended if dirty => (
+                "File grew on disk; Save As keeps the edits in another file.",
+                None,
+            ),
+            ExternalChange::Appended => ("File grew on disk; reload to see the new bytes.", None),
+            ExternalChange::PathChanged | ExternalChange::None => {
+                ("Backing file updated on disk.", Some("Keep"))
+            }
+        };
+        (format!("{message}{dirty_note}"), keep_label)
     }
 
     fn view_watch_delta_banner(&self) -> Option<Element<'_, Message>> {
@@ -10450,6 +10529,9 @@ impl NybbleApp {
             }
         };
 
+        if self.refuse_while_saving("searching") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -10558,7 +10640,7 @@ impl NybbleApp {
         self.minimap_gen = self.minimap_gen.saturating_add(1);
         self.minimap_pending = true;
         let generation = self.minimap_gen;
-        let revision = self.doc.revision();
+        let revision = self.doc.edit_epoch();
         let snap = self.doc.snapshot();
         let cancel = Arc::new(AtomicBool::new(false));
         self.minimap_cancel = Some(cancel.clone());
@@ -10783,11 +10865,14 @@ impl NybbleApp {
         if ws.tabs.is_empty() {
             let _ = std::fs::remove_file(sess_path);
         } else {
-            let _ = ws.save_to_path(&sess_path);
+            let _ = ws.save_private_to_path(&sess_path);
         }
     }
 
     fn perform_revert_to_saved(&mut self) -> Task<Message> {
+        if self.refuse_while_saving("reverting") {
+            return Task::none();
+        }
         self.pending_confirm = None;
         self.after_save_action = None;
         if let Some(path) = self.doc.path().map(Path::to_path_buf) {
@@ -10946,6 +11031,9 @@ impl NybbleApp {
     }
 
     fn load_file_now(&mut self, path: PathBuf, read_only: bool) -> Task<Message> {
+        if self.refuse_while_saving("opening a file") {
+            return Task::none();
+        }
         let doc = match self.open_doc_with_budget(&path, read_only) {
             Ok(doc) => doc,
             Err(err) => {
@@ -11298,6 +11386,9 @@ impl NybbleApp {
             markdown,
         };
 
+        if self.refuse_while_saving("exporting a hex dump") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -11498,6 +11589,25 @@ impl NybbleApp {
         self.continue_pending_action(action, false)
     }
 
+    /// Closes the window `id`, or first asks whether to save the changes of the first tab
+    /// that has unsaved changes, switching to it.
+    fn close_window_or_ask_to_save(&mut self, id: window::Id) -> Task<Message> {
+        if let Some(dirty_idx) = self.first_dirty_tab_index() {
+            let switch_task = if dirty_idx != self.active_tab_index() {
+                self.switch_to_tab(dirty_idx)
+            } else {
+                Task::none()
+            };
+            self.pending_confirm = Some(PendingAction::CloseWindow(id));
+            self.recompute_grid_layout();
+            self.status_message = "Save changes before closing?".to_owned();
+            switch_task
+        } else {
+            self.persist_last_session();
+            window::close(id)
+        }
+    }
+
     fn continue_pending_action(&mut self, action: PendingAction, discarded: bool) -> Task<Message> {
         match action {
             PendingAction::CloseWindow(id) => {
@@ -11509,20 +11619,7 @@ impl NybbleApp {
                         return window::close(id);
                     }
                 }
-                if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                    let switch_task = if dirty_idx != self.active_tab_index() {
-                        self.switch_to_tab(dirty_idx)
-                    } else {
-                        Task::none()
-                    };
-                    self.pending_confirm = Some(PendingAction::CloseWindow(id));
-                    self.recompute_grid_layout();
-                    self.status_message = "Save changes before closing?".to_owned();
-                    switch_task
-                } else {
-                    self.persist_last_session();
-                    window::close(id)
-                }
+                self.close_window_or_ask_to_save(id)
             }
             PendingAction::CloseTab(idx) => self.close_tab_now(idx),
             PendingAction::OpenPath(path) => {
@@ -11778,12 +11875,15 @@ impl NybbleApp {
             return Task::none();
         }
 
+        if self.refuse_while_saving("replacing") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
         self.op_gen = self.op_gen.saturating_add(1);
         let generation = self.op_gen;
-        let revision = self.doc.revision();
+        let revision = self.doc.edit_epoch();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
         let snap = self.doc.snapshot();
@@ -11864,10 +11964,10 @@ impl NybbleApp {
             self.histogram_hover = None;
             return Task::none();
         };
-        let revision = self.doc.revision();
+        let revision = self.doc.edit_epoch();
 
         if let Some((r, s, l, _)) = &self.selection_stats
-            && *r == revision
+            && self.doc_epoch_is_current(*r)
             && *s == start
             && *l == len
         {
@@ -11996,7 +12096,7 @@ impl NybbleApp {
             hunks_drawer_open: false,
             sync_scroll: true,
             diff_gen: 0,
-            diff_left_revision: self.doc.revision(),
+            diff_left_epoch: self.doc.edit_epoch(),
             diff_cancel: None,
         });
         self.recompute_grid_layout();
@@ -12004,7 +12104,7 @@ impl NybbleApp {
     }
 
     fn spawn_diff_task(&mut self) -> Task<Message> {
-        let rev = self.doc.revision();
+        let epoch = self.doc.edit_epoch();
         let Some(diff) = &mut self.diff else {
             return Task::none();
         };
@@ -12012,7 +12112,7 @@ impl NybbleApp {
             prev.store(true, Ordering::Relaxed);
         }
         diff.diff_gen = diff.diff_gen.saturating_add(1);
-        diff.diff_left_revision = rev;
+        diff.diff_left_epoch = epoch;
         diff.result = None;
         diff.left_diff_spans.clear();
         diff.right_diff_spans.clear();
@@ -12025,11 +12125,13 @@ impl NybbleApp {
         let right_snap = diff.right_doc.snapshot();
         let total = left_snap.len().max(right_snap.len());
 
-        self.active_progress = Some(OpProgress {
-            label: "Diffing".to_owned(),
-            current: 0,
-            total,
-        });
+        if !self.save_in_progress() {
+            self.active_progress = Some(OpProgress {
+                label: "Diffing".to_owned(),
+                current: 0,
+                total,
+            });
+        }
 
         Task::stream(stream::channel(32, async move |mut sender| {
             let (done_tx, done_rx) = oneshot::channel();
@@ -12196,12 +12298,11 @@ impl NybbleApp {
             self.status_message = "Read-only mode: cannot merge hunk into left document".to_owned();
             return Task::none();
         }
-        let doc_rev = self.doc.revision();
         let (hunk, right_bytes) = {
             let Some(diff) = &self.diff else {
                 return Task::none();
             };
-            if diff.diff_left_revision != doc_rev {
+            if !self.doc_epoch_is_current(diff.diff_left_epoch) {
                 self.status_message = "Diff is stale; waiting for recompute".to_owned();
                 return Task::none();
             }
@@ -12290,12 +12391,11 @@ impl NybbleApp {
     }
 
     fn start_patch_export(&mut self, format: PatchFormat, path: PathBuf) -> Task<Message> {
-        let cur_rev = self.doc.revision();
         let (source_snap, target_snap, cached_diff) = match &self.diff {
             Some(diff) if !diff.is_unsaved_diff => (
                 self.doc.snapshot(),
                 diff.right_doc.snapshot(),
-                if diff.diff_left_revision == cur_rev {
+                if self.doc_epoch_is_current(diff.diff_left_epoch) {
                     diff.result.clone()
                 } else {
                     None
@@ -12304,6 +12404,9 @@ impl NybbleApp {
             _ => (self.doc.original_snapshot(), self.doc.snapshot(), None),
         };
 
+        if self.refuse_while_saving("exporting a patch") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -12527,11 +12630,29 @@ impl NybbleApp {
         let Some(path) = self.doc.path().map(|p| p.to_path_buf()) else {
             return pick_save_file_task();
         };
+        if self.save_in_progress() {
+            self.status_message = "Wait for active save to finish before saving again".to_owned();
+            return Task::none();
+        }
 
-        // Fast synchronous path when patching overwrite-only spans on files >= 64 MiB.
-        if self.doc.is_overwrite_only() && self.doc.len() >= 64 * 1024 * 1024 {
-            return match self.doc.save(SaveStrategy::InPlaceOverwrite, |_| {}) {
+        // Fast synchronous path when Smart patches overwrite-only edits in place, which it
+        // does while the path still names the open file, for files of 64 MiB or more, files
+        // with other hard links, and files in a directory where no temporary file can be
+        // created; otherwise stream the whole buffer in the background.
+        let strategy = match self.doc.resolve_save_strategy(SaveStrategy::Smart) {
+            Ok(strategy) => strategy,
+            Err(e) => {
+                self.after_save_action = None;
+                self.raise_external_change_banner();
+                self.status_message = format!("Save failed: {e}");
+                return Task::none();
+            }
+        };
+        if strategy == SaveStrategy::InPlaceOverwrite {
+            let epoch_before = self.doc.edit_epoch();
+            return match self.doc.save(SaveStrategy::Smart, |_| {}) {
                 Ok(strategy) => {
+                    self.saved_epoch_alias = Some((epoch_before, self.doc.edit_epoch()));
                     if self.diff.as_ref().is_some_and(|d| d.is_unsaved_diff) {
                         self.close_diff_session();
                     }
@@ -12557,17 +12678,65 @@ impl NybbleApp {
         self.start_streaming_save(path)
     }
 
+    /// Returns `true` if background results computed at `epoch` (a [`Document::edit_epoch`]
+    /// value) still describe the active document. A completed save rebinds the document and
+    /// bumps its epoch without changing its bytes, so results computed for the state that
+    /// was saved stay valid for the saved document until its next change.
+    fn doc_epoch_is_current(&self, epoch: u64) -> bool {
+        let current = self.doc.edit_epoch();
+        epoch == current || self.saved_epoch_alias == Some((epoch, current))
+    }
+
+    /// Re-checks how the active document's file changed on disk, recording the kind of
+    /// change for the external-change banner; returns `true` if it changed at all.
+    fn probe_external_change(&mut self) -> bool {
+        self.external_change = self.doc.external_change().unwrap_or_default();
+        self.external_change != ExternalChange::None
+    }
+
+    /// Shows the external-change banner if the active document's file changed on disk, so a
+    /// save refused because of it offers Reload (and Keep where possible).
+    fn raise_external_change_banner(&mut self) {
+        if self.probe_external_change() && !self.external_change_detected {
+            self.external_change_detected = true;
+            self.recompute_grid_layout();
+        }
+    }
+
+    /// Returns `true` while a background save of the active document has not reported back,
+    /// even after it was cancelled, since it may still be moving its file into place. Until
+    /// then the active document must not be replaced, and no other operation may take over
+    /// the operation progress and cancel slot, which would cancel the save or hide it.
+    fn save_in_progress(&self) -> bool {
+        self.save_in_flight.is_some()
+    }
+
+    /// Returns `true`, saying so in the status bar, if an operation must not start because a
+    /// save is in progress; `action` names the operation ("searching").
+    fn refuse_while_saving(&mut self, action: &str) -> bool {
+        if !self.save_in_progress() {
+            return false;
+        }
+        self.status_message = format!("Wait for active save to finish before {action}");
+        true
+    }
+
     fn start_streaming_save(&mut self, path: PathBuf) -> Task<Message> {
+        if self.save_in_progress() {
+            self.status_message = "Wait for active save to finish before saving again".to_owned();
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
         self.op_gen = self.op_gen.saturating_add(1);
         let generation = self.op_gen;
+        self.save_in_flight = Some(generation);
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
         let snap = self.doc.snapshot();
         let total = snap.len();
-        let saved_revision = self.doc.revision();
+        let saved_epoch = self.doc.edit_epoch();
 
         self.active_progress = Some(OpProgress {
             label: "Saving".to_owned(),
@@ -12599,14 +12768,19 @@ impl NybbleApp {
                 let _ = done_tx.send(Message::SaveCompleted {
                     generation,
                     path: dest,
-                    saved_revision,
+                    saved_epoch,
                     result,
                 });
             });
 
-            if let Ok(done_msg) = done_rx.await {
-                let _ = sender.send(done_msg).await;
-            }
+            // A save thread that died without reporting must not leave the save in progress.
+            let done_msg = done_rx.await.unwrap_or_else(|_| Message::SaveCompleted {
+                generation,
+                path,
+                saved_epoch,
+                result: Err("Save failed: the save stopped unexpectedly".to_owned()),
+            });
+            let _ = sender.send(done_msg).await;
         }))
     }
 
@@ -13020,19 +13194,14 @@ impl NybbleApp {
     }
 
     fn poll_watched_file(&mut self) -> Task<Message> {
-        if !self.watch_mode
-            || self
-                .active_progress
-                .as_ref()
-                .is_some_and(|p| p.label == "Saving")
-        {
+        if !self.watch_mode || self.save_in_progress() {
             return Task::none();
         }
         let Some(path) = self.doc.path().map(|p| p.to_path_buf()) else {
             self.watch_mode = false;
             return Task::none();
         };
-        if !matches!(self.doc.check_external_modification(), Ok(true)) {
+        if !self.probe_external_change() {
             return Task::none();
         }
         if self.doc.is_dirty() {
@@ -13159,6 +13328,10 @@ impl NybbleApp {
     }
 
     fn cancel_non_save_ops(&mut self) {
+        // A save still in progress is cancelled too, and its result then ignored, since the
+        // callers replace or revert the active document; where they can, they refuse to run
+        // while a save is in progress instead.
+        self.save_in_flight = None;
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -13253,11 +13426,7 @@ impl NybbleApp {
         if target >= self.tab_count() || target == self.active_tab_index() {
             return Task::none();
         }
-        if self
-            .active_progress
-            .as_ref()
-            .is_some_and(|p| p.label == "Saving")
-        {
+        if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before switching tabs".to_owned();
             return Task::none();
         }
@@ -13290,7 +13459,7 @@ impl NybbleApp {
             (np, nm)
         };
 
-        if !self.watch_mode && matches!(self.doc.check_external_modification(), Ok(true)) {
+        if self.probe_external_change() && !self.watch_mode {
             self.external_change_detected = true;
         }
         if !self.grid_config.show_text_column && self.active_pane == ActivePane::Ascii {
@@ -13344,11 +13513,7 @@ impl NybbleApp {
     }
 
     fn open_path_in_new_tab(&mut self, path: PathBuf, read_only: bool) -> Task<Message> {
-        if self
-            .active_progress
-            .as_ref()
-            .is_some_and(|p| p.label == "Saving")
-        {
+        if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before opening tab".to_owned();
             return Task::none();
         }
@@ -13395,11 +13560,7 @@ impl NybbleApp {
     }
 
     fn create_new_file_tab(&mut self) -> Task<Message> {
-        if self
-            .active_progress
-            .as_ref()
-            .is_some_and(|p| p.label == "Saving")
-        {
+        if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before creating tab".to_owned();
             return Task::none();
         }
@@ -13443,11 +13604,7 @@ impl NybbleApp {
         length: u64,
         label: Option<String>,
     ) -> Task<Message> {
-        if self
-            .active_progress
-            .as_ref()
-            .is_some_and(|p| p.label == "Saving")
-        {
+        if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before creating tab".to_owned();
             return Task::none();
         }
@@ -13547,7 +13704,7 @@ impl NybbleApp {
             flag.store(true, Ordering::Relaxed);
         }
 
-        if !self.watch_mode && matches!(self.doc.check_external_modification(), Ok(true)) {
+        if self.probe_external_change() && !self.watch_mode {
             self.external_change_detected = true;
         }
         if !self.grid_config.show_text_column && self.active_pane == ActivePane::Ascii {
@@ -13999,7 +14156,7 @@ impl NybbleApp {
                     hunks_drawer_open: false,
                     sync_scroll: true,
                     diff_gen: 0,
-                    diff_left_revision: tab.doc.revision(),
+                    diff_left_epoch: tab.doc.edit_epoch(),
                     diff_cancel: None,
                 });
             }
@@ -14148,12 +14305,15 @@ impl NybbleApp {
                 return Task::none();
             }
         };
+        if self.refuse_while_saving("finding all matches") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
         self.op_gen = self.op_gen.saturating_add(1);
         let generation = self.op_gen;
-        let revision = self.doc.revision();
+        let revision = self.doc.edit_epoch();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
         let snap = self.doc.snapshot();
@@ -14207,12 +14367,15 @@ impl NybbleApp {
             self.status_message = "Enable at least one string encoding".to_owned();
             return Task::none();
         }
+        if self.refuse_while_saving("extracting strings") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
         self.op_gen = self.op_gen.saturating_add(1);
         let generation = self.op_gen;
-        let revision = self.doc.revision();
+        let revision = self.doc.edit_epoch();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
         let snap = self.doc.snapshot();
@@ -14524,12 +14687,15 @@ impl NybbleApp {
             );
             return Task::none();
         }
+        if self.refuse_while_saving("computing the CRC") {
+            return Task::none();
+        }
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
         self.op_gen = self.op_gen.saturating_add(1);
         let generation = self.op_gen;
-        let revision = self.doc.revision();
+        let revision = self.doc.edit_epoch();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
         let snap = self.doc.snapshot();
@@ -14812,15 +14978,11 @@ fn scroll_row_value(cur: u64, delta: i64, max_top: u64) -> u64 {
 }
 
 fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    nybble_core::persist_temp_file(temp, dest)?;
-    Ok(())
+    nybble_core::document::write_file_atomic(
+        dest,
+        bytes,
+        nybble_core::document::NewFileMode::Shared,
+    )
 }
 
 impl TabSnapshot {
@@ -15248,18 +15410,12 @@ fn run_hex_dump_export_sync(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<u64, String> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    if let Ok(meta) = std::fs::metadata(dest) {
-        let _ = std::fs::set_permissions(temp.path(), meta.permissions());
-    }
+    let mut out =
+        nybble_core::document::AtomicFile::create(dest, nybble_core::document::NewFileMode::Shared)
+            .map_err(|e| e.to_string())?;
     let exported = len.min(snap.len().saturating_sub(start));
     {
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, temp.as_file_mut());
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, out.as_file_mut());
         write_hex_dump_cancellable(
             snap,
             start,
@@ -15272,8 +15428,7 @@ fn run_hex_dump_export_sync(
         .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
     }
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    nybble_core::persist_temp_file(temp, dest).map_err(|e| e.to_string())?;
+    out.commit().map_err(|e| e.to_string())?;
     Ok(exported)
 }
 
@@ -16644,7 +16799,7 @@ color = "signature"
         let gen_id = app.op_gen;
         let _ = app.update(Message::ReplaceAllMatchesFound {
             generation: gen_id,
-            revision: app.doc.revision(),
+            revision: app.doc.edit_epoch(),
             match_len: 4,
             replacement: vec![0xDE, 0xAD],
             offsets: Ok(offsets),
@@ -16738,6 +16893,779 @@ color = "signature"
         let _ = app.update(Message::ReloadExternalFile);
         assert!(!app.external_change_detected);
         assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"VERSION_3_FINAL");
+    }
+
+    #[test]
+    fn save_completion_after_undo_and_new_edit_keeps_newer_edits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("race.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+
+        app.doc.insert(0, b"I").unwrap();
+        let _ = app.update(Message::Save);
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Saving")
+        );
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let snap = app.doc.snapshot();
+
+        // Undo plus a different edit while the save runs reuses the saved revision number.
+        let _ = app.update(Message::Undo);
+        app.doc.overwrite(10, b"NEW").unwrap();
+
+        snap.write_atomic_to_path(&path, &std::sync::atomic::AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+
+        assert!(app.doc.is_dirty());
+        assert_eq!(app.doc.read_vec(9, 5).unwrap(), b"\0NEW\0");
+        assert!(app.status_message.contains("newer edits remain unsaved"));
+    }
+
+    #[test]
+    fn discarding_tabs_left_dirty_by_a_stale_save_lets_the_window_close() {
+        let dir = tempdir().unwrap();
+        let file_a = dir.path().join("alpha.bin");
+        let file_b = dir.path().join("beta.bin");
+        std::fs::write(&file_a, vec![0u8; 64]).unwrap();
+        std::fs::write(&file_b, b"BETA").unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![file_a.clone(), file_b.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let _ = app.switch_to_tab(1);
+        app.doc.overwrite(0, b"b").unwrap();
+        let _ = app.switch_to_tab(0);
+
+        // A background save of alpha lands after a newer edit, so alpha stays dirty.
+        app.doc.insert(0, b"I").unwrap();
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let snap = app.doc.snapshot();
+        app.doc.overwrite(10, b"NEW").unwrap();
+        snap.write_atomic_to_path(&file_a, &std::sync::atomic::AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: file_a.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(app.doc.is_dirty());
+
+        // Closing the window asks about each dirty tab once: discarding alpha moves on to
+        // beta, and discarding beta closes the window instead of asking about alpha again.
+        let win = window::Id::unique();
+        let _ = app.update(Message::WindowEvent(win, window::Event::CloseRequested));
+        assert_eq!(app.active_tab_index(), 0);
+        assert!(matches!(
+            app.pending_confirm,
+            Some(super::PendingAction::CloseWindow(_))
+        ));
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert_eq!(app.active_tab_index(), 1);
+        assert!(matches!(
+            app.pending_confirm,
+            Some(super::PendingAction::CloseWindow(_))
+        ));
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert!(app.pending_confirm.is_none(), "{}", app.status_message);
+        assert_eq!(app.first_dirty_tab_index(), None);
+
+        // Alpha's file keeps the save that landed, beta's is untouched.
+        let mut saved = vec![0u8; 65];
+        saved[0] = b'I';
+        assert_eq!(std::fs::read(&file_a).unwrap(), saved);
+        assert_eq!(std::fs::read(&file_b).unwrap(), b"BETA");
+    }
+
+    #[test]
+    fn diff_merge_is_refused_after_undo_and_new_edit() {
+        let mut app = test_app();
+        app.doc.overwrite(0, b"Q").unwrap();
+        let right = nybble_core::Document::from_bytes(vec![0x5Au8; 64], true);
+        app.init_diff_session(right, "Right".to_owned(), false);
+        let diff_res = nybble_core::diff_sources(
+            &app.doc.snapshot(),
+            &app.diff.as_ref().unwrap().right_doc.snapshot(),
+            nybble_core::DiffOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let generation = app.diff.as_ref().unwrap().diff_gen;
+        let _ = app.update(Message::DiffCompleted {
+            generation,
+            result: Ok(diff_res),
+        });
+
+        // Undo plus a different edit bring the revision back to the one the diff was
+        // computed at, but the hunk offsets no longer match the document.
+        let revision = app.doc.revision();
+        app.doc.undo().unwrap();
+        app.doc.delete(0, 8).unwrap();
+        assert_eq!(app.doc.revision(), revision);
+
+        let before = app.doc.read_vec(0, 64).unwrap();
+        let _ = app.update(Message::DiffMergeHunkToLeft(0));
+        assert!(app.status_message.contains("stale"));
+        assert_eq!(app.doc.read_vec(0, 64).unwrap(), before);
+    }
+
+    #[test]
+    fn results_for_saved_state_stay_valid_after_save_until_next_edit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("alias.bin");
+        std::fs::write(&path, vec![0x11u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+
+        app.doc.overwrite(0, b"A").unwrap();
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        app.doc
+            .snapshot()
+            .write_atomic_to_path(&path, &std::sync::atomic::AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(!app.doc.is_dirty());
+        assert_ne!(app.doc.edit_epoch(), saved_epoch);
+
+        // A minimap computed for the saved bytes before the save rebound the document applies.
+        let sample = vec![
+            nybble_core::MinimapBucket {
+                entropy: 1.0,
+                zero_ratio: 0.0,
+                ascii_ratio: 0.0,
+            };
+            4
+        ];
+        app.minimap_buckets.clear();
+        let _ = app.update(Message::MinimapComputed {
+            generation: app.minimap_gen,
+            revision: saved_epoch,
+            buckets: Ok(sample.clone()),
+        });
+        assert_eq!(app.minimap_buckets.len(), 4);
+
+        // After another edit, results for the saved state are stale.
+        app.doc.overwrite(1, b"B").unwrap();
+        app.minimap_buckets.clear();
+        let _ = app.update(Message::MinimapComputed {
+            generation: app.minimap_gen,
+            revision: saved_epoch,
+            buckets: Ok(sample),
+        });
+        assert!(app.minimap_buckets.is_empty());
+    }
+
+    #[test]
+    fn save_is_refused_while_another_save_is_running() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("busy.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+
+        app.doc.overwrite(0, b"A").unwrap();
+        let _ = app.update(Message::Save);
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Saving")
+        );
+        let generation = app.op_gen;
+
+        // A second save, whether patched in place or streamed, must not race the first:
+        // the older snapshot could otherwise be renamed over the newer save.
+        app.doc.set_in_place_threshold_for_tests(0);
+        app.doc.overwrite(1, b"B").unwrap();
+        let _ = app.update(Message::Save);
+        assert_eq!(app.op_gen, generation);
+        assert!(app.status_message.contains("Wait for active save"));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0u8; 64]);
+        assert!(app.doc.is_dirty());
+
+        // Save As is refused the same way instead of cancelling the running save.
+        app.status_message.clear();
+        let _ = app.update(Message::SaveAsDialogPicked(Some(
+            dir.path().join("copy.bin"),
+        )));
+        assert_eq!(app.op_gen, generation);
+        assert!(app.status_message.contains("Wait for active save"));
+    }
+
+    #[test]
+    fn other_operations_never_cancel_or_hide_a_running_save() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("busy.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let saving = |app: &NybbleApp| {
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Saving")
+        };
+
+        app.doc.overwrite(0, b"A").unwrap();
+        let _ = app.update(Message::Save);
+        assert!(saving(&app));
+        let generation = app.op_gen;
+        let save_cancel = std::sync::Arc::clone(app.active_cancel.as_ref().unwrap());
+        let saved_epoch = app.doc.edit_epoch();
+        let snap = app.doc.snapshot();
+
+        // A search (or any other operation that shows progress) would cancel the save and
+        // take its place, after which a second save could start; they wait for the save.
+        app.search_input = "00".to_owned();
+        app.replace_input = "11".to_owned();
+        app.selection = Some((0, 3));
+        for message in [
+            Message::StartSearch(super::SearchDirection::Forward),
+            Message::StartFindAll,
+            Message::StartReplaceAll,
+            Message::StartExtractStrings,
+            Message::ComputeCustomCrc,
+            Message::SaveSelectionPicked(Some(dir.path().join("selection.bin"))),
+            Message::ExportHexDumpPicked(Some(dir.path().join("dump.txt"))),
+            Message::ExportPatchPicked(
+                nybble_core::PatchFormat::Ips,
+                Some(dir.path().join("edits.ips")),
+            ),
+            Message::ReloadExternalFile,
+        ] {
+            let name = format!("{message:?}");
+            app.status_message.clear();
+            let _ = app.update(message);
+            assert!(
+                app.status_message
+                    .starts_with("Wait for active save to finish before"),
+                "{name}: {}",
+                app.status_message
+            );
+            assert_eq!(app.op_gen, generation, "{name}");
+            assert!(!save_cancel.load(Ordering::Relaxed), "{name}");
+            assert!(saving(&app), "{name}");
+        }
+        let _ = app.update(Message::Save);
+        assert_eq!(app.op_gen, generation);
+        assert!(app.status_message.contains("before saving again"));
+
+        // A diff, which reruns after every edit, does not replace the save's progress.
+        let right = nybble_core::Document::from_bytes(vec![0x5Au8; 64], true);
+        app.init_diff_session(right, "Right".to_owned(), false);
+        let _ = app.spawn_diff_task();
+        let diff_generation = app.diff.as_ref().unwrap().diff_gen;
+        let _ = app.update(Message::DiffProgressUpdate {
+            generation: diff_generation,
+            scanned: 1,
+            total: 64,
+            hunks: 1,
+        });
+        assert!(saving(&app));
+
+        // Once the save reports back, other operations run again.
+        snap.write_atomic_to_path(&path, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(!app.doc.is_dirty());
+        assert!(app.active_progress.is_none());
+        let _ = app.update(Message::StartSearch(super::SearchDirection::Forward));
+        assert!(app.op_gen > generation);
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Searching")
+        );
+    }
+
+    #[test]
+    fn a_cancelled_save_that_still_completed_is_finalized() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cancelled.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+
+        app.doc.overwrite(0, b"A").unwrap();
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let snap = app.doc.snapshot();
+        app.doc.overwrite(1, b"B").unwrap();
+
+        // The user cancels, but the save is already moving its file into place.
+        let _ = app.update(Message::CancelActiveOp);
+        assert!(app.active_progress.is_none());
+        assert_ne!(app.op_gen, generation);
+        // Until it reports back, nothing may take its place.
+        let cancelled_gen = app.op_gen;
+        app.search_input = "00".to_owned();
+        let _ = app.update(Message::StartSearch(super::SearchDirection::Forward));
+        assert!(app.status_message.contains("Wait for active save"));
+        assert_eq!(app.op_gen, cancelled_gen);
+
+        snap.write_atomic_to_path(&path, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(app.status_message.contains("newer edits remain unsaved"));
+
+        // The file holds the first edit only, so undoing both edits must not make the
+        // document look saved.
+        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.doc.read_vec(0, 2).unwrap(), [0, 0]);
+        assert_eq!(&std::fs::read(&path).unwrap()[..2], b"A\0");
+        assert!(app.doc.is_dirty());
+
+        // And with nothing edited since, a cancelled save that completed leaves the document
+        // clean, as its file is.
+        app.doc.overwrite(0, b"C").unwrap();
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let snap = app.doc.snapshot();
+        let _ = app.update(Message::CancelActiveOp);
+        snap.write_atomic_to_path(&path, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(!app.doc.is_dirty());
+        assert_eq!(app.doc.read_vec(0, 2).unwrap(), b"C\0");
+
+        // A cancelled save that failed reports why, and frees the way for other operations.
+        app.doc.overwrite(0, b"D").unwrap();
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let _ = app.update(Message::CancelActiveOp);
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Err("Save failed: operation cancelled".to_owned()),
+        });
+        assert_eq!(app.status_message, "Save failed: operation cancelled");
+        assert!(app.doc.is_dirty());
+        let _ = app.update(Message::StartSearch(super::SearchDirection::Forward));
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Searching")
+        );
+    }
+
+    #[test]
+    fn closing_the_window_after_cancelling_a_save_goes_on_once_the_save_reports_back() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cancelled.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let win = window::Id::unique();
+        let asks_to_save_before_closing = |app: &NybbleApp| {
+            matches!(app.pending_confirm, Some(super::PendingAction::CloseWindow(id)) if id == win)
+                && app.status_message == "Save changes before closing?"
+        };
+
+        // The user cancels a save and closes the window before the save reports back: the
+        // close waits for the save...
+        app.doc.overwrite(0, b"A").unwrap();
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let _ = app.update(Message::CancelActiveOp);
+        let _ = app.update(Message::WindowEvent(win, window::Event::CloseRequested));
+        assert_eq!(app.status_message, "Finishing save before closing...");
+        assert!(app.pending_confirm.is_none());
+        // ...and then asks about the changes that the cancelled save did not keep.
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Err("Save failed: operation cancelled".to_owned()),
+        });
+        assert!(asks_to_save_before_closing(&app), "{}", app.status_message);
+        assert!(app.doc.is_dirty());
+        let _ = app.update(Message::ConfirmCancel);
+
+        // Likewise when the cancelled save still completed, with edits made since.
+        let _ = app.update(Message::Save);
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        let snap = app.doc.snapshot();
+        app.doc.overwrite(1, b"B").unwrap();
+        let _ = app.update(Message::CancelActiveOp);
+        let _ = app.update(Message::WindowEvent(win, window::Event::CloseRequested));
+        assert!(app.pending_confirm.is_none());
+        snap.write_atomic_to_path(&path, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(asks_to_save_before_closing(&app), "{}", app.status_message);
+        assert!(app.doc.is_dirty());
+        assert_eq!(&std::fs::read(&path).unwrap()[..2], b"A\0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_patches_a_hard_linked_file_in_place_or_explains_why_not() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shared.bin");
+        let other = dir.path().join("other-name.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+
+        // Replacing the file would leave the other name with the old contents.
+        app.doc.overwrite(0, b"EDIT").unwrap();
+        let _ = app.update(Message::Save);
+        assert_eq!(app.status_message, "Saved (InPlaceOverwrite)");
+        assert_eq!(&std::fs::read(&other).unwrap()[..4], b"EDIT");
+        assert!(!app.doc.is_dirty());
+
+        app.doc.insert(0, b">").unwrap();
+        let _ = app.update(Message::Save);
+        assert!(
+            app.status_message.contains("2 hard links"),
+            "{}",
+            app.status_message
+        );
+        assert!(app.active_progress.is_none());
+        assert!(app.doc.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap().len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_patches_a_file_in_place_when_its_directory_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let path = locked.join("small.bin");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let set_mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o555);
+        // A user who may write there anyway (root) cannot test this.
+        if std::fs::File::create(locked.join("probe")).is_ok() {
+            set_mode(0o755);
+            eprintln!(
+                "save_patches_a_file_in_place_when_its_directory_is_not_writable skipped: \
+                 this user may write to a read-only directory"
+            );
+            return;
+        }
+
+        // No temporary file can be created next to the file to replace it, but edits that
+        // only overwrite bytes are saved in place.
+        app.doc.overwrite(0, b"EDIT").unwrap();
+        let _ = app.update(Message::Save);
+        assert_eq!(app.status_message, "Saved (InPlaceOverwrite)");
+        assert_eq!(&std::fs::read(&path).unwrap()[..4], b"EDIT");
+        assert!(!app.doc.is_dirty());
+        set_mode(0o755);
+    }
+
+    #[test]
+    fn save_streams_full_buffer_when_large_file_was_replaced() {
+        const LEN: u64 = 64 * 1024 * 1024;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large.img");
+        std::fs::File::create(&path).unwrap().set_len(LEN).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.doc.overwrite(16, b"EDIT").unwrap();
+
+        // The path still names the open file: Smart patches it in place synchronously.
+        let _ = app.update(Message::Save);
+        assert_eq!(app.status_message, "Saved (InPlaceOverwrite)");
+        assert!(!app.doc.is_dirty());
+
+        // A build tool replaces the file; the next save must not patch the replacement.
+        app.doc.overwrite(32, b"MORE").unwrap();
+        let tmp = dir.path().join("large.img.new");
+        std::fs::write(&tmp, [0xBB; 4096]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let _ = app.update(Message::Save);
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Saving")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xBB; 4096]);
+    }
+
+    /// Writes `contents` to `path` with a modification time in the past, so a later rewrite
+    /// is always detected regardless of timestamp granularity.
+    fn write_with_past_mtime(path: &std::path::Path, contents: &[u8]) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn keep_after_in_place_rewrite_keeps_edits_over_new_contents() {
+        use super::ExternalChange;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("inplace.bin");
+        write_with_past_mtime(&path, &[0xAA; 4096]);
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.doc.read_vec(0, 4).unwrap(), [0xAA; 4]);
+        app.doc.overwrite(100, b"EDIT").unwrap();
+
+        // Another program rewrites the same file in place.
+        std::fs::write(&path, [0xBB; 4096]).unwrap();
+        let win = window::Id::unique();
+        let _ = app.update(Message::WindowEvent(win, window::Event::Focused));
+        assert!(app.external_change_detected);
+        assert_eq!(
+            app.external_change,
+            ExternalChange::FileModified { same_len: true }
+        );
+
+        // Saving now would mix cached old bytes with new ones, so it is refused.
+        let _ = app.update(Message::Save);
+        assert!(app.status_message.starts_with("Save failed"));
+        assert!(app.active_progress.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xBB; 4096]);
+
+        // Keep edits re-reads unedited bytes from the modified file.
+        let _ = app.update(Message::KeepExternalFile);
+        assert!(!app.external_change_detected);
+        assert!(app.status_message.contains("unedited bytes now come from"));
+        let mut expected = vec![0xBB; 4096];
+        expected[100..104].copy_from_slice(b"EDIT");
+        assert_eq!(app.doc.read_vec(0, 8192).unwrap(), expected);
+        assert!(app.doc.is_dirty());
+
+        let _ = app.update(Message::Save);
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Saving")
+        );
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        app.doc
+            .snapshot()
+            .write_atomic_to_path(&path, &std::sync::atomic::AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(!app.doc.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn keep_is_refused_when_in_place_rewrite_changed_the_length() {
+        use super::ExternalChange;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shrunk.bin");
+        write_with_past_mtime(&path, &[0xAA; 4096]);
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.doc.overwrite(100, b"EDIT").unwrap();
+
+        std::fs::write(&path, [0xBB; 1000]).unwrap();
+        let win = window::Id::unique();
+        let _ = app.update(Message::WindowEvent(win, window::Event::Focused));
+        assert_eq!(
+            app.external_change,
+            ExternalChange::FileModified { same_len: false }
+        );
+
+        // Edits positioned against the old length cannot be kept; only Reload remains.
+        let _ = app.update(Message::KeepExternalFile);
+        assert!(app.external_change_detected);
+        assert!(app.status_message.starts_with("Cannot keep edits"));
+        assert!(app.doc.is_dirty());
+        let _ = app.update(Message::Save);
+        assert!(app.status_message.starts_with("Save failed"));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xBB; 1000]);
+
+        let _ = app.update(Message::ReloadExternalFile);
+        assert!(!app.external_change_detected);
+        assert_eq!(app.doc.read_vec(0, 4096).unwrap(), vec![0xBB; 1000]);
+    }
+
+    #[test]
+    fn save_as_keeps_edits_to_a_file_that_grew_on_disk() {
+        use super::ExternalChange;
+        use std::io::Write as _;
+
+        let append = |path: &std::path::Path, bytes: &[u8]| {
+            std::fs::File::options()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        };
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("growing.log");
+        write_with_past_mtime(&path, &[0xAA; 4096]);
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.doc.overwrite(100, b"EDIT").unwrap();
+        let mut expected = vec![0xAA; 4096];
+        expected[100..104].copy_from_slice(b"EDIT");
+
+        // Another program appends to the file while it is open.
+        append(&path, b"appended\n");
+        let grown = std::fs::read(&path).unwrap();
+        let win = window::Id::unique();
+        let _ = app.update(Message::WindowEvent(win, window::Event::Focused));
+        assert_eq!(app.external_change, ExternalChange::Appended);
+        assert!(app.external_change_detected);
+        let (banner, keep) = app.external_banner_text();
+        assert!(banner.contains("Save As keeps the edits"), "{banner}");
+        assert_eq!(keep, None);
+
+        // Saving over the file would discard what was appended.
+        let _ = app.update(Message::Save);
+        assert!(
+            app.status_message.starts_with("Save failed"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), grown);
+
+        // Save As keeps the edits in another file, which the document then edits.
+        let copy = dir.path().join("copy.bin");
+        let _ = app.update(Message::SaveAsDialogPicked(Some(copy.clone())));
+        assert!(
+            app.active_progress
+                .as_ref()
+                .is_some_and(|p| p.label == "Saving")
+        );
+        let generation = app.op_gen;
+        let saved_epoch = app.doc.edit_epoch();
+        app.doc
+            .snapshot()
+            .write_atomic_to_path(&copy, &std::sync::atomic::AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: copy.clone(),
+            saved_epoch,
+            result: Ok(()),
+        });
+        assert!(!app.doc.is_dirty());
+        assert_eq!(app.doc.path(), Some(copy.as_path()));
+        assert!(!app.external_change_detected);
+        assert_eq!(std::fs::read(&copy).unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), grown);
+
+        // Without edits, the banner only offers to show the new bytes.
+        append(&copy, b"more\n");
+        let _ = app.update(Message::WindowEvent(win, window::Event::Focused));
+        assert_eq!(app.external_change, ExternalChange::Appended);
+        let (banner, keep) = app.external_banner_text();
+        assert_eq!(banner, "File grew on disk; reload to see the new bytes.");
+        assert_eq!(keep, None);
     }
 
     #[test]
@@ -17316,7 +18244,7 @@ color = "signature"
         assert_eq!(app.crc_width, "16");
         let _ = app.update(Message::CustomCrcComputed {
             generation: app.op_gen,
-            revision: app.doc.revision(),
+            revision: app.doc.edit_epoch(),
             width: 16,
             result: Ok(0xBB3D),
         });
@@ -17358,7 +18286,7 @@ color = "signature"
         );
 
         // Complete Find All and jump to match
-        let rev = app.doc.revision();
+        let rev = app.doc.edit_epoch();
         let _ = app.update(Message::FindAllCompleted {
             generation: app.op_gen,
             revision: rev,
@@ -17458,7 +18386,7 @@ color = "signature"
     fn minimap_generation_filtering_and_tab_persistence() {
         let mut app = test_app();
         assert!(app.minimap_gen > 0);
-        let rev = app.doc.revision();
+        let rev = app.doc.edit_epoch();
 
         let sample = vec![
             nybble_core::MinimapBucket {
@@ -18097,7 +19025,7 @@ verify = { algo = "crc32", start = 0, len = 6 }
         let _ = app.update(Message::SaveCompleted {
             generation: save_gen,
             path: saved_as.clone(),
-            saved_revision: app.doc.revision(),
+            saved_epoch: app.doc.edit_epoch(),
             result: Ok(()),
         });
         assert_eq!(
@@ -18273,7 +19201,7 @@ verify = { algo = "crc32", start = 0, len = 6 }
         assert_eq!(app.histogram_hover, Some(0x89));
         let _ = app.update(Message::SelectionStatsComputed {
             generation: app.stats_gen,
-            revision: app.doc.revision(),
+            revision: app.doc.edit_epoch(),
             start: 0,
             len: 4,
             stats: Err("cancelled".to_owned()),
@@ -18564,7 +19492,7 @@ verify = { algo = "crc32", start = 0, len = 6 }
         let _ = app.update(Message::SaveCompleted {
             generation: save_gen,
             path: out_path,
-            saved_revision: app.doc.revision(),
+            saved_epoch: app.doc.edit_epoch(),
             result: Ok(()),
         });
         assert!(app.title().contains("created.bin"));
@@ -18988,6 +19916,125 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let h_text = std::fs::read_to_string(&h_out).unwrap();
         assert!(h_text.contains("typedef struct {"));
         assert!(h_text.contains("uint64_t magic;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_export_replaces_an_existing_file_in_one_step() {
+        use nybble_formats::LayoutExportFormat;
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut app = test_app();
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("layout.rs");
+        std::fs::write(&out, b"// previous export\n").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut previous = std::fs::File::open(&out).unwrap();
+        let previous_ino = previous.metadata().unwrap().ino();
+
+        let _ = app.update(Message::ExportLayoutPicked(
+            LayoutExportFormat::RustStruct,
+            Some(out.clone()),
+        ));
+        assert!(
+            app.status_message.starts_with("Exported "),
+            "{}",
+            app.status_message
+        );
+        assert!(
+            std::fs::read_to_string(&out)
+                .unwrap()
+                .contains("#[repr(C, packed)]")
+        );
+        // The export is written to a new file that then replaces the old one, so the old file
+        // is never truncated or left partly written.
+        let mut old_text = String::new();
+        previous.read_to_string(&mut old_text).unwrap();
+        assert_eq!(old_text, "// previous export\n");
+        let meta = std::fs::metadata(&out).unwrap();
+        assert_ne!(meta.ino(), previous_ino);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+    }
+
+    /// Runs the test `test_name` (its full path) again in a child process whose umask is
+    /// 027, so that new files get mode 0o640, unlike the 0o600 of a private temporary file,
+    /// whatever the umask of whoever runs the tests. Returns `true` in the child, which
+    /// should run the test body, and `false` in the parent once the child passed.
+    #[cfg(unix)]
+    fn rerun_with_umask_027(test_name: &str) -> bool {
+        const CHILD: &str = "NYBBLE_TEST_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("umask 027 && exec \"$0\" --exact {test_name}"))
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test_name} failed under umask 027:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gui_outputs_follow_the_umask_and_keep_replaced_modes_but_the_session_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        if !rerun_with_umask_027(
+            "app::tests::gui_outputs_follow_the_umask_and_keep_replaced_modes_but_the_session_stays_private",
+        ) {
+            return;
+        }
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        // New files get mode 0o666 limited by the umask, like those other tools create.
+        let new_file_mode = 0o666 & !0o027;
+        let dir = tempdir().unwrap();
+
+        // Patch export: a new file, then a replaced one.
+        let patch_out = dir.path().join("fix.ips");
+        super::write_bytes_atomic(&patch_out, b"PATCH").unwrap();
+        assert_eq!(mode(&patch_out), new_file_mode);
+        std::fs::set_permissions(&patch_out, std::fs::Permissions::from_mode(0o640)).unwrap();
+        super::write_bytes_atomic(&patch_out, b"PATCH2").unwrap();
+        assert_eq!(mode(&patch_out), 0o640);
+        assert_eq!(std::fs::read(&patch_out).unwrap(), b"PATCH2");
+
+        let doc = nybble_core::Document::from_bytes(b"0123456789abcdef".to_vec(), true);
+        let dump_out = dir.path().join("dump.txt");
+        super::run_hex_dump_export_sync(
+            &doc.snapshot(),
+            0,
+            16,
+            nybble_core::HexDumpOptions::default(),
+            &dump_out,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(mode(&dump_out), new_file_mode);
+
+        // A workspace the user saves is an ordinary file; the session file kept in the
+        // configuration directory stays private.
+        let cfg_dir = dir.path().join("cfg");
+        let data = dir.path().join("data.bin");
+        std::fs::write(&data, [1u8, 2, 3, 4]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![data],
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        let workspace = dir.path().join("mine.nybble-workspace.toml");
+        let _ = app.update(Message::SaveWorkspacePicked(Some(workspace.clone())));
+        assert_eq!(mode(&workspace), new_file_mode);
+        let _ = app.update(Message::SetRestoreLastSession(true));
+        assert_eq!(mode(&super::last_session_path(&cfg_dir)), 0o600);
     }
 
     #[test]
@@ -19657,7 +20704,7 @@ kind = "u32"
         assert!(matches!(q, nybble_core::SearchQuery::Regex { .. }));
 
         // Variable-length match highlight + FindAllCompleted
-        let rev = app.doc.revision();
+        let rev = app.doc.edit_epoch();
         let _ = app.update(Message::FindAllCompleted {
             generation: app.op_gen,
             revision: rev,

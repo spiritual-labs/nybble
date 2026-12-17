@@ -102,6 +102,17 @@ pub trait ByteSource: Send + Sync {
         buf.truncate(n);
         Ok(buf)
     }
+
+    /// Fails with [`CoreError::ExternalModification`] if bytes read from this source could
+    /// mix contents of a file from before and after it was modified on disk: a [`Document`],
+    /// [`DocumentSnapshot`] or [`PagedFile`] whose file was rewritten while pages read earlier
+    /// are still cached, or whose edits were made against contents that changed since other
+    /// than by growing (bytes appended to a file are never read).
+    /// Writers that stream a source to a file call it before streaming and again before
+    /// committing the output. Sources that hold their bytes in memory never fail.
+    fn verify_consistent(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Shared immutable byte buffer implementing [`ByteSource`].
