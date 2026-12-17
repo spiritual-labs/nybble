@@ -34,9 +34,9 @@ const MAX_SCHEMA_DIR_BYTES: u64 = 2 * MAX_SCHEMA_FILE_BYTES;
 /// Longest field or bitfield name, variable reference (`len_from`, `offset_from`, ...) or
 /// `enum_values` / `cases` key. Names are copied into every node and references are looked up on
 /// every evaluation, so their length must not scale what one evaluation costs.
-const MAX_NAME_BYTES: usize = 256;
+pub(crate) const MAX_NAME_BYTES: usize = 256;
 /// Longest `enum_values` label: labels are copied into the summary of every value they name.
-const MAX_LABEL_BYTES: usize = 1024;
+pub(crate) const MAX_LABEL_BYTES: usize = 1024;
 /// Most `bits` one field may declare: each one is a node of every evaluation of the field.
 const MAX_BITFIELDS: usize = 64;
 

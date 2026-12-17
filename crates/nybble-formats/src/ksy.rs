@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use thiserror::Error;
 
-use crate::schema::{SchemaError, SchemaSpec};
+use crate::schema::{MAX_LABEL_BYTES, SchemaError, SchemaSpec};
 
 const MAX_KSY_DEPTH: usize = 6;
 /// Deepest YAML nesting (block indentation plus `[`/`{` flow levels) the YAML subset parser accepts.
@@ -200,8 +200,15 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
         warnings.push("skipped parameterized top-level `params`".to_owned());
     }
 
-    let enums = parse_enums(map_get(root_entries, "enums"));
-    let types = parse_types(map_get(root_entries, "types"));
+    let mut labels_shortened = 0usize;
+    let enums = parse_enums(map_get(root_entries, "enums"), &mut labels_shortened);
+    let types = parse_types(map_get(root_entries, "types"), &mut labels_shortened);
+    if labels_shortened > 0 {
+        warnings.push(format!(
+            "shortened {labels_shortened} enum label(s) to the schema limit of \
+             {MAX_LABEL_BYTES} bytes"
+        ));
+    }
     let mut magics: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut ctx = ConvertCtx {
         default_endian: endian,
@@ -1028,7 +1035,9 @@ fn yaml_weight(val: &YamlValue) -> usize {
     }
 }
 
-fn parse_enums(val: Option<&YamlValue>) -> HashMap<String, KsyEnum> {
+/// Parses `enums`, shortening labels over the schema's [`MAX_LABEL_BYTES`] limit and counting
+/// them in `shortened`.
+fn parse_enums(val: Option<&YamlValue>, shortened: &mut usize) -> HashMap<String, KsyEnum> {
     let mut out = HashMap::new();
     let Some(YamlValue::Map(entries)) = val else {
         return out;
@@ -1041,7 +1050,7 @@ fn parse_enums(val: Option<&YamlValue>) -> HashMap<String, KsyEnum> {
         let mut variants = BTreeMap::new();
         for (raw_k, raw_v) in pairs {
             if let Some(k_num) = parse_yaml_int(raw_k) {
-                let label = match raw_v {
+                let mut label = match raw_v {
                     YamlValue::Str(s) => s.clone(),
                     YamlValue::ByteStr { text, .. } => text.clone(),
                     YamlValue::Map(m) => map_get_str(raw_v, "id")
@@ -1050,6 +1059,14 @@ fn parse_enums(val: Option<&YamlValue>) -> HashMap<String, KsyEnum> {
                         .unwrap_or_else(|| raw_k.clone()),
                     _ => raw_v.as_scalar_string().unwrap_or_else(|| raw_k.clone()),
                 };
+                if label.len() > MAX_LABEL_BYTES {
+                    let mut end = MAX_LABEL_BYTES;
+                    while !label.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    label.truncate(end);
+                    *shortened += 1;
+                }
                 variants.insert(k_num, label);
             }
         }
@@ -1065,7 +1082,7 @@ fn parse_enums(val: Option<&YamlValue>) -> HashMap<String, KsyEnum> {
     out
 }
 
-fn parse_types(val: Option<&YamlValue>) -> HashMap<String, KsyType> {
+fn parse_types(val: Option<&YamlValue>, labels_shortened: &mut usize) -> HashMap<String, KsyType> {
     let mut out = HashMap::new();
     let Some(YamlValue::Map(entries)) = val else {
         return out;
@@ -1088,8 +1105,8 @@ fn parse_types(val: Option<&YamlValue>) -> HashMap<String, KsyType> {
             _ => Vec::new(),
         };
         let seq_weight = seq.iter().map(yaml_weight).fold(0, usize::saturating_add);
-        let enums = parse_enums(map_get(type_entries, "enums"));
-        let types = parse_types(map_get(type_entries, "types"));
+        let enums = parse_enums(map_get(type_entries, "enums"), labels_shortened);
+        let types = parse_types(map_get(type_entries, "types"), labels_shortened);
         out.insert(
             type_name.clone(),
             KsyType {
@@ -2220,19 +2237,26 @@ mod tests {
         assert!(import_ksy_with_limits(&notes, KSY_LIMITS).is_ok());
         assert!(too_large_msg(import_ksy_with_limits(&notes, limits)).contains("4096 bytes"));
 
-        let label = "l".repeat(5000);
-        let enums = format!(
+        let mut enums = String::from(
             "meta:\n  id: big\n  endian: le\nseq:\n  - id: a\n    type: u1\n    enum: e\n\
-             enums:\n  e:\n    0: {label}\n"
+             enums:\n  e:\n",
         );
+        for i in 0..5 {
+            writeln!(enums, "    {i}: l{i}{}", "l".repeat(998)).unwrap();
+        }
         assert!(too_large_msg(import_ksy_with_limits(&enums, limits)).contains("4096 bytes"));
 
         // Control characters render as 6-byte `\uXXXX` escapes, so only the check on the
-        // rendered TOML catches this one.
-        let escaped = format!(
-            "meta:\n  id: big\n  endian: le\nseq:\n  - id: \"{}\"\n    type: u1\n",
-            "\\x01".repeat(1000)
-        );
+        // rendered TOML catches this one. Each name stays under the schema's 256-byte limit.
+        let mut escaped = String::from("meta:\n  id: big\n  endian: le\nseq:\n");
+        for i in 0..4 {
+            write!(
+                escaped,
+                "  - id: \"f{i}{}\"\n    type: u1\n",
+                "\\x01".repeat(200)
+            )
+            .unwrap();
+        }
         assert!(import_ksy_with_limits(&escaped, KSY_LIMITS).is_ok());
         assert!(too_large_msg(import_ksy_with_limits(&escaped, limits)).contains("4096 bytes"));
     }

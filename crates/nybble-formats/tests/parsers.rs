@@ -2528,25 +2528,48 @@ fn ksy_importer_rejects_user_type_fan_out_bombs() {
 #[test]
 fn ksy_importer_bounds_per_field_enum_copies() {
     // Regression: every enum-typed field rendered its own copy of the enum, so 4,000 fields using
-    // a 4,000-entry enum exhausted memory. A long label makes the same amplification cheap here;
-    // the cap on enum entries is covered by the unit tests in `ksy.rs`.
-    let label = "x".repeat(512 * 1024);
+    // a 4,000-entry enum exhausted memory. 512 labels of 1,000 bytes make the same amplification
+    // cheap here; the cap on enum entries is covered by the unit tests in `ksy.rs`.
+    let label = |i: usize| format!("l{i:03}{}", "x".repeat(996));
     let ksy_with_fields = |fields: usize| {
         let mut ksy = String::from("meta:\n  id: enum_amp\n  endian: le\n  license: MIT\nseq:\n");
         for i in 0..fields {
             ksy.push_str(&format!("  - id: f{i}\n    type: u1\n    enum: e\n"));
         }
-        ksy.push_str(&format!("enums:\n  e:\n    0: {label}\n"));
+        ksy.push_str("enums:\n  e:\n");
+        for i in 0..512 {
+            ksy.push_str(&format!("    {i}: {}\n", label(i)));
+        }
         ksy
     };
     let report = import_ksy_to_toml(&ksy_with_fields(2)).unwrap();
-    assert_eq!(report.toml.matches(label.as_str()).count(), 2);
+    assert_eq!(report.toml.matches(label(511).as_str()).count(), 2);
     assert!(report.warnings.is_empty());
     let res = import_ksy_to_toml(&ksy_with_fields(9));
     assert!(
         matches!(&res, Err(KsyError::TooLarge(msg)) if msg.contains("4194304 bytes of TOML")),
         "{res:?}"
     );
+}
+
+#[test]
+fn ksy_importer_shortens_enum_labels_over_the_schema_limit() {
+    // Schemas reject enum labels over 1 KiB. The importer shortens them at a character boundary
+    // (2-byte 'é' characters straddle byte 1,024 here) instead of producing a schema that fails.
+    let long = format!("a{}", "é".repeat(2000));
+    let ksy = format!(
+        "meta:\n  id: long_labels\n  endian: le\n  license: MIT\nseq:\n  - id: kind\n    \
+         type: u1\n    enum: k\nenums:\n  k:\n    0: short\n    1: \"{long}\"\n"
+    );
+    let report = import_ksy_to_toml(&ksy).unwrap();
+    assert_eq!(
+        report.warnings,
+        vec!["shortened 1 enum label(s) to the schema limit of 1024 bytes".to_owned()]
+    );
+    let shortened = format!("a{}", "é".repeat(511));
+    assert!(report.toml.contains(&format!("\"{shortened}\"")));
+    assert!(!report.toml.contains(&format!("{shortened}é")));
+    SchemaSpec::from_toml(&report.toml).unwrap();
 }
 
 fn build_ustar_entry(name: &[u8], size_field: &[u8; 12], total_len: usize) -> Vec<u8> {
