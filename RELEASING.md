@@ -9,7 +9,9 @@ Versions follow [Semantic Versioning](https://semver.org/). A prerelease carries
 ## 1. Bump the version
 
 The version is written down in four places. [`scripts/check-versions.sh`](scripts/check-versions.sh)
-checks that they agree: CI runs it on every pull request, and against the tag when a release is built.
+checks that `Cargo.toml`, the Windows resource script and the AppStream metainfo agree: CI runs it on
+every pull request, and against the tag when a release is built. A `Cargo.lock` that still has the
+old version fails CI's `--locked` builds.
 
 | File | Change |
 | :--- | :--- |
@@ -34,11 +36,12 @@ When a new minor series starts, update the supported versions table in [`SECURIT
 
 ```bash
 bash scripts/check-versions.sh --tag vX.Y.Z
-appstreamcli validate packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml  # if installed
+appstreamcli validate --no-net packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml  # if installed
 ```
 
-On Windows, run the script in Git Bash. If Git checked it out with CRLF line endings
-(`core.autocrlf=true`), bash cannot run it; run a copy without the carriage returns, as CI does:
+On Windows, run the script in Git Bash. [`.gitattributes`](.gitattributes) gives shell scripts LF line
+endings, which bash needs, even with `core.autocrlf=true`. If your copy still has CRLF line endings
+(for example in a checkout made before that rule), run a copy without the carriage returns, as CI does:
 
 ```bash
 tr -d '\r' < scripts/check-versions.sh > scripts/check-versions.lf.sh

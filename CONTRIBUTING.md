@@ -22,22 +22,34 @@ To keep Nybble fast, safe, and portable across VMs, containers, and Remote Deskt
 
 ## Pre-PR Verification Checklist
 
-Please run these checks locally before opening a pull request (matching [.github/workflows/ci.yml](.github/workflows/ci.yml)):
+Please run these checks locally before opening a pull request; [CI](.github/workflows/ci.yml) runs them too:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --release -p nybble-app -- --headless-check
-cargo run --release -p nybble-app -- validate-schema schemas/
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run --release --locked -p nybble-app -- --headless-check
+cargo run --release --locked -p nybble-app -- validate-schema schemas/
 python3 scripts/render-manifests.py --check
+bash scripts/check-versions.sh
 ```
 
-On Unix/macOS, also confirm no GPU backend crept into the default dependency tree:
+On Windows, the test checks that create 10 GiB files are skipped unless `NYBBLE_BIG_FILE_TESTS=1` is set, because those files are not sparse on NTFS and each one writes about 10 GiB; CI sets it.
+
+On Unix/macOS, also confirm no GPU backend crept into the default dependency tree (this fails, as in CI, if `cargo tree` itself fails):
 
 ```bash
-! cargo tree -p nybble-app | grep -qi wgpu
+tree="$(cargo tree -p nybble-app --locked)" && ! grep -qi wgpu <<<"$tree"
 ```
+
+If you change dependencies, also check advisories, licenses, bans, and sources (`deny.toml`) with the cargo-deny version CI uses (it needs Rust 1.95 or newer):
+
+```bash
+cargo install cargo-deny --locked --version 0.22.3
+cargo deny --locked check
+```
+
+CI also checks `scripts/*.sh` with `bash -n` and `shellcheck`, parses the PowerShell scripts, compiles `scripts/*.py`, and validates the desktop entry and AppStream metainfo in `packaging/linux/` with `desktop-file-validate` and `appstreamcli validate --no-net`.
 
 ## Contributing a Format Schema (`.toml` or `.ksy`)
 
@@ -71,14 +83,15 @@ Pass a scratch corpus directory first: libFuzzer writes new inputs into the firs
 
 ## Release Builds
 
-Tagged releases are built by [CI](.github/workflows/ci.yml). Linux binaries are linked against a **glibc 2.28** baseline with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild), so they run on any distribution with glibc 2.28 or newer, whatever glibc the build machine has. To reproduce the Linux bundle locally (inside a Python virtual environment):
+Tagged releases are built by [CI](.github/workflows/ci.yml); [RELEASING.md](RELEASING.md) describes how to cut one. Linux binaries are linked against a **glibc 2.28** baseline with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild), so they run on any distribution with glibc 2.28 or newer, whatever glibc the build machine has. To reproduce the Linux bundle locally, install the pinned `cargo-about`, which the script uses to generate `THIRD-PARTY-NOTICES.txt` before it builds anything, and, inside a Python virtual environment, the pinned `cargo-zigbuild` and Zig:
 
 ```bash
+cargo install --locked --version 0.9.3 --features cli cargo-about
 python3 -m pip install --require-hashes -r scripts/requirements-release-linux.txt
 ./scripts/package-linux.sh --glibc 2.28 --out-dir dist
 ```
 
-With `--glibc`, the script fails if the binary needs a newer glibc than the baseline. Without it, the script uses your normal toolchain and the binary requires your machine's glibc. The `.AppImage` is only produced when `appimagetool` is on `PATH`.
+With `--glibc`, the script reads the binary's glibc symbol versions with `objdump` (from binutils) and fails if it needs a newer glibc than the baseline. Without it, the script uses your normal toolchain and the binary requires your machine's glibc. The `.AppImage` is only produced when `appimagetool` is on `PATH`.
 
 ## Regenerating README Screenshots
 

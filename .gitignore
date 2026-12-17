@@ -9,3 +9,4 @@ crates/nybble-formats/fuzz/artifacts/
 crates/nybble-formats/fuzz/corpus/
 crates/*/fuzz/Cargo.lock
 crates/*/fuzz/coverage/
+__pycache__/

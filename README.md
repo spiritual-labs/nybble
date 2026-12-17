@@ -42,10 +42,10 @@ Inspired by classic editors like **HxD**, **Nybble** opens 4 KB headers and 50 G
 ## Features
 
 ### Instant 50 GB Editing & Configurable Grid
-- **Copy-on-write piece table over paged I/O:** Opens multi-gigabyte images in sub-millisecond time through a 64 KiB-page LRU reader (`55.3 us` cold / `0.08 us` warm `4 KiB` reads at `5 GiB`), with atomic safe writes, Undo/Redo, Revert to Saved, and Insert/Overwrite (`Cmd/Ctrl+I`).
+- **Copy-on-write piece table over paged I/O:** Opens multi-gigabyte images in sub-millisecond time through a 64 KiB-page LRU reader (`55.3 us` cold / `0.08 us` warm `4 KiB` reads at `5 GiB`), with atomic saves (edits that only overwrite bytes are written into the file in place when it is 64 MiB or larger, when it has other hard links on Unix, or when Nybble is not permitted to create a temporary file in its folder), Undo/Redo, Revert to Saved, and Insert/Overwrite (`Cmd/Ctrl+I`).
 - **Configurable CPU glyph-atlas viewport:** Crisp Noto Sans Mono grid supporting `8 / 16 / 32` bytes per row, `1 / 2 / 4 / 8` byte grouping, hex/decimal offsets, virtual base address rebasing (`--base-address`), `ASCII / Latin-1 / UTF-16LE / UTF-16BE / EBCDIC` text columns, and `Cmd/Ctrl+=` / `-` / `0` font zoom (`Normal`, `Medium`, `Large`).
 - **Orientation & navigation:** `64-bit` (`u64`/`f64`) virtual scrollbar without `f32` precision collapse, 256-bucket **Overview Minimap**, persistent colored range **Bookmarks**, **Dual-Pane Split View**, per-tab **Jump Back/Forward** (`Cmd/Ctrl+[` / `Cmd/Ctrl+]`), **Select Block** (`Cmd/Ctrl+E`), range expressions (`0x10..0x40`, `0x10 +64`), and one-click **Follow Pointer** for `u32`/`u64` targets.
-- **Multi-tab & portable workspaces:** Multi-file tabs (`Cmd/Ctrl+N` New Empty File, `Cmd/Ctrl+T`, `Cmd/Ctrl+W`, `Ctrl+Tab`), optional session restore, and portable `.nybble-workspace.toml` workspace files.
+- **Multi-tab & portable workspaces:** Multi-file tabs (`Cmd/Ctrl+N` New Empty File, `Cmd/Ctrl+T`, `Cmd/Ctrl+W`, `Ctrl+Tab`), optional session restore, and portable `.nybble-workspace.toml` workspace files (at most 2 MiB, 64 open tabs, and 10,000 bookmarks; relative paths resolve against the workspace file's folder, and a tab opens writable only if it sets `read_only = false`).
 
 ### Zero-Config Parsing, Safety & Custom Schemas
 - **Automatic structure detection:** Magic-byte sniffing + depth-capped, fuzz-tested lazy tree parsing (`PNG`, `ZIP/ZIP64`, `PE`, `ELF`, `Mach-O`, `SQLite`, `MP4`, `PDF`, `WAV`, `WASM`, `PCAP/PCAPNG`, `TAR`, `GZIP`, `Zstd`, `JPEG`, `WebP`, `GIF`, plus opt-in `Protobuf`), and 11 built-in TOML schemas (`BMP`, `DDS`, `FLAC`, `ICO`, `MBR`, `MIDI`, `NES`, `OGG`, `QOI`, `TGA`, `UF2`).
@@ -208,7 +208,7 @@ Measured via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./targe
 | **Random `4 KiB` read @ `5 GiB`** | **`55.3 us`** cold · **`0.08 us`** warm | Stateless `FileExt::read_at` + 64 KiB LRU cache |
 | **60×16 CPU RGBA8 grid (`1x` / `2x` HiDPI)** | **`1.175 ms`** (`~851 FPS`) / **`4.434 ms`** (`~226 FPS`) | `Noto Sans Mono` glyph atlas + overlays |
 | **Self-binary (`Mach-O`) parse + expand** | **`0.083 ms`** (`32` nodes) | Zero-config structure tree |
-| **Streaming SIMD search (`64 MiB`)** | **`8.44 GiB/s`** (`7.40 ms`) | `memchr::memmem` across 64 KiB windows |
+| **Streaming SIMD search (`64 MiB`)** | **`8.44 GiB/s`** (`7.40 ms`) | `memchr::memmem` across 1 MiB chunks |
 | **Aligned streaming diff (`16 MiB`)** | **`4.95 GiB/s`** (`3.16 ms`) | `O(1)` memory chunked comparison |
 | **Pure-Rust BLAKE3 hash (`16 MiB`)** | **`1.01 GiB/s`** (`15.54 ms`) | Single-threaded safe Rust Merkle hasher |
 | **10 GiB headless software check** | **`0.03 s`** wall · **`~35.5 MiB`** max RSS | Full open + PNG parse + scrub + `1x`/`2x` render |
@@ -247,7 +247,9 @@ nybble strings firmware.bin --min-len 6 --json
 nybble slice firmware.bin --offset 0x100 --length 256 -o header.bin
 ```
 
-The `--regex` example finds PNG images embedded in a firmware image. Patterns match raw bytes: write arbitrary byte values as `\xHH` (other characters match their UTF-8 encoding). Start the pattern with `(?s)` if `.` should also match newline bytes (`0x0A`), or with `(?i)` (or pass `-i`) for ASCII case-insensitive matching; `^` / `$` anchors are not supported.
+The `--regex` example finds PNG images embedded in a firmware image. Patterns match raw bytes: write arbitrary byte values as `\xHH` (other characters match their UTF-8 encoding). Start the pattern with `(?s)` if `.` should also match newline bytes (`0x0A`), or with `(?i)` (or pass `-i`) for ASCII case-insensitive matching; `^` / `$` anchors are not supported. A match is at most 4 KiB (4,096 bytes) long: a longer run, such as `\x00+` over 10,000 zero bytes, is reported as consecutive matches of up to 4 KiB, and a pattern that needs more bytes to match is not found. Repetition counts (`{n}`, `{m,n}`, `{n,}`) go up to 64 and groups nest at most 128 deep; a pattern that compiles to more than 1,024 states, such as `(a{64}){64}`, is rejected.
+
+Commands that write files (`-o`, `diff --export`, `split`), like the GUI's Save As and exports, write each one atomically through a temporary file next to it. On Unix they refuse to write through a symbolic link that another user could have placed to redirect the output (an output path that is itself a link in a world-writable directory such as `/tmp` always counts), or to replace a file that has other hard links; for a link, give the path of the file or directory it leads to instead.
 
 <details>
 <summary><strong>Sample real output:</strong> <code>nybble dump ... --markdown</code> &amp; <code>nybble inspect ... --export rust</code></summary>
@@ -353,7 +355,7 @@ Set the `NYBBLE_CONFIG_DIR` environment variable to use a different directory, f
 | `bookmarks/` | Bookmarks, one `.toml` file per bookmarked file, named after a hash of that file's full path |
 | `last-session.nybble-workspace.toml` | The tabs to reopen on launch, kept only while **Session Restore** is on |
 
-To reset, use **Reset Defaults** (keeps the recent-files list) or **Clear Recent** in Settings, or quit Nybble and delete `config.toml` or the whole directory; deleting the directory also removes your schemas, bookmarks, and saved session. Nybble starts with default settings when `config.toml` is missing.
+To reset, use **Reset Defaults** (keeps the recent-files list) or **Clear Recent** in Settings, or quit Nybble and delete `config.toml` or the whole directory; deleting the directory also removes your schemas, bookmarks, and saved session. Nybble starts with default settings when `config.toml` is missing. When `config.toml` or a bookmarks file holds something Nybble cannot read, it keeps the original as `<name>.invalid-<unix-seconds>` next to it (at most five such copies per file), uses what it could read, and says so in the status bar; a saved session that cannot be restored is moved aside under such a name.
 
 ---
 
@@ -387,9 +389,11 @@ Nybble supports three binary/text patch formats when exporting diffs or patching
 
 | Format | Extension | What It Does | Best For |
 | :--- | :--- | :--- | :--- |
-| **BPS (Verified Binary)** | `.bps` | Stores overwrites, inserts, and deletes compactly for files of any size, plus CRC32 checks on the source, target, and patch itself. | **Recommended default** for sharing reliable binary patches that refuse to corrupt the wrong file. |
+| **BPS (Verified Binary)** | `.bps` | Stores overwrites, inserts, and deletes compactly, plus CRC32 checks on the source, target, and patch itself. | **Recommended default** for sharing reliable binary patches that refuse to corrupt the wrong file. |
 | **IPS (Legacy Binary)** | `.ips` | Stores simple fixed-offset overwrites (plus RLE fills) without length shifting or checksum verification; capped at 16 MiB (`0xFFFFFF`). | Compatibility with older ROM hacking and legacy firmware tools. |
 | **Unified Hex (Text Diff)** | `.hexpatch` | Plain-text hunk diff listing the original (`-`) and new (`+`) hex bytes of each changed range, without surrounding context lines. | Code review, documentation, git diffs, and human inspection before applying. |
+
+Patches are applied in memory: the patch file and the patched result may each be at most 256 MiB (for IPS, the original file too). An exported IPS or BPS patch may carry at most 64 MiB of new bytes, and a Unified Hex export at most 16 MiB of changed bytes.
 
 ---
 
