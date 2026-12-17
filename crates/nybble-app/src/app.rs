@@ -39,8 +39,9 @@ use nybble_formats::{
 use crate::builtin_schemas::{append_builtin_schemas, is_builtin};
 use crate::cli::{parse_offset, parse_u64_arg};
 use crate::config::{
-    AppConfig, Bookmark, MemoryProfile, WorkspaceFile, WorkspaceTab, last_session_path,
-    load_file_bookmarks, save_file_bookmarks, user_schemas_dir,
+    AppConfig, Bookmark, MemoryProfile, WorkspaceBookmarkBudget, WorkspaceFile, WorkspaceSaveError,
+    WorkspaceTab, last_session_path, load_file_bookmarks, move_aside, save_file_bookmarks,
+    user_schemas_dir,
 };
 use crate::hex_grid::{
     ActivePane, BookmarkColor, BookmarkOverlay, DiffSpan, GridOverlays, HexFontSize, HexGridCanvas,
@@ -67,6 +68,14 @@ const MAX_FIND_ALL_RESULTS: usize = 20_000;
 const SYNC_WATCH_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESULTS_RENDERED: usize = 500;
 const SYNC_STATS_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Most tabs a workspace file may open (the last-session file is exempt): each tab keeps its file
+/// open, two with a diff, and 64 such tabs stay within macOS's default limit of 256 open files.
+const MAX_WORKSPACE_TABS: usize = 64;
+/// Most of the tabs a workspace file lists beyond [`MAX_WORKSPACE_TABS`] that are kept, unopened,
+/// for a save over that same file (see [`UnopenedWorkspaceTabs`]); such a save drops the others.
+/// With [`MAX_WORKSPACE_TABS`] and [`crate::config::MAX_WORKSPACE_BOOKMARKS`] it bounds what saving
+/// a workspace again writes (see [`crate::config::MAX_WORKSPACE_FILE_BYTES`]).
+const MAX_UNOPENED_WORKSPACE_TABS: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveNodeEdit {
@@ -892,6 +901,152 @@ pub struct LaunchConfig {
     pub config_dir: Option<PathBuf>,
 }
 
+/// How the entries of a workspace file are opened (see [`NybbleApp::workspace_entries`]).
+struct WorkspaceEntries<'a> {
+    /// Nybble's own last-session file.
+    is_session_file: bool,
+    /// Most tabs opened; the others are kept for a save over the same file.
+    tab_limit: usize,
+    /// What relative entries are relative to: the workspace file's folder, or the cwd for `None`.
+    base_dir: Option<&'a Path>,
+}
+
+impl WorkspaceEntries<'_> {
+    fn resolve(&self, entry: &Path) -> PathBuf {
+        match self.base_dir {
+            Some(dir) if entry.is_relative() => dir.join(entry),
+            _ => entry.to_path_buf(),
+        }
+    }
+}
+
+/// A workspace file as [`NybbleApp::read_workspace`] reads it, for
+/// [`NybbleApp::load_workspace_now`] to load.
+struct WorkspaceRead {
+    /// The tabs it opens, in the order it lists them.
+    tabs: Vec<WorkspaceReadTab>,
+    /// Which of `tabs` is made active.
+    active: usize,
+    /// The entries it lists beyond the tabs it may open, kept with absolute paths (see
+    /// [`UnopenedWorkspaceTabs`]), and how many it lists in all.
+    unopened: Vec<WorkspaceTab>,
+    unopened_count: usize,
+    /// Nybble's own last-session file.
+    is_session_file: bool,
+    /// For the status bar: the tabs skipped, those not opened, the bookmarks not loaded.
+    notes: Vec<String>,
+    /// How many of `tabs` are writable, and the one to name in the status bar with whether it
+    /// lies outside the workspace file's folder (such a tab is named first).
+    writable: usize,
+    first_writable: Option<(String, bool)>,
+    /// What was wrong with a bookmark store read for `tabs`, if anything.
+    bookmark_warning: Option<String>,
+}
+
+/// A tab [`NybbleApp::read_workspace`] opens.
+struct WorkspaceReadTab {
+    /// As listed, but with its paths resolved (see [`WorkspaceEntries::resolve`]), its cursor
+    /// within its file, and only the bookmarks it takes from the workspace (see
+    /// [`WorkspaceBookmarkBudget`]): none when `stored` has any.
+    entry: WorkspaceTab,
+    doc: Document,
+    /// The bookmarks stored for its file, which it shows instead of the workspace's when there are
+    /// any.
+    stored: Vec<Bookmark>,
+}
+
+impl WorkspaceReadTab {
+    /// What [`NybbleApp::build_workspace_file`] writes for this tab once it is loaded, but for the
+    /// bookmarks stored for its file, which are the user's own; or a little more: the tab may show
+    /// a lower `top_row`, and its schema and diff file are written only if they can be read.
+    fn as_saved(&self) -> WorkspaceTab {
+        WorkspaceTab {
+            path: absolute_path(&self.entry.path),
+            read_only: self.doc.read_only(),
+            format: self
+                .entry
+                .format
+                .as_deref()
+                .and_then(FormatKind::from_cli_name)
+                .map(|format| format.cli_name().to_owned()),
+            schema_path: self.entry.schema_path.as_deref().map(absolute_path),
+            diff_path: self.entry.diff_path.as_deref().map(absolute_path),
+            ..self.entry.clone()
+        }
+    }
+}
+
+/// `path: err` for a workspace tab that could not be opened, cut for the status bar.
+fn skipped_tab_note(path: &Path, err: &nybble_core::CoreError) -> String {
+    let shown = truncate_chars(&path.display().to_string(), 96);
+    format!("{shown}: {err}")
+}
+
+/// Tabs a workspace file lists beyond the [`MAX_WORKSPACE_TABS`] it opens, kept so that saving over
+/// that same file does not silently drop them.
+struct UnopenedWorkspaceTabs {
+    /// The workspace file they come from, see [`file_identity`].
+    source: PathBuf,
+    /// At most [`MAX_UNOPENED_WORKSPACE_TABS`], with absolute paths. One is forgotten once its
+    /// file is opened in a tab: the tab then stands for it (see
+    /// [`NybbleApp::adopt_unopened_workspace_tab`]).
+    tabs: Vec<WorkspaceTab>,
+    /// How many more the file lists: a save over it drops them.
+    dropped: usize,
+}
+
+impl UnopenedWorkspaceTabs {
+    /// Forgets those whose file is one of `open`, and returns them in the order listed.
+    fn forget_open(&mut self, open: &OpenFiles) -> Vec<WorkspaceTab> {
+        self.tabs
+            .extract_if(.., |tab| open.contains(&tab.path))
+            .collect()
+    }
+}
+
+/// Files open in tabs, for telling whether a workspace entry names one of them. An entry is
+/// resolved on disk (see [`file_identity`]) only when its file name is that of an open file: a
+/// workspace may come from someone else, and resolving a path it lists can reach a network share.
+struct OpenFiles {
+    /// The [`file_identity`] of each.
+    identities: HashSet<PathBuf>,
+    /// The file name of each, as given and as resolved (see [`file_name_key`]).
+    names: HashSet<String>,
+}
+
+impl OpenFiles {
+    fn new<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut open = Self {
+            identities: HashSet::new(),
+            names: HashSet::new(),
+        };
+        for path in paths {
+            let identity = file_identity(path);
+            open.names.extend(file_name_key(path));
+            open.names.extend(file_name_key(&identity));
+            open.identities.insert(identity);
+        }
+        open
+    }
+
+    /// Whether `path` may name one of the files: whether it has the file name of one. Cheap, as
+    /// nothing is resolved on disk; [`Self::contains`] tells for sure.
+    fn may_contain(&self, path: &Path) -> bool {
+        file_name_key(path).is_some_and(|name| self.names.contains(&name))
+    }
+
+    /// Whether `path` names one of the files.
+    fn contains(&self, path: &Path) -> bool {
+        self.may_contain(path) && self.identities.contains(&file_identity(path))
+    }
+}
+
+/// The file name of `path` in lower case, so that it also matches on file systems that ignore case.
+fn file_name_key(path: &Path) -> Option<String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+}
+
 struct TabSnapshot {
     doc: Document,
     tab_title: Option<String>,
@@ -998,6 +1153,11 @@ pub struct NybbleApp {
     config_dir: Option<PathBuf>,
     config: AppConfig,
     theme_mode: ThemeMode,
+    /// `--read-only`: every workspace loaded in this run opens its tabs read-only.
+    launch_read_only: bool,
+    /// The tabs the workspace file last loaded lists but did not open, for a later save to that
+    /// same file.
+    unopened_workspace_tabs: Option<UnopenedWorkspaceTabs>,
 
     window_id: Option<window::Id>,
     window_size: Size,
@@ -1106,15 +1266,20 @@ pub struct NybbleApp {
     last_ksy_warnings: Vec<String>,
     schema_create_name: String,
     status_message: String,
+    /// Why the last-session file could not be written when it was last due, shown after the status
+    /// message (see [`Self::status_text`]) until it can be written again. Kept apart from the
+    /// status message, which each tab keeps its own of, so that it is shown once whichever tab
+    /// is active.
+    last_session_note: Option<String>,
 }
 
 impl NybbleApp {
     pub fn boot(cfg: LaunchConfig) -> (Self, Task<Message>) {
-        let mut config = cfg
-            .config_dir
-            .as_deref()
-            .map(AppConfig::load_from_dir)
-            .unwrap_or_default();
+        let (mut config, config_warning) =
+            match cfg.config_dir.as_deref().map(AppConfig::load_from_dir) {
+                Some(loaded) => (loaded.value, loaded.warning),
+                None => (AppConfig::default(), None),
+            };
         let theme_mode = config.theme;
         let bytes_per_row = cfg.bytes_per_row.unwrap_or(config.bytes_per_row);
         let byte_group = match cfg.byte_group.unwrap_or(config.byte_group) {
@@ -1132,8 +1297,7 @@ impl NybbleApp {
         let first_file = cfg.files.first();
         let (doc, mut status_message, opened_cleanly) = match first_file {
             Some(path) => {
-                match Document::open_with_limits(path, initial_ro, page_cache_bytes, max_undo_steps)
-                {
+                match open_regular_file(path, initial_ro, page_cache_bytes, max_undo_steps) {
                     Ok(d) => {
                         let msg = format!("Opened {} ({} bytes)", path.display(), d.len());
                         (d, msg, true)
@@ -1169,18 +1333,15 @@ impl NybbleApp {
         if opened_cleanly && let Some(path) = first_file {
             config.record_recent(path);
             if let Some(cfg_dir) = &cfg.config_dir {
-                initial_bookmarks = load_file_bookmarks(cfg_dir, path);
+                let loaded = load_file_bookmarks(cfg_dir, path);
+                initial_bookmarks = loaded.value;
+                append_status_note(&mut status_message, loaded.warning.as_deref());
             }
         }
 
         let mut tabs_after = Vec::new();
         for extra_path in cfg.files.iter().skip(1) {
-            match Document::open_with_limits(
-                extra_path,
-                initial_ro,
-                page_cache_bytes,
-                max_undo_steps,
-            ) {
+            match open_regular_file(extra_path, initial_ro, page_cache_bytes, max_undo_steps) {
                 Ok(extra_doc) => {
                     config.record_recent(extra_path);
                     let extra_msg = format!(
@@ -1191,7 +1352,9 @@ impl NybbleApp {
                     let mut snap = TabSnapshot::new_empty(extra_doc, cfg.format, extra_msg);
                     snap.edit_mode = initial_edit_mode;
                     if let Some(cfg_dir) = &cfg.config_dir {
-                        snap.bookmarks = load_file_bookmarks(cfg_dir, extra_path);
+                        let loaded = load_file_bookmarks(cfg_dir, extra_path);
+                        snap.bookmarks = loaded.value;
+                        append_status_note(&mut status_message, loaded.warning.as_deref());
                     }
                     tabs_after.push(snap);
                 }
@@ -1339,6 +1502,8 @@ impl NybbleApp {
             config_dir: cfg.config_dir,
             config,
             theme_mode,
+            launch_read_only: cfg.read_only,
+            unopened_workspace_tabs: None,
             window_id: None,
             window_size: initial_size,
             scale_factor: 1.0,
@@ -1441,14 +1606,17 @@ impl NybbleApp {
             last_ksy_warnings: Vec::new(),
             schema_create_name: String::new(),
             status_message,
+            last_session_note: None,
         };
         app.refresh_installed_schema_catalog();
 
         if !app.bookmarks.is_empty() {
             app.refresh_grid();
         }
+        // The settings warning is appended last so that loading a workspace cannot hide it.
         if let Some(ws_path) = &cfg.workspace {
             let (_loaded, ws_task) = app.load_workspace_now(ws_path);
+            append_status_note(&mut app.status_message, config_warning.as_deref());
             return (app, ws_task);
         }
         if cfg.files.is_empty()
@@ -1460,14 +1628,21 @@ impl NybbleApp {
             if sess_path.is_file() {
                 let (loaded, ws_task) = app.load_workspace_now(&sess_path);
                 if loaded {
+                    append_status_note(&mut app.status_message, config_warning.as_deref());
                     return (app, ws_task);
                 }
-                let _ = std::fs::remove_file(&sess_path);
+                // Moved out of the way of this session's own, but not deleted: its files may come
+                // back, and a file this version cannot read may hold a session worth keeping.
+                let note = match move_aside(&sess_path) {
+                    Ok(copy) => format!("Last session kept as {}", copy.display()),
+                    Err(err) => format!("Last session file could not be kept aside: {err}"),
+                };
+                append_status_note(&mut app.status_message, Some(&note));
             }
         }
         let mut tasks = vec![app.spawn_parse_task(), app.spawn_minimap_task()];
         if let Some(diff_path) = &cfg.diff {
-            match Document::open_with_limits(diff_path, true, page_cache_bytes, None) {
+            match open_regular_file(diff_path, true, page_cache_bytes, None) {
                 Ok(right_doc) => {
                     let label = format!("Target (Right): {}", diff_path.display());
                     app.init_diff_session(right_doc, label, false);
@@ -1479,6 +1654,7 @@ impl NybbleApp {
                 }
             }
         }
+        append_status_note(&mut app.status_message, config_warning.as_deref());
         (app, Task::batch(tasks))
     }
 
@@ -2208,10 +2384,10 @@ impl NybbleApp {
                                 }
                                 self.config.record_recent(&path);
                                 self.save_config();
-                                self.persist_last_session();
                                 self.recompute_grid_layout();
                                 self.refresh_grid();
                                 self.status_message = format!("Saved {}", path.display());
+                                self.persist_last_session();
                                 if let Some(action) = self.after_save_action.take() {
                                     return self.execute_pending_action(action);
                                 }
@@ -3792,12 +3968,71 @@ impl NybbleApp {
                 Message::SaveWorkspacePicked,
             ),
             Message::SaveWorkspacePicked(Some(path)) => {
-                let ws = self.build_workspace_file();
+                let mut ws = self.build_workspace_file();
+                let open = OpenFiles::new(ws.tabs.iter().map(|tab| tab.path.as_path()));
+                let target = file_identity(&path);
+                // Saving over the workspace that was loaded keeps the tabs it lists but did not
+                // open, instead of silently shrinking it. Over another workspace file (or over
+                // that one in a later run, which restored only the tabs it opened), the save
+                // says which of the tabs it lists are not open, and so are dropped.
+                let carried = self
+                    .unopened_workspace_tabs
+                    .as_ref()
+                    .is_some_and(|unopened| unopened.source == target);
+                let not_open_note = if carried {
+                    None
+                } else {
+                    self.tabs_not_open_note(&path, &open)
+                };
+                let mut unopened = self
+                    .unopened_workspace_tabs
+                    .as_mut()
+                    .filter(|unopened| unopened.source == target);
+                let (kept, dropped) = match unopened.as_deref_mut() {
+                    Some(unopened) => {
+                        // A file open in a tab (opened since, or also listed among the tabs
+                        // that were opened) is written once, for its tab.
+                        unopened.forget_open(&open);
+                        ws.tabs.extend(unopened.tabs.iter().cloned());
+                        (unopened.tabs.len(), unopened.dropped)
+                    }
+                    None => (0, 0),
+                };
                 match ws.save_to_path(&path) {
                     Ok(()) => {
+                        // The file no longer lists the tabs dropped beyond the ones kept.
+                        if let Some(unopened) = unopened {
+                            unopened.dropped = 0;
+                        }
                         self.status_message = format!("Saved workspace to {}", path.display());
+                        if let Some(note) = not_open_note {
+                            self.status_message.push_str(&note);
+                        }
+                        // Those dropped come after the first `MAX_UNOPENED_WORKSPACE_TABS` tabs it
+                        // lists that were not opened, which are kept unless their file was opened
+                        // since: none may be left.
+                        let beyond = MAX_UNOPENED_WORKSPACE_TABS;
+                        let note = match (kept, dropped) {
+                            (0, 0) => String::new(),
+                            (0, dropped) => format!(
+                                " (dropped the {dropped} tab(s) it listed that were not opened, \
+                                 beyond the first {beyond})"
+                            ),
+                            (kept, 0) => {
+                                format!(" (kept the {kept} tab(s) it lists that were not opened)")
+                            }
+                            (kept, dropped) => format!(
+                                " (kept the {kept} tab(s) it lists that were not opened; dropped \
+                                 {dropped} more, beyond the first {beyond})"
+                            ),
+                        };
+                        self.status_message.push_str(&note);
                     }
-                    Err(err) => {
+                    Err(err @ WorkspaceSaveError::TooLarge { .. }) => {
+                        self.status_message =
+                            format!("Workspace not saved to {}: {err}", path.display());
+                    }
+                    Err(WorkspaceSaveError::Failed(err)) => {
                         self.status_message = err;
                     }
                 }
@@ -3825,12 +4060,21 @@ impl NybbleApp {
                 pick_open_workspace_task()
             }
             Message::OpenWorkspacePicked(Some(path)) => {
+                // Fail before asking to save changes for a workspace that cannot be loaded anyway.
+                if let Err(err) = ensure_workspace_file(&path) {
+                    self.status_message = err;
+                    return Task::none();
+                }
                 if self.save_in_progress() {
                     self.status_message =
                         "Wait for active save to finish before opening workspace".to_owned();
                     return Task::none();
                 }
                 if let Some(dirty_idx) = self.first_dirty_tab_index() {
+                    if let Err(err) = self.check_workspace_loadable(&path) {
+                        self.status_message = err;
+                        return Task::none();
+                    }
                     let switch_task = if dirty_idx != self.active_tab_index() {
                         self.switch_to_tab(dirty_idx)
                     } else {
@@ -4537,12 +4781,13 @@ impl NybbleApp {
                 self.config.restore_last_session = val;
                 self.save_config();
                 if val {
-                    self.persist_last_session();
                     self.status_message = "Session auto-restore on launch: ON".to_owned();
+                    self.persist_last_session();
                 } else {
                     if let Some(dir) = &self.config_dir {
                         let _ = std::fs::remove_file(last_session_path(dir));
                     }
+                    self.last_session_note = None;
                     self.status_message = "Session auto-restore on launch: OFF".to_owned();
                 }
                 Task::none()
@@ -9875,7 +10120,7 @@ impl NybbleApp {
                 self.doc.len(),
                 sel_info,
                 mode_label,
-                self.status_message
+                self.status_text()
             ))
             .size(12),
         ]
@@ -10731,6 +10976,11 @@ impl NybbleApp {
     }
 
     fn request_open_path(&mut self, path: PathBuf) -> Task<Message> {
+        // Fail before asking to save changes for a path that cannot be opened anyway.
+        if let Err(err) = ensure_regular_file(&path) {
+            self.status_message = format!("Open failed: {}", nybble_core::CoreError::Io(err));
+            return Task::none();
+        }
         if self.doc.is_dirty() {
             self.close_all_modals();
             self.pending_confirm = Some(PendingAction::OpenPath(path));
@@ -10748,7 +10998,7 @@ impl NybbleApp {
         path: &Path,
         read_only: bool,
     ) -> Result<Document, nybble_core::CoreError> {
-        Document::open_with_limits(
+        open_regular_file(
             path,
             read_only,
             self.config.memory_profile.page_cache_bytes(),
@@ -10853,7 +11103,12 @@ impl NybbleApp {
         self.status_message = format!("Grid font size: {}", size.label());
     }
 
-    fn persist_last_session(&self) {
+    /// Writes the open tabs to the last-session file when session restore is on (removes it when
+    /// no tab has a file). A session too large to be read back is not written: the previous file
+    /// is left as it was, and the status bar says so (see [`Self::last_session_note`]) until a
+    /// later call writes it.
+    fn persist_last_session(&mut self) {
+        self.last_session_note = None;
         if !self.config.restore_last_session {
             return;
         }
@@ -10864,9 +11119,19 @@ impl NybbleApp {
         let ws = self.build_workspace_file();
         if ws.tabs.is_empty() {
             let _ = std::fs::remove_file(sess_path);
-        } else {
-            let _ = ws.save_private_to_path(&sess_path);
+        } else if let Err(err @ WorkspaceSaveError::TooLarge { .. }) =
+            ws.save_private_to_path(&sess_path)
+        {
+            self.last_session_note = Some(format!("Last session not saved: {err}"));
         }
+    }
+
+    /// The status message as the status bar shows it: followed by [`Self::last_session_note`]
+    /// while there is one.
+    fn status_text(&self) -> String {
+        let mut text = self.status_message.clone();
+        append_status_note(&mut text, self.last_session_note.as_deref());
+        text
     }
 
     fn perform_revert_to_saved(&mut self) -> Task<Message> {
@@ -11065,11 +11330,14 @@ impl NybbleApp {
         self.watch_prev_doc = None;
         self.nav_back.clear();
         self.nav_forward.clear();
-        self.bookmarks = self
-            .config_dir
-            .as_deref()
-            .map(|dir| load_file_bookmarks(dir, &path))
-            .unwrap_or_default();
+        let (bookmarks, bookmark_warning) = match self.config_dir.as_deref() {
+            Some(dir) => {
+                let loaded = load_file_bookmarks(dir, &path);
+                (loaded.value, loaded.warning)
+            }
+            None => (Vec::new(), None),
+        };
+        self.bookmarks = bookmarks;
         self.bookmark_input.clear();
         self.split = None;
         self.find_results = None;
@@ -11099,9 +11367,11 @@ impl NybbleApp {
         self.context_menu = None;
         self.config.record_recent(&path);
         self.save_config();
-        self.persist_last_session();
+        self.adopt_unopened_workspace_tab(&path);
         self.tab_title = None;
         self.status_message = format!("Opened {} ({} bytes)", path.display(), self.doc.len());
+        append_status_note(&mut self.status_message, bookmark_warning.as_deref());
+        self.persist_last_session();
         self.refresh_grid();
         let stats_task = self.refresh_selection_stats();
         Task::batch([
@@ -11659,6 +11929,12 @@ impl NybbleApp {
                 pick_open_workspace_task()
             }
             PendingAction::OpenWorkspacePath(path) => {
+                // Checked again before any tab is closed: the file may have changed while the user
+                // answered the prompt.
+                if let Err(err) = self.check_workspace_loadable(&path) {
+                    self.status_message = err;
+                    return Task::none();
+                }
                 if discarded {
                     if self.doc.is_dirty() && self.tab_count() > 1 {
                         let active = self.active_tab_index();
@@ -13512,6 +13788,30 @@ impl NybbleApp {
         self.switch_to_tab(prev)
     }
 
+    /// Called once `path` is open in the active tab, with the bookmarks stored for it: the entry
+    /// kept for that file by the workspace last loaded, which did not open it, is forgotten, so
+    /// that a save over that workspace lists the file once, for its tab, and not at all once the
+    /// tab is closed. So that such a save keeps what the entry held, the tab takes on its
+    /// bookmarks, unless bookmarks are stored for the file (as when the workspace opens a tab),
+    /// and its position.
+    fn adopt_unopened_workspace_tab(&mut self, path: &Path) {
+        let Some(unopened) = &mut self.unopened_workspace_tabs else {
+            return;
+        };
+        let forgotten = unopened.forget_open(&OpenFiles::new([path]));
+        let Some(entry) = forgotten.into_iter().next() else {
+            return;
+        };
+        if self.bookmarks.is_empty() {
+            self.bookmarks = entry.bookmarks;
+        }
+        self.cursor = match self.doc.len() {
+            0 => 0,
+            len => entry.cursor.min(len - 1),
+        };
+        self.top_row = entry.top_row.min(self.max_top_row());
+    }
+
     fn open_path_in_new_tab(&mut self, path: PathBuf, read_only: bool) -> Task<Message> {
         if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before opening tab".to_owned();
@@ -13538,17 +13838,18 @@ impl NybbleApp {
         fresh.edit_mode = self.config.default_edit_mode.into();
         let prev_active = self.swap_active_tab_with(fresh);
         self.tabs_before.push(prev_active);
-        self.bookmarks = self
-            .config_dir
-            .as_deref()
-            .map(|dir| load_file_bookmarks(dir, &path))
-            .unwrap_or_default();
+        if let Some(dir) = self.config_dir.as_deref() {
+            let loaded = load_file_bookmarks(dir, &path);
+            self.bookmarks = loaded.value;
+            append_status_note(&mut self.status_message, loaded.warning.as_deref());
+        }
 
         self.grid_config.base_address = self.base_address;
         self.base_address_input = format!("0x{:X}", self.base_address);
         self.crc_result = None;
         self.results_filter_focused = false;
         self.recompute_grid_layout();
+        self.adopt_unopened_workspace_tab(&path);
         self.refresh_grid();
         self.persist_last_session();
         let stats_task = self.refresh_selection_stats();
@@ -13928,15 +14229,17 @@ impl NybbleApp {
                 mapped_active = tabs.len();
                 saw_active = true;
             }
+            // Absolute, because relative entries resolve against the workspace file's directory
+            // when loaded, while a document opened by a relative path is relative to the cwd.
             tabs.push(WorkspaceTab {
-                path: p.to_path_buf(),
+                path: absolute_path(p),
                 read_only,
                 cursor,
                 top_row,
                 base_address,
                 format: explicit_format.map(|f| f.cli_name().to_owned()),
-                schema_path: schema_path.cloned(),
-                diff_path,
+                schema_path: schema_path.map(|sp| absolute_path(sp)),
+                diff_path: diff_path.map(|dp| absolute_path(&dp)),
                 bookmarks: bookmarks.to_vec(),
             });
         };
@@ -14000,82 +14303,297 @@ impl NybbleApp {
         }
     }
 
+    /// How [`Self::load_workspace_now`] reads the entries of the workspace file at `path`.
+    fn workspace_entries<'a>(&self, path: &'a Path) -> WorkspaceEntries<'a> {
+        // Nybble's own last-session file restores every tab of the previous session, and keeps
+        // resolving relative entries against the cwd, which is how older versions wrote them (they
+        // are written as absolute paths now).
+        let is_session_file = self
+            .config_dir
+            .as_deref()
+            .is_some_and(|dir| last_session_path(dir) == path);
+        WorkspaceEntries {
+            is_session_file,
+            tab_limit: if is_session_file {
+                usize::MAX
+            } else {
+                MAX_WORKSPACE_TABS
+            },
+            base_dir: (!is_session_file).then(|| path.parent().unwrap_or(Path::new(""))),
+        }
+    }
+
+    /// For the status bar after a save over the workspace file at `path`: how many of the tabs it
+    /// lists are not among the files `open`, and so are dropped, naming the first of them. `None`
+    /// when there are none, or no such file can be loaded.
+    fn tabs_not_open_note(&self, path: &Path, open: &OpenFiles) -> Option<String> {
+        ensure_workspace_file(path).ok()?;
+        let ws = WorkspaceFile::load_from_path(path).ok()?;
+        let entries = self.workspace_entries(path);
+        // Every tab is counted. Telling whether one is open resolves it on disk only when it has
+        // the name of an open file (see [`OpenFiles`]: a listed path can reach a network share),
+        // and at most this many are resolved: tabs beyond that are left out, and the count is
+        // then a lower bound.
+        let mut lookups = MAX_WORKSPACE_TABS + MAX_UNOPENED_WORKSPACE_TABS;
+        let mut unchecked = false;
+        let mut count = 0usize;
+        let mut first = None;
+        for tab in &ws.tabs {
+            let tab_path = entries.resolve(&tab.path);
+            if open.may_contain(&tab_path) {
+                if lookups == 0 {
+                    unchecked = true;
+                    continue;
+                }
+                lookups -= 1;
+                if open.contains(&tab_path) {
+                    continue;
+                }
+            }
+            count += 1;
+            first.get_or_insert(tab_path);
+        }
+        let first = truncate_chars_from_left(&absolute_path(&first?).display().to_string(), 96);
+        let count = if unchecked {
+            format!("at least {count}")
+        } else {
+            format!("the {count}")
+        };
+        Some(format!(
+            " (dropped {count} tab(s) it listed that are not open, first: {first})"
+        ))
+    }
+
+    /// Fails, with the status message to show, for a workspace that [`Self::load_workspace_now`]
+    /// would refuse (see [`Self::read_workspace`]). Checked before asking to save changes, and
+    /// again before any tab is closed, so that a workspace that cannot be loaded costs no edits.
+    fn check_workspace_loadable(&self, path: &Path) -> Result<(), String> {
+        self.read_workspace(path).map(drop)
+    }
+
+    /// Reads the workspace file at `path` and opens the files of the tabs it opens, as
+    /// [`Self::load_workspace_now`] loads it, changing nothing. Fails, with the status message to
+    /// show, for a file [`ensure_workspace_file`] refuses, one that does not parse, one none of
+    /// whose tabs it would open can be read, and one Nybble could not save again: what a save of
+    /// it writes, which has absolute paths and may escape characters at more length than the file
+    /// does, must not be larger than [`MAX_WORKSPACE_FILE_BYTES`].
+    fn read_workspace(&self, path: &Path) -> Result<WorkspaceRead, String> {
+        ensure_workspace_file(path)?;
+        let mut ws = WorkspaceFile::load_from_path(path)?;
+        let entries = self.workspace_entries(path);
+        let mut unopened = ws.tabs.split_off(entries.tab_limit.min(ws.tabs.len()));
+        let unopened_count = unopened.len();
+        unopened.truncate(MAX_UNOPENED_WORKSPACE_TABS);
+        let resolve = |entry: &Path| entries.resolve(entry);
+        // Kept with absolute paths, so that they still name the same files after a save.
+        for tab in &mut unopened {
+            tab.path = absolute_path(&resolve(&tab.path));
+            tab.schema_path = tab
+                .schema_path
+                .as_deref()
+                .map(|p| absolute_path(&resolve(p)));
+            tab.diff_path = tab.diff_path.as_deref().map(|p| absolute_path(&resolve(p)));
+        }
+        let force_read_only = self.launch_read_only || self.config.default_read_only;
+
+        let mut tabs: Vec<WorkspaceReadTab> = Vec::new();
+        let mut active = 0usize;
+        let mut skipped = 0usize;
+        let mut first_skip: Option<String> = None;
+        let mut writable = 0usize;
+        let mut first_writable: Option<(String, bool)> = None;
+        let workspace_dir = file_identity(
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        );
+        let mut bookmark_warning: Option<String> = None;
+        let mut bookmark_budget = WorkspaceBookmarkBudget::default();
+
+        for (orig_idx, mut entry) in ws.tabs.into_iter().enumerate() {
+            entry.path = resolve(&entry.path);
+            let read_only = entry.read_only || force_read_only;
+            let doc = match self.open_doc_with_budget(&entry.path, read_only) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    skipped += 1;
+                    first_skip.get_or_insert_with(|| skipped_tab_note(&entry.path, &err));
+                    continue;
+                }
+            };
+            if !doc.read_only() {
+                writable += 1;
+                // Named as the file it really is: `..`, `.` and symlinks can make an entry seem to
+                // stay in the workspace's folder, and a long path keeps its file name in view.
+                let real =
+                    std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                let outside = !real.starts_with(&workspace_dir);
+                if first_writable
+                    .as_ref()
+                    .is_none_or(|&(_, named_outside)| outside && !named_outside)
+                {
+                    let shown = truncate_chars_from_left(&real.display().to_string(), 96);
+                    first_writable = Some((shown, outside));
+                }
+            }
+            if orig_idx == ws.active_tab {
+                active = tabs.len();
+            }
+            entry.schema_path = entry.schema_path.as_deref().map(resolve);
+            entry.diff_path = entry.diff_path.as_deref().map(resolve);
+            entry.cursor = match doc.len() {
+                0 => 0,
+                len => entry.cursor.min(len - 1),
+            };
+
+            // Bookmarks stored for this file win. Otherwise the workspace's own bookmarks show in
+            // this tab only; like any tab's bookmarks, they reach the bookmark store only when the
+            // user edits them or saves the file.
+            let stored = match self.config_dir.as_deref() {
+                Some(dir) => {
+                    let stored = load_file_bookmarks(dir, &entry.path);
+                    if bookmark_warning.is_none() {
+                        bookmark_warning = stored.warning;
+                    }
+                    stored.value
+                }
+                None => Vec::new(),
+            };
+            if stored.is_empty() {
+                bookmark_budget.take(&mut entry.bookmarks);
+            } else {
+                entry.bookmarks = Vec::new();
+            }
+            tabs.push(WorkspaceReadTab { entry, doc, stored });
+        }
+
+        // Kept for a save, after those of the tabs it opens.
+        for tab in &mut unopened {
+            bookmark_budget.take(&mut tab.bookmarks);
+        }
+
+        let mut notes = Vec::new();
+        if let Some(reason) = &first_skip {
+            notes.push(format!("{skipped} skipped, first: {reason}"));
+        }
+        if unopened_count > 0 {
+            let mut note = format!(
+                "{unopened_count} more not opened: a workspace opens at most {MAX_WORKSPACE_TABS} tabs"
+            );
+            if unopened_count > unopened.len() {
+                note.push_str(&format!(
+                    ", and saving over it keeps {MAX_UNOPENED_WORKSPACE_TABS} of them"
+                ));
+            }
+            notes.push(note);
+        }
+        notes.extend(bookmark_budget.note());
+
+        if tabs.is_empty() {
+            if notes.is_empty() {
+                notes.push("it lists no tabs".to_owned());
+            }
+            return Err(format!(
+                "Workspace {} has no readable files ({})",
+                path.display(),
+                notes.join("; ")
+            ));
+        }
+
+        // Nybble never writes a workspace it cannot read back, so it would not save this one
+        // again: not even over itself, which also writes the entries it does not open.
+        let as_saved = WorkspaceFile {
+            version: 1,
+            active_tab: active,
+            tabs: tabs
+                .iter()
+                .map(WorkspaceReadTab::as_saved)
+                .chain(unopened.iter().cloned())
+                .collect(),
+        };
+        if let Err(err @ WorkspaceSaveError::TooLarge { .. }) = as_saved.to_text() {
+            return Err(format!(
+                "Workspace {} not opened: as Nybble would save it, {err}",
+                path.display()
+            ));
+        }
+
+        Ok(WorkspaceRead {
+            tabs,
+            active,
+            unopened,
+            unopened_count,
+            is_session_file: entries.is_session_file,
+            notes,
+            writable,
+            first_writable,
+            bookmark_warning,
+        })
+    }
+
+    /// Replaces the open tabs with those listed in the workspace file at `path`. A workspace may
+    /// come from someone else, so it opens only regular files, resolves relative entries against
+    /// its own directory, honours `--read-only` and the user's read-only default, reports the tabs
+    /// it opened writable, does not write its bookmarks to the bookmark store, and opens at most
+    /// [`MAX_WORKSPACE_TABS`] tabs unless it is Nybble's own last-session file (the others are
+    /// kept for a save to the same file). Nothing changes when it is refused (see
+    /// [`Self::read_workspace`]).
     fn load_workspace_now(&mut self, path: &Path) -> (bool, Task<Message>) {
-        let ws = match WorkspaceFile::load_from_path(path) {
-            Ok(w) => w,
+        let WorkspaceRead {
+            tabs,
+            active: target_active,
+            unopened,
+            unopened_count,
+            is_session_file,
+            notes: mut load_notes,
+            writable,
+            first_writable,
+            bookmark_warning,
+        } = match self.read_workspace(path) {
+            Ok(read) => read,
             Err(err) => {
                 self.status_message = err;
                 return (false, Task::none());
             }
         };
 
-        let mut snapshots: Vec<TabSnapshot> = Vec::new();
-        let mut diff_paths: Vec<Option<PathBuf>> = Vec::new();
-        let mut target_active = 0usize;
-        let mut skipped = 0usize;
-        let mut loaded_paths: Vec<PathBuf> = Vec::new();
-
-        for (orig_idx, tab) in ws.tabs.into_iter().enumerate() {
-            if tab.path.is_dir() {
-                skipped += 1;
-                continue;
-            }
-            let Ok(doc) = self.open_doc_with_budget(&tab.path, tab.read_only) else {
-                skipped += 1;
-                continue;
-            };
-            if orig_idx == ws.active_tab {
-                target_active = snapshots.len();
-            }
-            let explicit_format = tab.format.as_deref().and_then(FormatKind::from_cli_name);
-            let msg = format!("Opened {} ({} bytes)", tab.path.display(), doc.len());
+        let mut snapshots: Vec<TabSnapshot> = Vec::with_capacity(tabs.len());
+        let mut diff_paths: Vec<Option<PathBuf>> = Vec::with_capacity(tabs.len());
+        let mut loaded_paths: Vec<PathBuf> = Vec::with_capacity(tabs.len());
+        for WorkspaceReadTab { entry, doc, stored } in tabs {
+            let explicit_format = entry.format.as_deref().and_then(FormatKind::from_cli_name);
+            let msg = format!("Opened {} ({} bytes)", entry.path.display(), doc.len());
             let mut snap = TabSnapshot::new_empty(doc, explicit_format, msg);
             snap.edit_mode = self.config.default_edit_mode.into();
-            if let Some(sp) = &tab.schema_path
-                && let Ok(spec) = self.schema_registry.load_file(sp)
+            if let Some(sp) = entry.schema_path
+                && ensure_regular_file(&sp).is_ok()
+                && let Ok(spec) = self.schema_registry.load_file(&sp)
             {
                 snap.explicit_schema = Some(spec);
-                snap.explicit_schema_path = Some(sp.clone());
+                snap.explicit_schema_path = Some(sp);
             }
-            let doc_len = snap.doc.len();
-            snap.base_address = tab.base_address;
-            snap.cursor = if doc_len == 0 {
-                0
+            snap.base_address = entry.base_address;
+            snap.cursor = entry.cursor;
+            snap.top_row = entry.top_row;
+            snap.bookmarks = if stored.is_empty() {
+                entry.bookmarks
             } else {
-                tab.cursor.min(doc_len - 1)
+                stored
             };
-            snap.top_row = tab.top_row;
-
-            let mut bm = self
-                .config_dir
-                .as_deref()
-                .map(|dir| load_file_bookmarks(dir, &tab.path))
-                .unwrap_or_default();
-            if bm.is_empty() && !tab.bookmarks.is_empty() {
-                bm = tab.bookmarks.clone();
-                if let Some(dir) = self.config_dir.as_deref() {
-                    let _ = save_file_bookmarks(dir, &tab.path, &bm);
-                }
-            }
-            snap.bookmarks = bm;
-
-            loaded_paths.push(tab.path);
-            diff_paths.push(tab.diff_path);
+            diff_paths.push(entry.diff_path);
+            loaded_paths.push(entry.path);
             snapshots.push(snap);
-        }
-
-        if snapshots.is_empty() {
-            self.status_message = format!(
-                "Workspace {} has no readable files ({skipped} skipped)",
-                path.display()
-            );
-            return (false, Task::none());
         }
 
         self.close_all_modals();
         self.cancel_non_save_ops();
         self.pending_confirm = None;
         self.after_save_action = None;
+        self.unopened_workspace_tabs = (unopened_count > 0).then(|| UnopenedWorkspaceTabs {
+            source: file_identity(path),
+            dropped: unopened_count - unopened.len(),
+            tabs: unopened,
+        });
         for p in &loaded_paths {
             self.config.record_recent(p);
         }
@@ -14109,8 +14627,7 @@ impl NybbleApp {
                 .zip(diff_paths.iter().skip(target_active + 1)),
         ) {
             if let Some(dp) = diff_path
-                && let Ok(right_doc) =
-                    Document::open_with_limits(dp, true, page_cache_bytes, max_undo_steps)
+                && let Ok(right_doc) = open_regular_file(dp, true, page_cache_bytes, max_undo_steps)
             {
                 let mut right_renderer = HexGridRenderer::new();
                 let bpr = self.grid_config.bytes_per_row;
@@ -14198,14 +14715,23 @@ impl NybbleApp {
         self.refresh_right_grid();
 
         let opened = self.tab_count();
-        self.status_message = if skipped > 0 {
-            format!(
-                "Opened workspace {} ({opened} tab(s), {skipped} skipped)",
-                path.display()
-            )
-        } else {
-            format!("Opened workspace {} ({opened} tab(s))", path.display())
+        // A workspace from someone else can list any file the user may write, such as
+        // ~/.ssh/authorized_keys, with `read_only = false`: never open one writable silently.
+        let tabs_note = match first_writable.filter(|_| !is_session_file) {
+            Some((first, _)) if writable == 1 => format!("{opened} tab(s), 1 writable: {first}"),
+            Some((first, true)) => format!(
+                "{opened} tab(s), {writable} writable, first outside the workspace's folder: {first}"
+            ),
+            Some((first, false)) => format!("{opened} tab(s), {writable} writable, first: {first}"),
+            None => format!("{opened} tab(s)"),
         };
+        load_notes.insert(0, tabs_note);
+        self.status_message = format!(
+            "Opened workspace {} ({})",
+            path.display(),
+            load_notes.join("; ")
+        );
+        append_status_note(&mut self.status_message, bookmark_warning.as_deref());
 
         let mut tasks = vec![
             self.refresh_selection_stats(),
@@ -15231,6 +15757,71 @@ fn pick_export_hex_dump_task() -> Task<Message> {
         },
         Message::ExportHexDumpPicked,
     )
+}
+
+/// Opens `path` as a document once [`ensure_regular_file`] accepts it.
+fn open_regular_file(
+    path: &Path,
+    read_only: bool,
+    page_cache_bytes: usize,
+    max_undo_steps: Option<usize>,
+) -> Result<Document, nybble_core::CoreError> {
+    ensure_regular_file(path)?;
+    Document::open_with_limits(path, read_only, page_cache_bytes, max_undo_steps)
+}
+
+/// Rejects anything but a regular file (after following symlinks). Opening a FIFO blocks the UI
+/// thread until a writer appears, and directories and devices have no file length to page through.
+fn ensure_regular_file(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_file() {
+        return Ok(());
+    }
+    let what = if meta.is_dir() {
+        "a directory, not a regular file"
+    } else {
+        "not a regular file (FIFO, socket or device)"
+    };
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, what))
+}
+
+/// Fails, with the status message to show, for a workspace file that cannot be loaded anyway: one
+/// that is not a regular file (reading a FIFO would block the UI thread until a writer appears)
+/// or is too large (see [`WorkspaceFile::check_size`]). Checked before asking to save changes.
+fn ensure_workspace_file(path: &Path) -> Result<(), String> {
+    ensure_regular_file(path)
+        .map_err(|err| format!("failed to read workspace {}: {err}", path.display()))?;
+    WorkspaceFile::check_size(path)
+}
+
+/// Appends `note`, if any, to a status line as one more ` | `-separated part.
+fn append_status_note(status: &mut String, note: Option<&str>) {
+    if let Some(note) = note {
+        status.push_str(" | ");
+        status.push_str(note);
+    }
+}
+
+/// `path` made absolute against the current directory (unchanged if that fails).
+fn absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` with symlinks resolved when it exists (absolute otherwise), for telling whether two
+/// paths name the same file.
+fn file_identity(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path))
+}
+
+/// `s` cut to its last `max_chars` characters, after "...", when it is longer: for a path, whose
+/// file name is at the end.
+fn truncate_chars_from_left(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    let tail: String = s.chars().skip(count - max_chars).collect();
+    format!("...{tail}")
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -19029,7 +19620,9 @@ verify = { algo = "crc32", start = 0, len = 6 }
             result: Ok(()),
         });
         assert_eq!(
-            crate::config::load_file_bookmarks(&cfg_dir, &saved_as).len(),
+            crate::config::load_file_bookmarks(&cfg_dir, &saved_as)
+                .value
+                .len(),
             1
         );
 
@@ -20788,6 +21381,1694 @@ kind = "u32"
         assert!(user_schemas_dir(&cfg_dir).join("crpk-gui-2.toml").exists());
     }
 
+    fn workspace_tab(path: &std::path::Path) -> crate::config::WorkspaceTab {
+        crate::config::WorkspaceTab {
+            path: path.to_path_buf(),
+            read_only: false,
+            cursor: 0,
+            top_row: 0,
+            base_address: 0,
+            format: None,
+            schema_path: None,
+            diff_path: None,
+            bookmarks: Vec::new(),
+        }
+    }
+
+    fn save_workspace(path: &std::path::Path, tabs: Vec<crate::config::WorkspaceTab>) {
+        crate::config::WorkspaceFile {
+            version: 1,
+            active_tab: 0,
+            tabs,
+        }
+        .save_to_path(path)
+        .unwrap();
+    }
+
+    #[test]
+    fn workspace_with_too_many_tabs_is_capped() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, [1u8; 16]).unwrap();
+        let ws_path = dir.path().join("many.nybble-workspace.toml");
+        save_workspace(
+            &ws_path,
+            vec![workspace_tab(&file); super::MAX_WORKSPACE_TABS + 6],
+        );
+
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+        assert_eq!(super::MAX_WORKSPACE_TABS, 64);
+        assert!(
+            app.status_message.contains(&format!(
+                "(64 tab(s), 64 writable, first: {}; 6 more not opened: a workspace opens at most \
+                 64 tabs)",
+                std::fs::canonicalize(&file).unwrap().display()
+            )),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn last_session_restores_more_tabs_than_a_workspace_may_open() {
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, [1u8; 16]).unwrap();
+        save_workspace(
+            &crate::config::last_session_path(&cfg_dir),
+            vec![workspace_tab(&file); super::MAX_WORKSPACE_TABS + 6],
+        );
+
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS + 6);
+    }
+
+    #[test]
+    fn workspace_relative_paths_resolve_against_the_workspace_directory() {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("a.bin"), [0xA1u8; 32]).unwrap();
+        std::fs::write(bundle.join("b.bin"), [0xB2u8; 32]).unwrap();
+        let ws_path = bundle.join("rel.nybble-workspace.toml");
+        std::fs::write(
+            &ws_path,
+            "[[tabs]]\npath = \"a.bin\"\nread_only = false\ndiff_path = \"b.bin\"\n",
+        )
+        .unwrap();
+        // Tests run in the crate directory, where a cwd-relative lookup would find nothing.
+        assert!(!std::path::Path::new("a.bin").exists());
+
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), 1, "{}", app.status_message);
+        assert_eq!(app.doc.path(), Some(bundle.join("a.bin").as_path()));
+        assert!(!app.doc.read_only());
+        let diff = app.diff.as_ref().expect("relative diff_path opens too");
+        assert_eq!(diff.right_doc.path(), Some(bundle.join("b.bin").as_path()));
+    }
+
+    #[test]
+    fn saved_workspaces_store_absolute_paths_and_old_session_files_still_restore() {
+        // Tests run in the crate directory, so this is a document opened by a relative path.
+        let rel = std::path::PathBuf::from("Cargo.toml");
+        assert!(rel.is_file());
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![rel.clone()],
+            read_only: true,
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.doc.path(), Some(rel.as_path()));
+        let ws = app.build_workspace_file();
+        assert_eq!(
+            ws.tabs[0].path,
+            std::env::current_dir().unwrap().join("Cargo.toml")
+        );
+
+        // A last-session file from an older version, with a cwd-relative path, still restores.
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        std::fs::write(
+            crate::config::last_session_path(&cfg_dir),
+            "[[tabs]]\npath = \"Cargo.toml\"\nread_only = true\n",
+        )
+        .unwrap();
+        let (restored, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(restored.doc.path(), Some(rel.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_paths_are_rejected_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+        assert!(std::fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        let err = super::ensure_regular_file(&fifo).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Safety net for regressions: opening the FIFO for writing releases a reader blocked in
+        // open(), so a broken guard fails the assertions below instead of hanging the test run.
+        let done = Arc::new(AtomicBool::new(false));
+        let releaser = {
+            let (done, fifo) = (Arc::clone(&done), fifo.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let _ = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&fifo);
+                }
+            })
+        };
+
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, [7u8; 16]).unwrap();
+        let ws_path = dir.path().join("fifo.nybble-workspace.toml");
+        save_workspace(&ws_path, vec![workspace_tab(&fifo), workspace_tab(&file)]);
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.doc.path(), Some(file.as_path()));
+        assert!(
+            app.status_message.contains("1 skipped")
+                && app.status_message.contains("not a regular file"),
+            "{}",
+            app.status_message
+        );
+
+        // Drag-and-drop / recent files: refused up front, without a save prompt.
+        app.doc.write_byte(0, 0x55, EditMode::Overwrite).unwrap();
+        let _ = app.update(Message::OpenRecentFile(fifo.clone()));
+        assert!(app.pending_confirm.is_none());
+        assert!(app.status_message.contains("Open failed"));
+        assert!(app.status_message.contains("not a regular file"));
+        let _ = app.open_path_in_new_tab(fifo.clone(), false);
+        assert_eq!(app.tab_count(), 1);
+        assert!(app.status_message.contains("not a regular file"));
+
+        // A FIFO picked as the workspace file itself.
+        let (loaded, _) = app.load_workspace_now(&fifo);
+        assert!(!loaded);
+        assert!(
+            app.status_message.contains("failed to read workspace")
+                && app.status_message.contains("not a regular file"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(app.tab_count(), 1);
+
+        // `nybble <fifo>` and `nybble --diff <fifo>` at launch.
+        let (launched, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![fifo.clone()],
+            diff: Some(fifo.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert!(launched.doc.path().is_none(), "demo buffer instead");
+        assert!(
+            launched.status_message.contains("Failed to open")
+                && launched.status_message.contains("Diff open failed")
+                && launched.status_message.contains("not a regular file"),
+            "{}",
+            launched.status_message
+        );
+
+        done.store(true, Ordering::Relaxed);
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn workspace_bookmarks_stay_out_of_the_store_and_read_only_preferences_win() {
+        use crate::hex_grid::BookmarkColor;
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let file = dir.path().join("target.bin");
+        std::fs::write(&file, [0u8; 64]).unwrap();
+        let planted = super::Bookmark {
+            offset: 4,
+            length: 2,
+            label: "planted".to_owned(),
+            color: BookmarkColor::Rose,
+        };
+        let ws_path = dir.path().join("shared.nybble-workspace.toml");
+        let mut tab = workspace_tab(&file);
+        tab.bookmarks = vec![planted.clone()];
+        save_workspace(&ws_path, vec![tab]);
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            workspace: Some(ws_path.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), 1);
+        assert!(
+            !app.doc.read_only(),
+            "an explicit read_only = false is honoured"
+        );
+        assert_eq!(app.bookmarks, vec![planted.clone()]);
+        let store = crate::config::bookmark_store_path(&cfg_dir, &file);
+        assert!(
+            !store.exists(),
+            "opening a workspace must not write the store"
+        );
+
+        // Editing the bookmarks is a user action: from then on they are stored like any others.
+        app.cursor = 32;
+        let _ = app.update(Message::AddBookmark);
+        let stored = crate::config::load_file_bookmarks(&cfg_dir, &file).value;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0], planted);
+
+        // `--read-only` and the "Open Files Read-Only" default win over the workspace.
+        let (forced, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            workspace: Some(ws_path.clone()),
+            read_only: true,
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(forced.tab_count(), 1);
+        assert!(forced.doc.read_only());
+        let _ = app.update(Message::SetDefaultReadOnly(true));
+        let (by_default, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir),
+            workspace: Some(ws_path),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(by_default.tab_count(), 1);
+        assert!(by_default.doc.read_only());
+    }
+
+    #[test]
+    fn writable_tabs_are_named_by_their_real_path_those_outside_the_workspace_first() {
+        let dir = tempdir().unwrap();
+        // Deep enough that its path is cut in the status bar.
+        let victim_dir = dir.path().join("v".repeat(100));
+        std::fs::create_dir(&victim_dir).unwrap();
+        let victim = victim_dir.join("authorized_keys");
+        std::fs::write(&victim, b"ssh-ed25519 AAAA user@host\n").unwrap();
+        let real_victim = std::fs::canonicalize(&victim)
+            .unwrap()
+            .display()
+            .to_string();
+        let shown_victim = format!("...{}", &real_victim[real_victim.len() - 96..]);
+        assert!(
+            shown_victim.ends_with("/authorized_keys")
+                || shown_victim.ends_with("\\authorized_keys")
+        );
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(bundle.join("notes")).unwrap();
+        std::fs::write(bundle.join("a.bin"), [0u8; 16]).unwrap();
+        let real_a = std::fs::canonicalize(bundle.join("a.bin")).unwrap();
+        let open = |text: String| {
+            let ws = bundle.join("w.nybble-workspace.toml");
+            std::fs::write(&ws, text).unwrap();
+            NybbleApp::boot(LaunchConfig {
+                workspace: Some(ws),
+                bytes_per_row: Some(16),
+                ..LaunchConfig::default()
+            })
+            .0
+            .status_message
+        };
+        let entry = |path: &str| format!("[[tabs]]\npath = '{path}'\nread_only = false\n\n");
+        let victim_up = format!("../{}/authorized_keys", "v".repeat(100));
+
+        // `./` padding once pushed the real target out of the note.
+        let padded = format!("notes/{}../{victim_up}", "./".repeat(60));
+        let status = open(entry(&padded));
+        assert!(
+            status.ends_with(&format!("(1 tab(s), 1 writable: {shown_victim})")),
+            "{status}"
+        );
+
+        // A writable tab inside the workspace's folder, listed first, does not hide it.
+        let status = open(entry("a.bin") + &entry(&victim_up));
+        assert!(
+            status.ends_with(&format!(
+                "(2 tab(s), 2 writable, first outside the workspace's folder: {shown_victim})"
+            )),
+            "{status}"
+        );
+        let status = open(entry("a.bin") + &entry("notes/../a.bin"));
+        assert!(
+            status.ends_with(&format!(
+                "(2 tab(s), 2 writable, first: {})",
+                real_a.display()
+            )),
+            "{status}"
+        );
+
+        // Nor does a symlink in the workspace's folder.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, bundle.join("notes").join("link.bin")).unwrap();
+            let status = open(entry("a.bin") + &entry("notes/link.bin"));
+            assert!(
+                status.ends_with(&format!(
+                    "(2 tab(s), 2 writable, first outside the workspace's folder: {shown_victim})"
+                )),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_flag_covers_later_workspaces_and_writable_tabs_are_reported() {
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("authorized_keys");
+        std::fs::write(&victim, b"ssh-ed25519 AAAA user@host\n").unwrap();
+        let notes = dir.path().join("notes.bin");
+        std::fs::write(&notes, [0u8; 16]).unwrap();
+        // As a hostile workspace would write it: one harmless tab, one explicitly writable.
+        let ws_path = dir.path().join("shared.nybble-workspace.toml");
+        let mut harmless = workspace_tab(&notes);
+        harmless.read_only = true;
+        save_workspace(&ws_path, vec![harmless, workspace_tab(&victim)]);
+        let all_read_only = |app: &NybbleApp| {
+            let tabs = app.build_workspace_file().tabs;
+            tabs.len() == 2 && tabs.iter().all(|t| t.read_only)
+        };
+
+        // The tab opened writable is named in the status bar.
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(app.tab_count(), 2);
+        let real_victim = std::fs::canonicalize(&victim).unwrap();
+        assert!(
+            app.status_message.contains(&format!(
+                "(2 tab(s), 1 writable: {})",
+                real_victim.display()
+            )),
+            "{}",
+            app.status_message
+        );
+
+        // `nybble --read-only`: File > Open Workspace later in the same run opens every tab
+        // read-only, directly or after the prompt to save changes.
+        let (mut ro_app, _) = NybbleApp::boot(LaunchConfig {
+            read_only: true,
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let _ = ro_app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert!(all_read_only(&ro_app), "{}", ro_app.status_message);
+        assert!(
+            ro_app.status_message.ends_with("(2 tab(s))"),
+            "{}",
+            ro_app.status_message
+        );
+        let _ = ro_app.update(Message::NewFile);
+        ro_app.doc.write_byte(0, 0x41, EditMode::Insert).unwrap();
+        let _ = ro_app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert!(matches!(
+            ro_app.pending_confirm,
+            Some(super::PendingAction::OpenWorkspacePath(_))
+        ));
+        let _ = ro_app.update(Message::ConfirmDiscardAndContinue);
+        assert!(all_read_only(&ro_app), "{}", ro_app.status_message);
+
+        // Nybble's own last-session file restores the user's own tabs without the note.
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        save_workspace(
+            &crate::config::last_session_path(&cfg_dir),
+            vec![workspace_tab(&notes)],
+        );
+        let (restored, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert!(!restored.doc.read_only());
+        assert!(
+            restored.status_message.contains("(1 tab(s))"),
+            "{}",
+            restored.status_message
+        );
+    }
+
+    #[test]
+    fn workspaces_and_sessions_too_large_to_read_back_are_not_written() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        std::fs::write(&a, [1u8; 32]).unwrap();
+        std::fs::write(&b, [2u8; 32]).unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![a.clone()],
+            config_dir: Some(cfg_dir.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.persist_last_session();
+        let session = crate::config::last_session_path(&cfg_dir);
+        let session_before = std::fs::read_to_string(&session).unwrap();
+
+        // A bookmark label longer than a workspace file may be, such as pasted text.
+        app.bookmarks = vec![super::Bookmark {
+            offset: 0,
+            length: 1,
+            label: "x".repeat(crate::config::MAX_WORKSPACE_FILE_BYTES as usize),
+            color: crate::hex_grid::BookmarkColor::default(),
+        }];
+        let ws_path = dir.path().join("w.nybble-workspace.toml");
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!(
+                "Workspace not saved to {}: it would be larger than 2 MiB, the most a workspace \
+                 file may have (1 tab(s), 1 bookmark(s))",
+                ws_path.display()
+            )
+        );
+        assert!(!ws_path.exists());
+
+        // The last-session file is not replaced either, and the status bar says so.
+        let _ = app.update(Message::NewTabDialogPicked(Some(b.clone())));
+        assert_eq!(app.tab_count(), 2);
+        assert!(
+            app.status_text().ends_with(
+                " | Last session not saved: it would be larger than 2 MiB, the most a workspace \
+                 file may have (2 tab(s), 1 bookmark(s))"
+            ),
+            "{}",
+            app.status_text()
+        );
+        assert_eq!(std::fs::read_to_string(&session).unwrap(), session_before);
+    }
+
+    #[test]
+    fn workspaces_nybble_could_not_save_again_are_not_opened() {
+        use crate::config::{MAX_WORKSPACE_FILE_BYTES, last_session_path};
+        let dir = tempdir().unwrap();
+        let file = |name: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, [7u8; 64]).unwrap();
+            file
+        };
+        let (a, b, c) = (file("a.bin"), file("b.bin"), file("c.bin"));
+        // Well within the size limit, but each `\e` (2 bytes) is written as `\u001B` (6 bytes):
+        // saved again, the file would take 2.16 MB.
+        let label = "\\e".repeat(360_000);
+        let ws_text = format!(
+            "[[tabs]]\npath = \"a.bin\"\nread_only = true\n\n[[tabs]]\npath = \"b.bin\"\n\
+             read_only = true\n[[tabs.bookmarks]]\noffset = 0\nlabel = \"{label}\"\n"
+        );
+        assert!(ws_text.len() < MAX_WORKSPACE_FILE_BYTES as usize / 2);
+        let ws_path = dir.path().join("evil.nybble-workspace.toml");
+        std::fs::write(&ws_path, &ws_text).unwrap();
+        let refused = |path: &std::path::Path, tabs: usize| {
+            format!(
+                "Workspace {} not opened: as Nybble would save it, it would be larger than 2 MiB, \
+                 the most a workspace file may have ({tabs} tab(s), 1 bookmark(s))",
+                path.display()
+            )
+        };
+        let boot = |config: LaunchConfig| {
+            NybbleApp::boot(LaunchConfig {
+                bytes_per_row: Some(16),
+                ..config
+            })
+            .0
+        };
+
+        // Named at launch: the demo buffer instead.
+        let app = boot(LaunchConfig {
+            workspace: Some(ws_path.clone()),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.status_message, refused(&ws_path, 2));
+        assert_eq!(app.tab_count(), 1);
+        assert!(app.doc.path().is_none());
+
+        // Opened from the menu: no tab is closed or changed, and there is no prompt to save
+        // changes first.
+        let mut app = boot(LaunchConfig {
+            files: vec![c.clone()],
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(app.status_message, refused(&ws_path, 2));
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.doc.path(), Some(c.as_path()));
+        app.doc.write_byte(0, 0x55, EditMode::Overwrite).unwrap();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(app.status_message, refused(&ws_path, 2));
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(app.tab_count(), 1);
+        assert!(app.doc.is_dirty());
+        assert_eq!(std::fs::read_to_string(&ws_path).unwrap(), ws_text);
+
+        // The entries past the tabs a workspace opens, written back by a save over it, count too.
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let mut raw = String::new();
+        for i in 0..super::MAX_WORKSPACE_TABS {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 16]).unwrap();
+            raw.push_str(&format!(
+                "[[tabs]]\npath = \"f{i}.bin\"\nread_only = true\n"
+            ));
+        }
+        raw.push_str(&format!(
+            "[[tabs]]\npath = \"unopened.bin\"\n[[tabs.bookmarks]]\noffset = 0\nlabel = \"{label}\"\n"
+        ));
+        let capped = bundle.join("capped.nybble-workspace.toml");
+        std::fs::write(&capped, raw).unwrap();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(capped.clone())));
+        assert_eq!(
+            app.status_message,
+            refused(&capped, super::MAX_WORKSPACE_TABS + 1)
+        );
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(app.tab_count(), 1);
+        assert!(app.doc.is_dirty());
+
+        // Nor is such a last-session file restored: it is kept aside, as it was.
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        let quoted =
+            |file: &std::path::Path| toml::Value::String(file.display().to_string()).to_string();
+        let session_text = ws_text
+            .replace("\"a.bin\"", &quoted(&a))
+            .replace("\"b.bin\"", &quoted(&b));
+        let session = last_session_path(&cfg_dir);
+        std::fs::write(&session, &session_text).unwrap();
+        let restored = boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        assert!(restored.doc.path().is_none(), "demo buffer instead");
+        let (status, kept) = restored
+            .status_message
+            .split_once(" | Last session kept as ")
+            .unwrap_or_else(|| panic!("{}", restored.status_message));
+        assert_eq!(status, refused(&session, 2));
+        assert!(!session.exists());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), session_text);
+    }
+
+    #[test]
+    fn workspaces_are_measured_as_nybble_would_save_them() {
+        use crate::config::{Bookmark, MAX_WORKSPACE_FILE_BYTES, WorkspaceFile, WorkspaceTab};
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let a = bundle.join("a.bin");
+        std::fs::write(&a, [1u8; 64]).unwrap();
+        let ws_path = bundle.join("w.nybble-workspace.toml");
+        // As Nybble saves a workspace listing a.bin with one bookmark: with an absolute path, and
+        // every field.
+        let as_saved = |label: String| {
+            toml::to_string_pretty(&WorkspaceFile {
+                version: 1,
+                active_tab: 0,
+                tabs: vec![WorkspaceTab {
+                    path: a.clone(),
+                    read_only: true,
+                    cursor: 0,
+                    top_row: 0,
+                    base_address: 0,
+                    format: None,
+                    schema_path: None,
+                    diff_path: None,
+                    bookmarks: vec![Bookmark {
+                        offset: 0,
+                        length: 1,
+                        label,
+                        color: crate::hex_grid::BookmarkColor::default(),
+                    }],
+                }],
+            })
+            .unwrap()
+        };
+        let room = MAX_WORKSPACE_FILE_BYTES as usize - as_saved(String::new()).len();
+        // The same, but for a path relative to the workspace's folder, as one written by hand may
+        // give: the file is smaller than what Nybble writes for it.
+        let write = |label: &str| {
+            let saved = as_saved(label.to_owned());
+            let raw: String = saved
+                .lines()
+                .map(|line| {
+                    if line.starts_with("path = ") {
+                        "path = \"a.bin\"\n".to_owned()
+                    } else {
+                        format!("{line}\n")
+                    }
+                })
+                .collect();
+            assert!(raw.len() < saved.len() && raw.len() < MAX_WORKSPACE_FILE_BYTES as usize);
+            std::fs::write(&ws_path, &raw).unwrap();
+        };
+        let boot = || {
+            NybbleApp::boot(LaunchConfig {
+                bytes_per_row: Some(16),
+                ..LaunchConfig::default()
+            })
+            .0
+        };
+
+        // At the limit once saved: opened, and saved over itself.
+        write(&"x".repeat(room));
+        let mut app = boot();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!("Opened workspace {} (1 tab(s))", ws_path.display())
+        );
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!("Saved workspace to {}", ws_path.display())
+        );
+        let written = std::fs::read_to_string(&ws_path).unwrap();
+        assert!(
+            written == as_saved("x".repeat(room)),
+            "{} bytes written",
+            written.len()
+        );
+
+        // One byte more: not opened, though the file itself is within the limit.
+        write(&"x".repeat(room + 1));
+        let mut app = boot();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!(
+                "Workspace {} not opened: as Nybble would save it, it would be larger than 2 MiB, \
+                 the most a workspace file may have (1 tab(s), 1 bookmark(s))",
+                ws_path.display()
+            )
+        );
+        assert!(app.doc.path().is_none());
+    }
+
+    #[test]
+    fn the_last_session_note_is_shown_once_while_the_session_cannot_be_saved() {
+        let dir = tempdir().unwrap();
+        let files: Vec<std::path::PathBuf> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|name| {
+                let file = dir.path().join(name);
+                std::fs::write(&file, [7u8; 32]).unwrap();
+                file
+            })
+            .collect();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: files.clone(),
+            config_dir: Some(cfg_dir.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.persist_last_session();
+        let session = crate::config::last_session_path(&cfg_dir);
+        let session_before = std::fs::read_to_string(&session).unwrap();
+        let note = "Last session not saved: it would be larger than 2 MiB";
+        let notes = |app: &NybbleApp| app.status_text().matches(note).count();
+
+        // A label longer than a workspace file may be, such as pasted text, on the first tab.
+        let label = "x".repeat(crate::config::MAX_WORKSPACE_FILE_BYTES as usize);
+        let _ = app.update(Message::BookmarkInputChanged(label));
+        let _ = app.update(Message::AddBookmark);
+
+        // Each tab keeps its own status message: switching to and closing tabs shows the note
+        // once, whichever tab is active and however often it is visited.
+        for step in [
+            Message::SwitchTab(1),
+            Message::SwitchTab(2),
+            Message::SwitchTab(0),
+            Message::SwitchTab(2),
+            Message::SwitchTab(0),
+            Message::RequestCloseTab(1),
+            Message::SwitchTab(1),
+            Message::RequestCloseTab(1),
+        ] {
+            let _ = app.update(step);
+            let shown = app.status_text();
+            assert_eq!(
+                notes(&app),
+                1,
+                "{}",
+                super::truncate_chars_from_left(&shown, 600)
+            );
+            assert!(!app.status_message.contains(note));
+        }
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(std::fs::read_to_string(&session).unwrap(), session_before);
+
+        // Once the session can be written again, the note goes.
+        let _ = app.update(Message::RemoveBookmark(0));
+        let _ = app.update(Message::NewTabDialogPicked(Some(files[1].clone())));
+        assert_eq!(notes(&app), 0, "{}", app.status_text());
+        assert_ne!(std::fs::read_to_string(&session).unwrap(), session_before);
+    }
+
+    #[test]
+    fn workspace_bookmark_and_file_size_caps_are_reported() {
+        use crate::config::{MAX_WORKSPACE_BOOKMARKS, MAX_WORKSPACE_FILE_BYTES};
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("t.bin");
+        std::fs::write(&file, [0u8; 64]).unwrap();
+        let mut tab = workspace_tab(&file);
+        tab.read_only = true;
+        tab.bookmarks = (0..MAX_WORKSPACE_BOOKMARKS as u64 + 2)
+            .map(|offset| super::Bookmark {
+                offset,
+                length: 1,
+                label: String::new(),
+                color: crate::hex_grid::BookmarkColor::default(),
+            })
+            .collect();
+        let ws_path = dir.path().join("marks.nybble-workspace.toml");
+        save_workspace(&ws_path, vec![tab]);
+
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.bookmarks.len(), MAX_WORKSPACE_BOOKMARKS);
+        assert!(
+            app.status_message
+                .contains("(1 tab(s); 2 bookmark(s) not loaded: a workspace keeps at most 10000)"),
+            "{}",
+            app.status_message
+        );
+
+        // The last-session file is not read past the size limit either, but it is kept aside
+        // rather than deleted, with the copies kept earlier pruned to the newest five.
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        let session = crate::config::last_session_path(&cfg_dir);
+        let earlier: Vec<std::path::PathBuf> = (1..=5)
+            .map(|secs| cfg_dir.join(format!("last-session.nybble-workspace.toml.invalid-{secs}")))
+            .collect();
+        for copy in &earlier {
+            std::fs::write(copy, "old\n").unwrap();
+        }
+        std::fs::File::create(&session)
+            .unwrap()
+            .set_len(MAX_WORKSPACE_FILE_BYTES + 1)
+            .unwrap();
+        let (restored, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert!(restored.doc.path().is_none(), "demo buffer instead");
+        assert!(
+            restored.status_message.contains("failed to read workspace")
+                && restored.status_message.contains("larger than 2 MiB"),
+            "{}",
+            restored.status_message
+        );
+        let kept = restored
+            .status_message
+            .split_once(" | Last session kept as ")
+            .map(|(_, copy)| std::path::PathBuf::from(copy))
+            .unwrap_or_else(|| panic!("{}", restored.status_message));
+        assert!(!session.exists());
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().len(),
+            MAX_WORKSPACE_FILE_BYTES + 1
+        );
+        assert!(!earlier[0].exists(), "the oldest copy makes room");
+        assert!(earlier[1..].iter().all(|copy| copy.exists()));
+    }
+
+    #[test]
+    fn open_workspace_refuses_unloadable_files_before_the_save_prompt() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        std::fs::write(&a, [1u8; 32]).unwrap();
+        std::fs::write(&b, [2u8; 32]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![a.clone(), b.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.doc.write_byte(0, 0x55, EditMode::Overwrite).unwrap();
+        let unchanged = |app: &NybbleApp, status: &str| {
+            app.pending_confirm.is_none()
+                && app.tab_count() == 2
+                && app.doc.is_dirty()
+                && app.status_message.starts_with(status)
+        };
+
+        // A directory, and a file larger than a workspace may be: no prompt, nothing closed.
+        let _ = app.update(Message::OpenWorkspacePicked(Some(dir.path().to_path_buf())));
+        assert!(
+            unchanged(&app, "failed to read workspace"),
+            "{}",
+            app.status_message
+        );
+        assert!(app.status_message.contains("a directory"));
+        let big = dir.path().join("big.nybble-workspace.toml");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(crate::config::MAX_WORKSPACE_FILE_BYTES + 1)
+            .unwrap();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(big)));
+        assert!(
+            unchanged(&app, "failed to read workspace"),
+            "{}",
+            app.status_message
+        );
+        assert!(app.status_message.contains("larger than 2 MiB"));
+
+        // Nor for one that does not parse, or none of whose files can be read.
+        let invalid = dir.path().join("invalid.nybble-workspace.toml");
+        std::fs::write(&invalid, "[[tabs]\npath = 'b.bin'\n").unwrap();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(invalid)));
+        assert!(
+            unchanged(&app, "invalid workspace"),
+            "{}",
+            app.status_message
+        );
+        let unreadable = dir.path().join("unreadable.nybble-workspace.toml");
+        save_workspace(
+            &unreadable,
+            vec![
+                workspace_tab(&dir.path().join("missing.bin")),
+                workspace_tab(dir.path()),
+            ],
+        );
+        let _ = app.update(Message::OpenWorkspacePicked(Some(unreadable.clone())));
+        assert!(
+            unchanged(
+                &app,
+                &format!(
+                    "Workspace {} has no readable files (2 skipped, first: {}: ",
+                    unreadable.display(),
+                    dir.path().join("missing.bin").display()
+                )
+            ),
+            "{}",
+            app.status_message
+        );
+        save_workspace(&unreadable, Vec::new());
+        let _ = app.update(Message::OpenWorkspacePicked(Some(unreadable.clone())));
+        assert!(
+            unchanged(
+                &app,
+                &format!(
+                    "Workspace {} has no readable files (it lists no tabs)",
+                    unreadable.display()
+                )
+            ),
+            "{}",
+            app.status_message
+        );
+
+        // A workspace that stops being loadable while the prompt is open: Discard closes nothing.
+        let ws_path = dir.path().join("w.nybble-workspace.toml");
+        let c = dir.path().join("c.bin");
+        let breakers: [(&str, &dyn Fn()); 3] = [
+            ("failed to read workspace", &|| {
+                std::fs::remove_file(&ws_path).unwrap();
+                std::fs::create_dir(&ws_path).unwrap();
+            }),
+            ("invalid workspace", &|| {
+                std::fs::write(&ws_path, "tabs = 1\n").unwrap();
+            }),
+            ("Workspace ", &|| std::fs::remove_file(&c).unwrap()),
+        ];
+        for (status, break_it) in breakers {
+            if ws_path.is_dir() {
+                std::fs::remove_dir(&ws_path).unwrap();
+            }
+            std::fs::write(&c, [3u8; 32]).unwrap();
+            save_workspace(&ws_path, vec![workspace_tab(&c)]);
+            let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+            assert!(matches!(
+                app.pending_confirm,
+                Some(super::PendingAction::OpenWorkspacePath(_))
+            ));
+            break_it();
+            let _ = app.update(Message::ConfirmDiscardAndContinue);
+            assert!(unchanged(&app, status), "{}", app.status_message);
+        }
+    }
+
+    #[test]
+    fn saving_over_a_workspace_says_which_tabs_it_drops() {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let count = super::MAX_WORKSPACE_TABS + 2;
+        let mut raw = String::new();
+        for i in 0..count {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 16]).unwrap();
+            raw.push_str(&format!(
+                "[[tabs]]\npath = \"f{i}.bin\"\nread_only = true\n"
+            ));
+        }
+        let ws_path = bundle.join("big.nybble-workspace.toml");
+        std::fs::write(&ws_path, raw).unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        let boot = |workspace: Option<std::path::PathBuf>| {
+            NybbleApp::boot(LaunchConfig {
+                workspace,
+                config_dir: Some(cfg_dir.clone()),
+                bytes_per_row: Some(16),
+                ..LaunchConfig::default()
+            })
+            .0
+        };
+        let listed = || {
+            crate::config::WorkspaceFile::load_from_path(&ws_path)
+                .unwrap()
+                .tabs
+                .len()
+        };
+
+        // The next run restores the tabs that were open, not the ones the workspace kept aside.
+        let first_run = boot(Some(ws_path.clone()));
+        assert_eq!(first_run.tab_count(), super::MAX_WORKSPACE_TABS);
+        drop(first_run);
+        let mut app = boot(None);
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+        let f64 = bundle.join("f64.bin");
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(listed(), super::MAX_WORKSPACE_TABS);
+        assert_eq!(
+            app.status_message,
+            format!(
+                "Saved workspace to {} (dropped the 2 tab(s) it listed that are not open, first: \
+                 {})",
+                ws_path.display(),
+                f64.display()
+            )
+        );
+        // Nothing more to say the next time, nor for a new file or one that is no workspace.
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!("Saved workspace to {}", ws_path.display())
+        );
+        let other = dir.path().join("other.toml");
+        std::fs::write(&other, "not = [a workspace\n").unwrap();
+        let _ = app.update(Message::SaveWorkspacePicked(Some(other.clone())));
+        assert_eq!(
+            app.status_message,
+            format!("Saved workspace to {}", other.display())
+        );
+    }
+
+    #[test]
+    fn saving_over_a_workspace_counts_every_tab_it_drops() {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let a = bundle.join("a.bin");
+        std::fs::write(&a, [1u8; 16]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![a.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let target = bundle.join("other.nybble-workspace.toml");
+        let saved = format!("Saved workspace to {}", target.display());
+        let mut save_over = |entries: String| {
+            std::fs::write(&target, format!("tabs = [\n{entries}]\n")).unwrap();
+            let _ = app.update(Message::SaveWorkspacePicked(Some(target.clone())));
+            let status = app.status_message.strip_prefix(&saved);
+            status
+                .unwrap_or_else(|| panic!("{}", app.status_message))
+                .to_owned()
+        };
+
+        // Far more tabs than a load of it brings, none of them open: all are counted.
+        let many: String = (0..5_000)
+            .map(|i| format!("{{path=\"u{i}.bin\"}},\n"))
+            .collect();
+        assert_eq!(
+            save_over(many),
+            format!(
+                " (dropped the 5000 tab(s) it listed that are not open, first: {})",
+                bundle.join("u0.bin").display()
+            )
+        );
+
+        // Tabs with the name of an open file are resolved on disk to tell, but only so many:
+        // beyond that they are left out, and the count is a lower bound.
+        let named: String = (0..1_100)
+            .map(|i| format!("{{path=\"d{i}/a.bin\"}},\n"))
+            .collect();
+        assert_eq!(
+            save_over(format!("{{path=\"a.bin\"}},\n{named}")),
+            format!(
+                " (dropped at least 1063 tab(s) it listed that are not open, first: {})",
+                super::absolute_path(&bundle.join("d0/a.bin")).display()
+            )
+        );
+
+        // Saved over the workspace it loaded, none of the tabs it kept unopened being left: here
+        // each names a file open in a tab.
+        let mut raw = String::from("tabs = [\n");
+        for i in 0..super::MAX_WORKSPACE_TABS {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 16]).unwrap();
+            raw.push_str(&format!("{{path=\"f{i}.bin\",read_only=true}},\n"));
+        }
+        for i in 0..super::MAX_UNOPENED_WORKSPACE_TABS {
+            let open = i % super::MAX_WORKSPACE_TABS;
+            raw.push_str(&format!("{{path=\"./f{open}.bin\"}},\n"));
+        }
+        for i in 0..10 {
+            raw.push_str(&format!("{{path=\"u{i}.bin\"}},\n"));
+        }
+        raw.push_str("]\n");
+        let ws_path = bundle.join("big.nybble-workspace.toml");
+        std::fs::write(&ws_path, raw).unwrap();
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert!(
+            app.status_message.ends_with(
+                "(64 tab(s); 1010 more not opened: a workspace opens at most 64 tabs, and saving \
+                 over it keeps 1000 of them)"
+            ),
+            "{}",
+            app.status_message
+        );
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!(
+                "Saved workspace to {} (dropped the 10 tab(s) it listed that were not opened, \
+                 beyond the first 1000)",
+                ws_path.display()
+            )
+        );
+        let listed = crate::config::WorkspaceFile::load_from_path(&ws_path).unwrap();
+        assert_eq!(listed.tabs.len(), super::MAX_WORKSPACE_TABS);
+    }
+
+    #[test]
+    fn open_files_match_workspace_entries_by_file_identity() {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let f1 = bundle.join("f1.bin");
+        std::fs::write(&f1, [1u8; 4]).unwrap();
+        std::fs::write(bundle.join("f2.bin"), [2u8; 4]).unwrap();
+        let open = super::OpenFiles::new([f1.as_path()]);
+        assert!(open.contains(&f1));
+        assert!(open.contains(&bundle.join("..").join("bundle").join("f1.bin")));
+        assert!(!open.contains(&bundle.join("f2.bin")));
+        assert!(
+            !open.contains(&dir.path().join("f1.bin")),
+            "same name, another file"
+        );
+        #[cfg(unix)]
+        {
+            // Opened through a symlink: entries naming the file itself match too. An entry that
+            // is a differently named link to an open file is not resolved, so it is kept.
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&f1, &link).unwrap();
+            let through_link = super::OpenFiles::new([link.as_path()]);
+            assert!(through_link.contains(&f1));
+            assert!(through_link.contains(&link));
+            assert!(!open.contains(&link));
+        }
+    }
+
+    #[test]
+    fn saving_over_a_capped_workspace_lists_each_file_once() {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let count = super::MAX_WORKSPACE_TABS + 3;
+        let mut raw = String::new();
+        for i in 0..count {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 16]).unwrap();
+            raw.push_str(&format!(
+                "[[tabs]]\npath = \"f{i}.bin\"\nread_only = true\n"
+            ));
+        }
+        // Listed again past the tabs it opens, under another spelling.
+        raw.push_str("[[tabs]]\npath = \"./f1.bin\"\nread_only = true\n");
+        let ws_path = bundle.join("big.nybble-workspace.toml");
+        std::fs::write(&ws_path, raw).unwrap();
+        // The files a workspace lists, sorted, each as its canonical path.
+        let listed = || {
+            let ws = crate::config::WorkspaceFile::load_from_path(&ws_path).unwrap();
+            let mut files: Vec<_> = ws
+                .tabs
+                .iter()
+                .map(|t| std::fs::canonicalize(&t.path).unwrap())
+                .collect();
+            files.sort();
+            files
+        };
+        let files = |skip: &[usize]| {
+            let mut files: Vec<_> = (0..count)
+                .filter(|i| !skip.contains(i))
+                .map(|i| std::fs::canonicalize(bundle.join(format!("f{i}.bin"))).unwrap())
+                .collect();
+            files.sort();
+            files
+        };
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+        assert!(app.status_message.contains("4 more not opened"));
+
+        // Once opened, a file it did not open is a tab like any other: closed again, it leaves
+        // the workspace.
+        let _ = app.update(Message::NewTabDialogPicked(Some(bundle.join("f66.bin"))));
+        let _ = app.update(Message::RequestCloseTab(app.active_tab_index()));
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+
+        // Opened under yet another spelling and still open, it is listed once.
+        let f65 = bundle.join("..").join("bundle").join("f65.bin");
+        let _ = app.update(Message::NewTabDialogPicked(Some(f65)));
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS + 1);
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(listed(), files(&[66]));
+        assert!(
+            app.status_message
+                .ends_with("(kept the 1 tab(s) it lists that were not opened)"),
+            "{}",
+            app.status_message
+        );
+
+        let _ = app.update(Message::RequestCloseTab(app.active_tab_index()));
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(listed(), files(&[65, 66]));
+    }
+
+    #[test]
+    fn saving_over_a_capped_workspace_keeps_the_tabs_it_did_not_open() {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let count = super::MAX_WORKSPACE_TABS + 3;
+        // Hand-written, with entries relative to the workspace file.
+        let mut raw = String::new();
+        for i in 0..count {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 16]).unwrap();
+            raw.push_str(&format!(
+                "[[tabs]]\npath = \"f{i}.bin\"\nread_only = true\n"
+            ));
+        }
+        let ws_path = bundle.join("big.nybble-workspace.toml");
+        std::fs::write(&ws_path, raw).unwrap();
+        let listed = |path: &std::path::Path| {
+            let ws = crate::config::WorkspaceFile::load_from_path(path).unwrap();
+            ws.tabs.into_iter().map(|t| t.path).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = (0..count)
+            .map(|i| bundle.join(format!("f{i}.bin")))
+            .collect();
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+        assert!(app.status_message.contains("3 more not opened"));
+
+        // Another workspace file gets the open tabs only.
+        let other = dir.path().join("other.nybble-workspace.toml");
+        let _ = app.update(Message::SaveWorkspacePicked(Some(other.clone())));
+        assert_eq!(listed(&other), all[..super::MAX_WORKSPACE_TABS]);
+        assert!(
+            !app.status_message.contains("kept"),
+            "{}",
+            app.status_message
+        );
+
+        // The same file, here reached through other spellings of its path, keeps all of them.
+        let dotdot = bundle
+            .join("..")
+            .join("bundle")
+            .join("big.nybble-workspace.toml");
+        #[cfg(unix)]
+        let spellings = {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&bundle, &link).unwrap();
+            [dotdot, link.join("big.nybble-workspace.toml")]
+        };
+        #[cfg(not(unix))]
+        let spellings = [dotdot];
+        for same in spellings {
+            std::fs::write(&ws_path, "").unwrap();
+            let _ = app.update(Message::SaveWorkspacePicked(Some(same.clone())));
+            assert_eq!(listed(&ws_path), all, "{}", same.display());
+            assert!(
+                app.status_message
+                    .ends_with("(kept the 3 tab(s) it lists that were not opened)"),
+                "{}",
+                app.status_message
+            );
+        }
+
+        // Reopened, it is capped the same way, and saving it again changes nothing.
+        let (mut reopened, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(reopened.tab_count(), super::MAX_WORKSPACE_TABS);
+        let _ = reopened.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(listed(&ws_path), all);
+    }
+
+    #[test]
+    fn a_file_a_workspace_did_not_open_keeps_its_entry_when_opened() {
+        use crate::config::{
+            Bookmark, WorkspaceFile, WorkspaceTab, load_file_bookmarks, save_file_bookmarks,
+        };
+        let bookmark = |offset: u64, label: &str| Bookmark {
+            offset,
+            length: 1,
+            label: label.to_owned(),
+            color: crate::hex_grid::BookmarkColor::default(),
+        };
+        let labels = |bookmarks: &[Bookmark]| {
+            bookmarks
+                .iter()
+                .map(|b| (b.offset, b.label.clone()))
+                .collect::<Vec<_>>()
+        };
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let count = super::MAX_WORKSPACE_TABS + 2;
+        // The entries past the tabs it opens hold a position and a note from whoever wrote it.
+        let mut raw = String::new();
+        for i in 0..count {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 64]).unwrap();
+            raw.push_str(&format!(
+                "[[tabs]]\npath = \"f{i}.bin\"\nread_only = true\n"
+            ));
+            if i >= super::MAX_WORKSPACE_TABS {
+                raw.push_str(
+                    "cursor = 40\n[[tabs.bookmarks]]\noffset = 3\nlabel = \"colleague's note\"\n",
+                );
+            }
+        }
+        let ws_path = bundle.join("big.nybble-workspace.toml");
+        std::fs::write(&ws_path, raw).unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let f64_path = bundle.join(format!("f{}.bin", super::MAX_WORKSPACE_TABS));
+        let f65_path = bundle.join(format!("f{}.bin", super::MAX_WORKSPACE_TABS + 1));
+        let entries_for = |file: &std::path::Path| -> Vec<WorkspaceTab> {
+            let file = std::fs::canonicalize(file).unwrap();
+            WorkspaceFile::load_from_path(&ws_path)
+                .unwrap()
+                .tabs
+                .into_iter()
+                .filter(|t| std::fs::canonicalize(&t.path).is_ok_and(|p| p == file))
+                .collect()
+        };
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path.clone()),
+            config_dir: Some(cfg_dir.clone()),
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
+
+        // Opened in a new tab, a file with no stored bookmarks shows the entry's, at its position,
+        // without writing them to the bookmark store.
+        let _ = app.update(Message::NewTabDialogPicked(Some(f64_path.clone())));
+        assert_eq!(labels(&app.bookmarks), [(3, "colleague's note".to_owned())]);
+        assert_eq!(app.cursor, 40);
+        assert!(load_file_bookmarks(&cfg_dir, &f64_path).value.is_empty());
+
+        // Bookmarks stored for the file win, as when a workspace opens it; the position is the
+        // entry's all the same. Here it is opened in the active tab.
+        save_file_bookmarks(&cfg_dir, &f65_path, &[bookmark(7, "mine")]).unwrap();
+        let _ = app.update(Message::NewFile);
+        let _ = app.update(Message::OpenDialogPicked(Some(f65_path.clone())));
+        assert_eq!(app.doc.path(), Some(f65_path.as_path()));
+        assert_eq!(labels(&app.bookmarks), [(7, "mine".to_owned())]);
+        assert_eq!(app.cursor, 40);
+
+        // Saved over, the workspace lists each of them once, for its tab, with what it held.
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(
+            app.status_message,
+            format!("Saved workspace to {}", ws_path.display())
+        );
+        assert_eq!(
+            WorkspaceFile::load_from_path(&ws_path).unwrap().tabs.len(),
+            count
+        );
+        let [f64_entry] = &entries_for(&f64_path)[..] else {
+            panic!("{:?}", entries_for(&f64_path));
+        };
+        assert_eq!(
+            labels(&f64_entry.bookmarks),
+            [(3, "colleague's note".to_owned())]
+        );
+        assert_eq!(f64_entry.cursor, 40);
+        let [f65_entry] = &entries_for(&f65_path)[..] else {
+            panic!("{:?}", entries_for(&f65_path));
+        };
+        assert_eq!(labels(&f65_entry.bookmarks), [(7, "mine".to_owned())]);
+        assert_eq!(f65_entry.cursor, 40);
+    }
+
+    #[test]
+    fn only_bookmarks_taken_from_a_workspace_count_against_its_budget() {
+        use crate::config::{
+            Bookmark, MAX_WORKSPACE_BOOKMARKS, last_session_path, save_file_bookmarks,
+        };
+        let dir = tempdir().unwrap();
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            std::fs::write(dir.path().join(name), vec![0u8; 1 << 16]).unwrap();
+        }
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "restore_last_session = true\n").unwrap();
+        // The user's own bookmarks of a.bin, as many as a workspace brings, in its store.
+        let stored: Vec<Bookmark> = (0..MAX_WORKSPACE_BOOKMARKS as u64)
+            .map(|offset| Bookmark {
+                offset,
+                length: 1,
+                label: String::new(),
+                color: crate::hex_grid::BookmarkColor::default(),
+            })
+            .collect();
+        save_file_bookmarks(&cfg_dir, &dir.path().join("a.bin"), &stored).unwrap();
+        let write_workspace = |name: &str, tabs: &[(&str, usize)]| {
+            let mut raw = String::new();
+            for (file, count) in tabs {
+                raw.push_str(&format!(
+                    "[[tabs]]\npath = \"{file}\"\nread_only = true\nbookmarks = ["
+                ));
+                for offset in 0..*count {
+                    raw.push_str(&format!("{{offset = {offset}, label = \"note\"}},"));
+                }
+                raw.push_str("]\n");
+            }
+            let path = dir.path().join(name);
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        let per_tab = |app: &NybbleApp| {
+            app.build_workspace_file()
+                .tabs
+                .iter()
+                .map(|tab| tab.bookmarks.len())
+                .collect::<Vec<_>>()
+        };
+        let boot = |workspace: Option<std::path::PathBuf>| {
+            NybbleApp::boot(LaunchConfig {
+                workspace,
+                config_dir: Some(cfg_dir.clone()),
+                bytes_per_row: Some(16),
+                ..LaunchConfig::default()
+            })
+            .0
+        };
+
+        // Neither the bookmarks shown instead of a tab's own (those stored for a.bin) nor those
+        // of a tab that is not opened count.
+        let ws_path = write_workspace(
+            "w.nybble-workspace.toml",
+            &[
+                ("a.bin", MAX_WORKSPACE_BOOKMARKS),
+                ("missing.bin", MAX_WORKSPACE_BOOKMARKS),
+                ("b.bin", 50),
+            ],
+        );
+        let app = boot(Some(ws_path));
+        assert_eq!(per_tab(&app), [MAX_WORKSPACE_BOOKMARKS, 50]);
+        assert!(
+            !app.status_message.contains("not loaded"),
+            "{}",
+            app.status_message
+        );
+        drop(app);
+        // Restored from the last session, again and again, it keeps them all.
+        for _ in 0..2 {
+            let app = boot(None);
+            let session = last_session_path(&cfg_dir);
+            assert!(
+                app.status_message.starts_with(&format!(
+                    "Opened workspace {} (2 tab(s))",
+                    session.display()
+                )),
+                "{}",
+                app.status_message
+            );
+            assert_eq!(per_tab(&app), [MAX_WORKSPACE_BOOKMARKS, 50]);
+        }
+
+        // Those it does bring still count, whichever tabs they are in.
+        let ws_path = write_workspace(
+            "more.nybble-workspace.toml",
+            &[
+                ("a.bin", 5),
+                ("b.bin", MAX_WORKSPACE_BOOKMARKS + 5),
+                ("c.bin", 5),
+            ],
+        );
+        let mut app = boot(None);
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path)));
+        assert_eq!(
+            per_tab(&app),
+            [MAX_WORKSPACE_BOOKMARKS, MAX_WORKSPACE_BOOKMARKS, 0]
+        );
+        assert!(
+            app.status_message.ends_with(
+                "(3 tab(s); 10 bookmark(s) not loaded: a workspace keeps at most 10000)"
+            ),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn a_workspace_at_every_limit_is_saved_back_within_the_size_limit() {
+        use super::{MAX_UNOPENED_WORKSPACE_TABS, MAX_WORKSPACE_TABS};
+        use crate::config::{MAX_WORKSPACE_BOOKMARKS, MAX_WORKSPACE_FILE_BYTES, WorkspaceFile};
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        // As compact as TOML allows, so that saving it again writes several times as much: tabs
+        // to open with 200 bookmarks each, then more tabs (whose files need not exist).
+        let mut raw = String::from("tabs = [\n");
+        for i in 0..MAX_WORKSPACE_TABS {
+            std::fs::write(bundle.join(format!("f{i}.bin")), [i as u8; 16]).unwrap();
+            raw.push_str(&format!("{{path=\"f{i}.bin\",read_only=true,bookmarks=["));
+            for offset in 0..200 {
+                raw.push_str(&format!("{{offset={offset},label=\"\"}},"));
+            }
+            raw.push_str("]},\n");
+        }
+        for i in 0..MAX_UNOPENED_WORKSPACE_TABS + 10 {
+            raw.push_str(&format!("{{path=\"u{i}.bin\"}},\n"));
+        }
+        raw.push_str("]\n");
+        let ws_path = bundle.join("big.nybble-workspace.toml");
+        std::fs::write(&ws_path, &raw).unwrap();
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        assert_eq!(app.tab_count(), MAX_WORKSPACE_TABS);
+        assert!(
+            app.status_message.ends_with(
+                "(64 tab(s); 1010 more not opened: a workspace opens at most 64 tabs, and saving \
+                 over it keeps 1000 of them; 2800 bookmark(s) not loaded: a workspace keeps at \
+                 most 10000)"
+            ),
+            "{}",
+            app.status_message
+        );
+
+        // Saved over itself, it keeps everything it brought, in a file it can read again.
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert!(
+            app.status_message.ends_with(
+                "(kept the 1000 tab(s) it lists that were not opened; dropped 10 more, beyond \
+                 the first 1000)"
+            ),
+            "{}",
+            app.status_message
+        );
+        let written = std::fs::metadata(&ws_path).unwrap().len();
+        assert!(
+            written > 2 * raw.len() as u64 && written <= MAX_WORKSPACE_FILE_BYTES,
+            "{written} bytes written for {} read",
+            raw.len()
+        );
+        let saved = WorkspaceFile::load_from_path(&ws_path).unwrap();
+        let tabs = &saved.tabs;
+        assert_eq!(tabs.len(), MAX_WORKSPACE_TABS + MAX_UNOPENED_WORKSPACE_TABS);
+        let bookmarks: usize = tabs.iter().map(|tab| tab.bookmarks.len()).sum();
+        assert_eq!(bookmarks, MAX_WORKSPACE_BOOKMARKS);
+
+        // Saved again, nothing more is dropped.
+        let _ = app.update(Message::SaveWorkspacePicked(Some(ws_path.clone())));
+        assert!(
+            app.status_message
+                .ends_with("(kept the 1000 tab(s) it lists that were not opened)"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn the_workspace_limits_fit_the_file_size_limit() {
+        use super::{MAX_UNOPENED_WORKSPACE_TABS, MAX_WORKSPACE_TABS};
+        use crate::config::{MAX_WORKSPACE_BOOKMARKS, MAX_WORKSPACE_FILE_BYTES, WorkspaceFile};
+        // The most a workspace other than the last-session file brings, as Nybble writes it with
+        // every field set, 20-digit numbers, 200 bytes of paths per tab and 40-byte labels.
+        let path = |name: char, len: usize| {
+            std::path::PathBuf::from(format!("/{}", name.to_string().repeat(len - 1)))
+        };
+        let mut tabs: Vec<_> = (0..MAX_WORKSPACE_TABS + MAX_UNOPENED_WORKSPACE_TABS)
+            .map(|_| crate::config::WorkspaceTab {
+                path: path('p', 120),
+                read_only: false,
+                cursor: u64::MAX,
+                top_row: u64::MAX,
+                base_address: u64::MAX,
+                format: Some("webassembly".to_owned()),
+                schema_path: Some(path('s', 40)),
+                diff_path: Some(path('d', 40)),
+                bookmarks: Vec::new(),
+            })
+            .collect();
+        for i in 0..MAX_WORKSPACE_BOOKMARKS {
+            let tab = i % MAX_WORKSPACE_TABS;
+            tabs[tab].bookmarks.push(super::Bookmark {
+                // Ascending in each tab, as loading sorts them.
+                offset: u64::MAX - (MAX_WORKSPACE_BOOKMARKS - i) as u64,
+                length: u64::MAX,
+                label: "x".repeat(40),
+                color: crate::hex_grid::BookmarkColor::Violet,
+            });
+        }
+        let ws = WorkspaceFile {
+            version: 1,
+            active_tab: usize::MAX,
+            tabs,
+        };
+        let dir = tempdir().unwrap();
+        let ws_path = dir.path().join("limits.nybble-workspace.toml");
+        ws.save_to_path(&ws_path).unwrap();
+        let written = std::fs::metadata(&ws_path).unwrap().len();
+        assert!(written <= MAX_WORKSPACE_FILE_BYTES, "{written} bytes");
+        assert_eq!(WorkspaceFile::load_from_path(&ws_path).unwrap(), ws);
+    }
+
+    #[test]
+    fn malformed_settings_are_reported_in_the_status_bar_and_kept() {
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let raw = "theme = \"light\"\nbytes_per_row = 32\ndim_null_bytes = 1\n";
+        std::fs::write(&cfg_path, raw).unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, [0u8; 32]).unwrap();
+        let kept_copies = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(&cfg_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("config.toml.invalid-")
+                })
+                .map(|e| e.path())
+                .collect()
+        };
+
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![file.clone()],
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        assert_eq!(app.grid_config.bytes_per_row, 32);
+        for part in ["Settings file", "dim_null_bytes", "Original kept as"] {
+            assert!(app.status_message.contains(part), "{}", app.status_message);
+        }
+        // Boot saved the config (recent files) over the broken file; the copy keeps the original.
+        let copies = kept_copies();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), raw);
+        let saved = crate::config::AppConfig::load_from_dir(&cfg_dir);
+        assert!(saved.warning.is_none());
+        assert_eq!(saved.value.theme, ThemeMode::Light);
+        assert_eq!(saved.value.recent_files.len(), 1);
+
+        // Loading a workspace at launch does not hide the warning.
+        std::fs::write(&cfg_path, raw).unwrap();
+        let ws_path = dir.path().join("w.nybble-workspace.toml");
+        save_workspace(&ws_path, vec![workspace_tab(&file)]);
+        let (ws_app, _) = NybbleApp::boot(LaunchConfig {
+            workspace: Some(ws_path),
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        assert!(ws_app.status_message.starts_with("Opened workspace"));
+        assert!(ws_app.status_message.contains("Settings file"));
+        assert_eq!(kept_copies(), copies, "an identical copy is reused");
+
+        // A damaged bookmark store is reported when its file is opened.
+        let store = crate::config::bookmark_store_path(&cfg_dir, &file);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, "[[bookmarks]]\noffset = \"zero\"\nlabel = \"x\"\n").unwrap();
+        let mut app = app;
+        let _ = app.update(Message::OpenRecentFile(file.clone()));
+        assert!(
+            app.status_message.contains("Bookmark store")
+                && app.status_message.contains("1 of 1 bookmark(s)"),
+            "{}",
+            app.status_message
+        );
+        assert!(app.bookmarks.is_empty());
+    }
+
     #[test]
     fn sweep_batches_1_to_3_navigation_session_revert_zoom_and_export() {
         let dir = tempdir().unwrap();
@@ -20886,12 +23167,20 @@ kind = "u32"
         .save_to_path(&sess_path)
         .unwrap();
         assert!(sess_path.is_file());
+        let session_text = std::fs::read_to_string(&sess_path).unwrap();
         let (booted, _) = NybbleApp::boot(LaunchConfig {
             config_dir: Some(cfg_dir),
             ..LaunchConfig::default()
         });
         assert!(!sess_path.exists());
         assert!(!booted.doc.is_empty());
+        // Kept aside, so that the session is not lost if its files come back.
+        let kept = booted
+            .status_message
+            .split_once(" | Last session kept as ")
+            .unwrap_or_else(|| panic!("{}", booted.status_message))
+            .1;
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), session_text);
     }
 
     fn render_app_to_rgba(
