@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
@@ -1124,10 +1124,29 @@ impl SchemaRegistry {
         self.load_dir_lenient_within(dir.as_ref(), MAX_SCHEMA_DIR_BYTES)
     }
 
+    /// Like [`Self::load_dir_lenient`], but returns each schema it registered with the file it was
+    /// loaded from, in file-name order. A caller that lists the loaded files then lists exactly the
+    /// files the registry took, under the same 16 MiB total, without reading them a second time.
+    pub fn load_dir_lenient_with_paths(
+        &mut self,
+        dir: impl AsRef<Path>,
+    ) -> (Vec<(PathBuf, Arc<SchemaSpec>)>, Vec<String>) {
+        self.load_dir_lenient_with_paths_within(dir.as_ref(), MAX_SCHEMA_DIR_BYTES)
+    }
+
     fn load_dir_lenient_within(&mut self, dir: &Path, total: u64) -> (usize, Vec<String>) {
+        let (loaded, errors) = self.load_dir_lenient_with_paths_within(dir, total);
+        (loaded.len(), errors)
+    }
+
+    fn load_dir_lenient_with_paths_within(
+        &mut self,
+        dir: &Path,
+        total: u64,
+    ) -> (Vec<(PathBuf, Arc<SchemaSpec>)>, Vec<String>) {
         let entries = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(err) => return (0, vec![format!("{}: {err}", dir.display())]),
+            Err(err) => return (Vec::new(), vec![format!("{}: {err}", dir.display())]),
         };
 
         let mut paths = Vec::new();
@@ -1144,19 +1163,19 @@ impl SchemaRegistry {
                         paths.push(path);
                     }
                 }
-                Err(err) => return (0, vec![err.to_string()]),
+                Err(err) => return (Vec::new(), vec![err.to_string()]),
             }
         }
         paths.sort();
 
         let mut left = total;
-        let mut loaded = 0usize;
+        let mut loaded = Vec::new();
         let mut errors = Vec::new();
         for path in paths {
             match read_dir_schema_file(&path, &mut left, total)
                 .and_then(|content| self.register_toml(&content))
             {
-                Ok(_) => loaded += 1,
+                Ok(spec) => loaded.push((path, spec)),
                 Err(err) => errors.push(format!("{}: {err}", path.display())),
             }
         }

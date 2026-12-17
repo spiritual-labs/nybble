@@ -1106,15 +1106,15 @@ fn write_diff_markdown(
     writeln!(out, "| Mode | `{}` |", result.mode_used.label()).map_err(w_err)?;
     writeln!(
         out,
-        "| Left | `{}` ({} B) |",
-        display_path(left),
+        "| Left | {} ({} B) |",
+        md_table_cell(&md_code(&display_path(left))),
         result.left_len
     )
     .map_err(w_err)?;
     writeln!(
         out,
-        "| Right | `{}` ({} B) |",
-        display_path(right),
+        "| Right | {} ({} B) |",
+        md_table_cell(&md_code(&display_path(right))),
         result.right_len
     )
     .map_err(w_err)?;
@@ -1139,8 +1139,8 @@ fn write_diff_markdown(
     if let Some((path, fmt, len)) = exported_info {
         writeln!(
             out,
-            "| Exported Patch | `{}` ({}, {} B) |",
-            display_path(path),
+            "| Exported Patch | {} ({}, {} B) |",
+            md_table_cell(&md_code(&display_path(path))),
             fmt.display_name(),
             len
         )
@@ -1157,7 +1157,8 @@ fn write_diff_markdown(
             writeln!(out, "| Section | Changed Bytes |").map_err(w_err)?;
             writeln!(out, "| --- | ---: |").map_err(w_err)?;
             for (name, bytes) in deltas {
-                writeln!(out, "| `{}` | {bytes} |", display_escape(name)).map_err(w_err)?;
+                let cell = md_table_cell(&md_code(&display_escape(name)));
+                writeln!(out, "| {cell} | {bytes} |").map_err(w_err)?;
             }
         }
     }
@@ -1173,10 +1174,10 @@ fn write_diff_markdown(
         )
         .map_err(w_err)?;
         for s in sdiff.added.iter().take(64) {
-            writeln!(out, "- `+` `{}`", display_escape(s)).map_err(w_err)?;
+            writeln!(out, "- `+` {}", md_code(&display_escape(s))).map_err(w_err)?;
         }
         for s in sdiff.removed.iter().take(64) {
-            writeln!(out, "- `-` `{}`", display_escape(s)).map_err(w_err)?;
+            writeln!(out, "- `-` {}", md_code(&display_escape(s))).map_err(w_err)?;
         }
         if !sdiff.section_diffs.is_empty() {
             writeln!(out).map_err(w_err)?;
@@ -1184,17 +1185,17 @@ fn write_diff_markdown(
             for (sec_name, sec_diff) in &sdiff.section_diffs {
                 writeln!(
                     out,
-                    "- `{}` (+{}, -{})",
-                    display_escape(sec_name),
+                    "- {} (+{}, -{})",
+                    md_code(&display_escape(sec_name)),
                     sec_diff.added.len(),
                     sec_diff.removed.len()
                 )
                 .map_err(w_err)?;
                 for s in sec_diff.added.iter().take(16) {
-                    writeln!(out, "  - `+` `{}`", display_escape(s)).map_err(w_err)?;
+                    writeln!(out, "  - `+` {}", md_code(&display_escape(s))).map_err(w_err)?;
                 }
                 for s in sec_diff.removed.iter().take(16) {
-                    writeln!(out, "  - `-` `{}`", display_escape(s)).map_err(w_err)?;
+                    writeln!(out, "  - `-` {}", md_code(&display_escape(s))).map_err(w_err)?;
                 }
             }
         }
@@ -2306,6 +2307,31 @@ fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
+/// `text` as a Markdown code span. The fence is one backtick longer than the longest run of
+/// backticks in `text`, so none of them can end the span early, and a space pads each side when
+/// `text` starts or ends with a backtick (CommonMark then removes one space from each side).
+fn md_code(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for ch in text.chars() {
+        run = if ch == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+/// `text` for a cell of a Markdown table: `|` would end the cell, even inside a code span, so it
+/// is written as `\|`.
+fn md_table_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+}
+
 /// [`display_escape`] for a path shown in text-mode output.
 fn display_path(path: &Path) -> String {
     display_escape(&path.display().to_string()).into_owned()
@@ -2760,6 +2786,32 @@ mod tests {
         assert_nothing_created(&planted);
     }
 
+    /// Creates a FIFO at `path` and a thread that writes `len` zero bytes into it once a reader
+    /// opens it, and stops early if the reader goes away.
+    #[cfg(unix)]
+    fn fifo_of_zeros(path: &std::path::Path, len: u64) -> std::thread::JoinHandle<()> {
+        use std::io::Write as _;
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {} failed", path.display());
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            let mut fifo = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let chunk = vec![0u8; 1 << 20];
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(chunk.len() as u64);
+                if fifo.write_all(&chunk[..n as usize]).is_err() {
+                    return;
+                }
+                left -= n;
+            }
+        })
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_outputs_do_not_split_hard_links() {
@@ -2778,6 +2830,27 @@ mod tests {
         assert!(err.contains("2 hard links"), "{err}");
         assert_eq!(std::fs::read(&file).unwrap(), b"FIRMWARE-1");
         assert_eq!(std::fs::read(&other).unwrap(), b"FIRMWARE-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_reads_a_pipe_only_up_to_the_patch_size_limit() {
+        // A FIFO or character device reports a length of 0, so only a read that stops at the
+        // limit keeps an endless patch input from filling memory.
+        let limit = nybble_core::MAX_PATCH_OUTPUT_BYTES;
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("base.bin");
+        std::fs::write(&base, b"base").unwrap();
+        let fifo = dir.path().join("endless.bps");
+        let writer = fifo_of_zeros(&fifo, limit + 1);
+        let out = dir.path().join("out.bin");
+        let err = patch_to_writer(&base, &fifo, &out, None, &mut Vec::new()).unwrap_err();
+        assert!(
+            err.ends_with(&format!(": patch input exceeds {limit} byte limit")),
+            "{err}"
+        );
+        assert!(!out.exists());
+        writer.join().unwrap();
     }
 
     #[test]
@@ -4015,6 +4088,139 @@ len = 16
         assert_no_raw_control_or_bidi(&json);
         let deltas_at = json.find("\"section_deltas\":{").unwrap() + "\"section_deltas\":{".len();
         assert_eq!(json_unquote(&json[deltas_at..]).0, raw_section);
+    }
+
+    /// The cells of a Markdown table row as GFM splits it: at each `|` not written as `\|`, which
+    /// then stands for a `|` in the cell.
+    fn md_table_cells(row: &str) -> Vec<String> {
+        let mut cells = vec![String::new()];
+        let mut chars = row.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' if chars.peek() == Some(&'|') => {
+                    chars.next();
+                    cells.last_mut().unwrap().push('|');
+                }
+                '|' => cells.push(String::new()),
+                _ => cells.last_mut().unwrap().push(ch),
+            }
+        }
+        cells
+    }
+
+    /// The text of `md` if it is exactly one code span, as CommonMark reads it: the span ends at
+    /// the first run of as many backticks as opened it, and when its text starts and ends with a
+    /// space (and is not all spaces) one space is removed from each side.
+    fn md_code_span_text(md: &str) -> Option<String> {
+        let md = md.trim_matches(' ');
+        let fence = md.len() - md.trim_start_matches('`').len();
+        let rest = md.get(fence..).filter(|_| fence > 0)?;
+        let bytes = rest.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let start = at;
+            while at < bytes.len() && bytes[at] == b'`' {
+                at += 1;
+            }
+            if at == start {
+                at += 1;
+            } else if at - start == fence {
+                let text = &rest[..start];
+                let padded = text.len() > 1
+                    && text.starts_with(' ')
+                    && text.ends_with(' ')
+                    && text.contains(|c| c != ' ');
+                let text = if padded {
+                    &text[1..text.len() - 1]
+                } else {
+                    text
+                };
+                return (at == bytes.len()).then(|| text.to_owned());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn markdown_code_spans_hold_any_backticks() {
+        for text in [
+            "plain", "`", "``", "a`b", "`start", "end`", "``x``", "a | b", " lead",
+        ] {
+            let span = super::md_code(text);
+            assert_eq!(md_code_span_text(&span).as_deref(), Some(text), "{span}");
+        }
+        assert_eq!(super::md_code("x"), "`x`");
+        assert_eq!(super::md_code("a``b"), "```a``b```");
+        assert_eq!(super::md_code("`a"), "`` `a ``");
+        assert_eq!(super::md_table_cell("`a|b`"), "`a\\|b`");
+    }
+
+    #[test]
+    fn diff_markdown_keeps_backticks_and_pipes_inside_code_spans() {
+        // A backtick in a name or string ended its code span early and a `|` started a new
+        // table cell, so a crafted entry name added cells, links and images to the report.
+        const NAME: &str =
+            "a` | [click me](https://example.invalid/) ![p](https://example.invalid/p.png) | `b";
+        let dir = tempdir().unwrap();
+        let left = dir.path().join("left.zip");
+        let right = dir.path().join("right.zip");
+        let zip = |data: &[u8]| build_stored_zip(&[(NAME.as_bytes(), data)]);
+        std::fs::write(&left, zip(b"old `x` ``y`` |z|")).unwrap();
+        std::fs::write(&right, zip(b"new `x` ``y`` |z|")).unwrap();
+        let mut out = Vec::new();
+        diff_to_writer_with_options(
+            &left,
+            &right,
+            "aligned",
+            None,
+            None,
+            false,
+            DiffCliOptions {
+                markdown: true,
+                attribute_sections: true,
+                diff_strings: true,
+                min_string_len: 4,
+                ..DiffCliOptions::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let md = String::from_utf8(out).unwrap();
+
+        let section = format!("Central Directory/{NAME}/Compressed Data");
+        let row = md
+            .lines()
+            .find(|l| l.starts_with("| ") && l.contains("Compressed Data"))
+            .unwrap_or_else(|| panic!("no section row in {md}"));
+        let cells = md_table_cells(row);
+        assert_eq!(cells.len(), 4, "{row}");
+        assert_eq!(md_code_span_text(&cells[1]), Some(section.clone()), "{row}");
+        assert_eq!(cells[2], " 3 ", "{row}");
+
+        // Each string is one code span, in the string diff and in each section's string diff.
+        let mut strings = 0;
+        let mut sections = 0;
+        for line in md.lines().map(str::trim_start) {
+            if let Some(entry) = line
+                .strip_prefix("- `+` ")
+                .or_else(|| line.strip_prefix("- `-` "))
+            {
+                let text = md_code_span_text(entry).unwrap_or_else(|| panic!("{line}"));
+                // The entry name runs into the file data: "<NAME>new `x` ``y`` |z|PK".
+                assert!(text.starts_with(NAME), "{line}");
+                assert!(text.contains("`x` ``y`` |z|"), "{line}");
+                strings += 1;
+            } else if let Some(heading) = line.strip_prefix("- ") {
+                let name = &heading[..heading.rfind(" (+").unwrap_or_else(|| panic!("{line}"))];
+                let text = md_code_span_text(name).unwrap_or_else(|| panic!("{line}"));
+                assert!(
+                    text.starts_with("Central Directory/a` | [click me]"),
+                    "{line}"
+                );
+                sections += 1;
+            }
+        }
+        assert!(strings >= 4 && sections >= 1, "{md}");
     }
 
     #[test]

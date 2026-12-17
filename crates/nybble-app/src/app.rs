@@ -533,6 +533,22 @@ struct InstalledSchemaEntry {
     detect_summary: String,
 }
 
+impl InstalledSchemaEntry {
+    /// The schema manager's list of user schemas, built from what the registry loaded from the
+    /// user schema folder, so it lists exactly the schemas that can be applied.
+    fn catalog(loaded: Vec<(PathBuf, Arc<SchemaSpec>)>) -> Vec<Self> {
+        loaded
+            .into_iter()
+            .map(|(path, spec)| Self {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                path,
+                detect_summary: spec.auto_detect_summary(),
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     GridPressed(Point),
@@ -1435,17 +1451,21 @@ impl NybbleApp {
         );
 
         let mut schema_registry = SchemaRegistry::new();
+        let mut installed_schemas = Vec::new();
+        let mut schema_load_errors = Vec::new();
         if let Some(cfg_dir) = &cfg.config_dir {
             let user_dir = user_schemas_dir(cfg_dir);
             if user_dir.is_dir() {
-                let (loaded, errs) = schema_registry.load_dir_lenient(&user_dir);
-                if loaded > 0 {
-                    status_message = format!("{status_message} | {loaded} user schema(s)");
+                let (loaded, errs) = schema_registry.load_dir_lenient_with_paths(&user_dir);
+                if !loaded.is_empty() {
+                    status_message = format!("{status_message} | {} user schema(s)", loaded.len());
                 }
                 if !errs.is_empty() {
                     status_message =
                         format!("{status_message} | {} user schema warning(s)", errs.len());
                 }
+                installed_schemas = InstalledSchemaEntry::catalog(loaded);
+                schema_load_errors = errs;
             }
         }
 
@@ -1472,7 +1492,10 @@ impl NybbleApp {
                         explicit_schema_path = Some(schema_path.clone());
                     }
                     Err(e) => {
-                        status_message = format!("{status_message} | Schema load error: {e}");
+                        status_message = format!(
+                            "{status_message} | Schema load error: {}",
+                            status_error_text(&e)
+                        );
                     }
                 }
             }
@@ -1601,14 +1624,13 @@ impl NybbleApp {
             integrity_checklist: None,
             schema_manager_open: false,
             settings_open: false,
-            installed_schemas: Vec::new(),
-            schema_load_errors: Vec::new(),
+            installed_schemas,
+            schema_load_errors,
             last_ksy_warnings: Vec::new(),
             schema_create_name: String::new(),
             status_message,
             last_session_note: None,
         };
-        app.refresh_installed_schema_catalog();
 
         if !app.bookmarks.is_empty() {
             app.refresh_grid();
@@ -2201,7 +2223,8 @@ impl NybbleApp {
                         self.spawn_parse_task()
                     }
                     Err(err) => {
-                        self.status_message = format!("Schema load failed: {err}");
+                        self.status_message =
+                            format!("Schema load failed: {}", status_error_text(&err));
                         Task::none()
                     }
                 }
@@ -2447,6 +2470,10 @@ impl NybbleApp {
                 } else {
                     format_bytes_at(&bytes, fmt, base_off)
                 };
+                if let Some(err) = copy_format_error(fmt, &txt) {
+                    self.status_message = format!("Copy as {fmt:?} failed: {err}");
+                    return Task::none();
+                }
                 let cap_note = if total_sel_len > MAX_CLIPBOARD_BYTES as u64 {
                     " (capped at 64 KiB; use File -> Export Hex Dump... for full selection)"
                 } else {
@@ -4157,6 +4184,10 @@ impl NybbleApp {
                 };
                 let bytes = diff.right_doc.read_vec(start, len).unwrap_or_default();
                 let txt = format_bytes_at(&bytes, fmt, start);
+                if let Some(err) = copy_format_error(fmt, &txt) {
+                    self.status_message = format!("Copy from Right diff as {fmt:?} failed: {err}");
+                    return Task::none();
+                }
                 self.status_message = format!(
                     "Copied {} byte(s) from Right diff as {:?}",
                     bytes.len(),
@@ -4531,7 +4562,6 @@ impl NybbleApp {
                 self.command_palette_open = false;
                 self.clear_integrity_checklist();
                 self.settings_open = false;
-                self.refresh_installed_schema_catalog();
                 if self.schema_create_name.trim().is_empty()
                     && let Some(stem) = self
                         .doc
@@ -11383,6 +11413,8 @@ impl NybbleApp {
 
     fn reload_schemas(&mut self) -> Task<Message> {
         self.schema_registry.clear();
+        self.installed_schemas.clear();
+        self.schema_load_errors.clear();
         let mut loaded_total = 0usize;
         let mut error_total = 0usize;
         let mut first_error: Option<String> = None;
@@ -11390,12 +11422,12 @@ impl NybbleApp {
         if let Some(cfg_dir) = &self.config_dir {
             let user_dir = user_schemas_dir(cfg_dir);
             if user_dir.is_dir() {
-                let (loaded, errs) = self.schema_registry.load_dir_lenient(&user_dir);
-                loaded_total += loaded;
+                let (loaded, errs) = self.schema_registry.load_dir_lenient_with_paths(&user_dir);
+                loaded_total += loaded.len();
                 error_total += errs.len();
-                if first_error.is_none() {
-                    first_error = errs.into_iter().next();
-                }
+                first_error = errs.first().cloned();
+                self.installed_schemas = InstalledSchemaEntry::catalog(loaded);
+                self.schema_load_errors = errs;
             }
         }
         if let Some(cli_dir) = &self.cli_schema_dir
@@ -11466,7 +11498,6 @@ impl NybbleApp {
         {
             refresh(&mut tab.explicit_schema, &tab.explicit_schema_path);
         }
-        self.refresh_installed_schema_catalog();
 
         self.status_message = if let Some(err) = first_error {
             format!(
@@ -11479,62 +11510,14 @@ impl NybbleApp {
         self.spawn_parse_task()
     }
 
-    fn refresh_installed_schema_catalog(&mut self) {
-        self.installed_schemas.clear();
-        self.schema_load_errors.clear();
-        let Some(cfg_dir) = &self.config_dir else {
-            return;
-        };
-        let user_dir = user_schemas_dir(cfg_dir);
-        if !user_dir.is_dir() {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(&user_dir) else {
-            return;
-        };
-        let mut paths = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-            {
-                paths.push(p);
-            }
-        }
-        paths.sort();
-
-        for path in paths {
-            match SchemaSpec::from_file(&path) {
-                Ok(spec) => {
-                    self.installed_schemas.push(InstalledSchemaEntry {
-                        id: spec.id.clone(),
-                        name: spec.name.clone(),
-                        detect_summary: spec.auto_detect_summary(),
-                        path,
-                    });
-                }
-                Err(err) => {
-                    self.schema_load_errors
-                        .push(format!("{}: {err}", path.display()));
-                }
-            }
-        }
-    }
-
     fn install_schema_file(&mut self, src: &Path) -> Task<Message> {
-        let spec = match SchemaSpec::from_file(src) {
-            Ok(s) => s,
+        // Copy the text that was validated, read once under the schema size limit: reading the
+        // file again could copy something else, of any size.
+        let (spec, content) = match SchemaSpec::from_file_with_source(src) {
+            Ok(loaded) => loaded,
             Err(err) => {
-                self.status_message = format!("Schema validation failed: {err}");
-                return Task::none();
-            }
-        };
-        let content = match std::fs::read_to_string(src) {
-            Ok(c) => c,
-            Err(err) => {
-                self.status_message = format!("Failed to read {}: {err}", src.display());
+                self.status_message =
+                    format!("Schema validation failed: {}", status_error_text(&err));
                 return Task::none();
             }
         };
@@ -15824,6 +15807,25 @@ fn truncate_chars_from_left(s: &str, max_chars: usize) -> String {
     format!("...{tail}")
 }
 
+/// The error a copy format returned in place of the copied text, without its `ERROR: ` prefix:
+/// Intel HEX and S-Record addresses are 32 bits, so for data that extends past 4 GiB their
+/// encoders return one `ERROR: ...` line instead of records (see [`format_bytes_at`]).
+fn copy_format_error(fmt: CopyFormat, text: &str) -> Option<&str> {
+    match fmt {
+        CopyFormat::IntelHex | CopyFormat::SRecord => text.strip_prefix("ERROR: "),
+        _ => None,
+    }
+}
+
+/// Most characters of an error's text that a status message quotes. A schema error can quote a
+/// whole line of the file it is about, and a line can be megabytes long.
+const MAX_STATUS_ERROR_CHARS: usize = 300;
+
+/// The text of `err` for a status message, cut to [`MAX_STATUS_ERROR_CHARS`] characters.
+fn status_error_text(err: &impl std::fmt::Display) -> String {
+    truncate_chars(&err.to_string(), MAX_STATUS_ERROR_CHARS)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
@@ -18339,6 +18341,110 @@ color = "signature"
     }
 
     #[test]
+    fn schema_errors_in_the_status_bar_are_cut_short() {
+        // A TOML parse error quotes the whole line it is on, so a schema with one long bad line
+        // put hundreds of kilobytes into the status bar, which is laid out on every frame.
+        let dir = tempdir().unwrap();
+        let bad = dir.path().join("long_line.toml");
+        std::fs::write(&bad, format!("name = \"{}\" junk\n", "A".repeat(100_000))).unwrap();
+        let check = |status: &str, prefix: &str| {
+            let at = status
+                .find(prefix)
+                .unwrap_or_else(|| panic!("no {prefix:?} in status"));
+            let quoted = &status[at + prefix.len()..];
+            assert!(
+                quoted.starts_with("schema TOML parse error"),
+                "{quoted:.200}"
+            );
+            let chars = quoted.chars().count();
+            assert!(chars <= 303 && quoted.ends_with("..."), "{chars} chars");
+        };
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            schema: Some(bad.clone()),
+            config_dir: Some(dir.path().join("cfg")),
+            ..LaunchConfig::default()
+        });
+        check(&app.status_message, " | Schema load error: ");
+        let _ = app.update(Message::SchemaDialogPicked(Some(bad.clone())));
+        check(&app.status_message, "Schema load failed: ");
+        let _ = app.update(Message::InstallSchemaPicked(Some(bad)));
+        check(&app.status_message, "Schema validation failed: ");
+    }
+
+    #[test]
+    fn schema_manager_lists_only_the_user_schemas_the_registry_loaded() {
+        // The registry reads at most 16 MiB of schema files from a folder. The schema manager's
+        // list used to parse every file again by itself, with no total, at startup, on reload
+        // and whenever it was opened, so it listed files the registry had refused.
+        const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let schemas_dir = user_schemas_dir(&cfg_dir);
+        std::fs::create_dir_all(&schemas_dir).unwrap();
+        let schema = |id: &str| {
+            format!("name = \"{id}\"\nid = \"{id}\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n")
+        };
+        // Two schemas padded with a comment to the largest size a file may have use up the
+        // total, so the small schema after them is refused without being read.
+        for id in ["a", "b"] {
+            let mut text = schema(id);
+            text.push('#');
+            text.push_str(&"x".repeat(MAX_FILE_BYTES - text.len() - 1));
+            text.push('\n');
+            std::fs::write(schemas_dir.join(format!("{id}.toml")), text).unwrap();
+        }
+        std::fs::write(schemas_dir.join("c.toml"), schema("c")).unwrap();
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir),
+            ..LaunchConfig::default()
+        });
+        let check = |app: &NybbleApp| {
+            let ids: Vec<&str> = app
+                .installed_schemas
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect();
+            assert_eq!(ids, ["a", "b"]);
+            assert!(app.schema_registry.find_by_id("b").is_some());
+            assert!(app.schema_registry.find_by_id("c").is_none());
+            // The refused file is reported once, by the one load that refused it.
+            assert_eq!(
+                app.schema_load_errors.len(),
+                1,
+                "{:?}",
+                app.schema_load_errors
+            );
+            let err = &app.schema_load_errors[0];
+            assert!(
+                err.contains("c.toml") && err.contains("total size limit"),
+                "{err}"
+            );
+        };
+        check(&app);
+        assert!(
+            app.status_message
+                .contains("| 2 user schema(s) | 1 user schema warning(s)"),
+            "{}",
+            app.status_message
+        );
+
+        let _ = app.update(Message::ReloadSchemas);
+        check(&app);
+        assert!(
+            app.status_message.contains("schema(s) + ") && app.status_message.contains("c.toml"),
+            "{}",
+            app.status_message
+        );
+
+        // Opening the manager shows what is loaded; it does not parse the folder again.
+        let _ = app.update(Message::OpenSchemaManager);
+        assert!(app.schema_manager_open);
+        check(&app);
+    }
+
+    #[test]
     fn builtin_schemas_parse_with_empty_config_and_are_labelled_as_built_in() {
         use super::ParserChoice;
 
@@ -19893,6 +19999,75 @@ verify = { algo = "crc32", start = 0, len = 6 }
     }
 
     #[test]
+    fn copy_as_reports_data_past_4_gib_as_an_error_for_addressed_formats() {
+        use nybble_core::CopyFormat;
+
+        // Intel HEX and S-Record have 32-bit addresses. For data that extends past 4 GiB the
+        // encoder returns an "ERROR: ..." line instead of records, which was put on the
+        // clipboard while the status bar reported "Copied N byte(s)".
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        std::fs::write(&file, [0xA5u8; 32]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![file],
+            config_dir: Some(dir.path().join("cfg")),
+            base_address: 0xFFFF_FFF0,
+            ..LaunchConfig::default()
+        });
+
+        // 32 bytes from 0xFFFF_FFF0 run past 0xFFFF_FFFF: nothing is copied.
+        app.selection = Some((0, 31));
+        for (fmt, name) in [
+            (CopyFormat::IntelHex, "Intel HEX"),
+            (CopyFormat::SRecord, "S-Record"),
+        ] {
+            let task = app.update(Message::CopyAs(fmt));
+            assert_eq!(task.units(), 0, "nothing goes to the clipboard");
+            assert!(
+                app.status_message.starts_with(&format!(
+                    "Copy as {fmt:?} failed: {name} addresses are limited to 32 bits"
+                )),
+                "{}",
+                app.status_message
+            );
+        }
+        // The first 16 bytes end at 0xFFFF_FFFF and are copied as before.
+        app.selection = Some((0, 15));
+        let task = app.update(Message::CopyAs(CopyFormat::IntelHex));
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.status_message, "Copied 16 byte(s) as IntelHex");
+
+        // Copy from the right side of a diff uses file offsets; a sparse file reaches past 4 GiB
+        // without using the disk space.
+        #[cfg(unix)]
+        {
+            let big = dir.path().join("big.bin");
+            std::fs::File::create(&big)
+                .unwrap()
+                .set_len(0x1_0000_0010)
+                .unwrap();
+            let _ = app.update(Message::DiffFilePicked(Some(big)));
+            app.diff.as_mut().unwrap().right_selection = Some((0xFFFF_FFF8, 0x1_0000_0007));
+            let task = app.update(Message::CopyDiffRight(CopyFormat::SRecord));
+            assert_eq!(task.units(), 0);
+            assert!(
+                app.status_message.starts_with(
+                    "Copy from Right diff as SRecord failed: S-Record addresses are limited to 32 bits"
+                ),
+                "{}",
+                app.status_message
+            );
+            app.diff.as_mut().unwrap().right_selection = Some((0xFFFF_FFF8, 0xFFFF_FFFF));
+            let task = app.update(Message::CopyDiffRight(CopyFormat::SRecord));
+            assert_eq!(task.units(), 1);
+            assert_eq!(
+                app.status_message,
+                "Copied 8 byte(s) from Right diff as SRecord"
+            );
+        }
+    }
+
+    #[test]
     fn tab_diff_and_hex_context_menu_actions() {
         let dir = tempdir().unwrap();
         let path_a = dir.path().join("tab_a.bin");
@@ -20709,6 +20884,111 @@ kind = "u32"
         assert!(!installed_path.exists());
         assert!(app.explicit_schema.is_none());
         assert_eq!(app.installed_schemas.len(), 1);
+    }
+
+    /// Creates a FIFO (named pipe) at `path`.
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {} failed", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_schema_copies_the_text_it_validated() {
+        use std::io::Write as _;
+        use std::os::unix::fs::symlink;
+
+        // Installing read the schema once to validate it and again, with no size limit, to copy
+        // it, so the installed file need not be what was validated. Here `src.toml` is pointed at
+        // another file once its first read has begun, as when a file is replaced in between.
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let validated =
+            "name = \"Swapped\"\nid = \"swapped\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n";
+        let fifo = dir.path().join("first.fifo");
+        make_fifo(&fifo);
+        let other = dir.path().join("other.toml");
+        std::fs::write(&other, "not = = toml\n").unwrap();
+        let src = dir.path().join("src.toml");
+        symlink(&fifo, &src).unwrap();
+        let writer = {
+            let (fifo, src) = (fifo.clone(), src.clone());
+            let relink = dir.path().join("relink.toml");
+            std::thread::spawn(move || {
+                // Opening the FIFO returns once the install has opened `src` to read it.
+                let mut pipe = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+                symlink(&other, &relink).unwrap();
+                std::fs::rename(&relink, &src).unwrap();
+                pipe.write_all(validated.as_bytes()).unwrap();
+            })
+        };
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::InstallSchemaPicked(Some(src)));
+        let installed = std::fs::read_to_string(user_schemas_dir(&cfg_dir).join("swapped.toml"))
+            .unwrap_or_else(|err| panic!("{err}: {}", app.status_message));
+        assert_eq!(installed, validated, "{}", app.status_message);
+        assert!(
+            app.status_message.starts_with("Installed schema 'Swapped'"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(app.installed_schemas.len(), 1);
+        assert_eq!(app.installed_schemas[0].id, "swapped");
+        // Joined last: had the install not opened `src`, the writer would wait for it forever.
+        writer.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_import_reads_a_pipe_only_up_to_the_patch_size_limit() {
+        use std::io::Write as _;
+
+        // A FIFO or character device reports a length of 0, so only a read that stops at the
+        // limit keeps an endless patch input from filling memory.
+        let limit = nybble_core::MAX_PATCH_OUTPUT_BYTES;
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("doc.bin");
+        std::fs::write(&file, [0x11u8; 16]).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![file],
+            config_dir: Some(dir.path().join("cfg")),
+            ..LaunchConfig::default()
+        });
+        assert!(!app.doc.read_only());
+        let fifo = dir.path().join("endless.bps");
+        make_fifo(&fifo);
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let mut pipe = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+                let chunk = vec![0u8; 1 << 20];
+                let mut left = limit + 1;
+                while left > 0 {
+                    let n = left.min(chunk.len() as u64);
+                    if pipe.write_all(&chunk[..n as usize]).is_err() {
+                        return;
+                    }
+                    left -= n;
+                }
+            })
+        };
+
+        let _ = app.update(Message::ImportPatchPicked(Some(fifo)));
+        assert_eq!(
+            app.status_message,
+            format!("Patch read failed: patch input exceeds {limit} byte limit")
+        );
+        assert_eq!(app.doc.read_vec(0, 16).unwrap(), [0x11u8; 16]);
+        assert!(!app.doc.is_dirty());
+        writer.join().unwrap();
     }
 
     #[test]
