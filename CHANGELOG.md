@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-17
+
 The Linux release binaries needed glibc 2.43 and so failed to start on most distributions; they now need glibc 2.28 or newer. This release also fixes many ways in which crafted files, schemas, patches and workspace files could crash Nybble, hang it or exhaust its memory, escapes text taken from files in terminal and export output, and makes saving safer: saves detect files changed on disk and, on Unix, keep symbolic and hard links intact and no longer write through most links that another user could have placed (see Security for the ones still followed).
 
 ### Added
@@ -88,7 +90,7 @@ The Linux release binaries needed glibc 2.43 and so failed to start on most dist
 - **Workspaces**: a workspace file from someone else could open any file you may write as a writable tab, write its bookmarks into your bookmark store, and exhaust memory with its size or its number of tabs and bookmarks. Besides the read-only default and the path and bookmark changes listed under Changed, a workspace other than the last-session file opens at most 64 tabs (it keeps up to 1,000 more and writes them back when you save over the same file), a workspace brings at most 10,000 bookmarks, and one larger than 2 MiB, or that would be larger than 2 MiB as Nybble saves it, is refused before any tab is closed; Nybble also never writes a workspace or last-session file larger than 2 MiB ("it would be larger than 2 MiB, the most a workspace file may have").
 - **Opening files**: opening a FIFO blocked the GUI until a writer appeared. Opening a document, diff target or workspace in the GUI (File > Open, recent files, drag and drop, new tabs, diff targets, `nybble <path>`, `--diff`, `--workspace` and workspace entries) now refuses FIFOs, sockets, devices and directories ("not a regular file (FIFO, socket or device)" or "a directory, not a regular file"), so `nybble <(cmd)` is refused too. **Insert File at Cursor...**, **Apply Patch File...**, **Load Custom Schema (.toml)...** and the Schema Manager's **Install .toml...** and **Import .ksy...** still read whatever file is chosen, and wait on a FIFO until a writer appears.
 
-## [0.9.0] - 2026-12-14
+## 0.9.0 - 2026-12-14
 
 ### Added
 - **Core Binary Engine (`nybble-core`)**:
@@ -111,5 +113,5 @@ The Linux release binaries needed glibc 2.43 and so failed to start on most dist
 - **Packaging & CI**:
   - Cross-platform GitHub Actions CI & release pipelines for macOS Universal (`.app`/`.dmg`/`.tar.gz`), Linux `x86_64` (`.AppImage`/`.tar.gz`), and Windows `x86_64` (`.msi`/`.zip`), plus package manager manifest generators (Homebrew, WinGet, Scoop, AUR, Flathub) and `cargo-fuzz` targets.
 
-[Unreleased]: https://github.com/spiritual-labs/nybble/compare/v0.9.0...HEAD
-[0.9.0]: https://github.com/spiritual-labs/nybble/releases/tag/v0.9.0
+[Unreleased]: https://github.com/spiritual-labs/nybble/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/spiritual-labs/nybble/releases/tag/v0.9.1

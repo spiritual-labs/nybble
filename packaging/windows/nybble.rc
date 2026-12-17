@@ -1,8 +1,8 @@
 1 ICON "../icons/nybble.ico"
 
 1 VERSIONINFO
- FILEVERSION 0,9,0,0
- PRODUCTVERSION 0,9,0,0
+ FILEVERSION 0,9,1,0
+ PRODUCTVERSION 0,9,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x00040004L
@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Spiritual Labs"
             VALUE "FileDescription", "Nybble Hex Editor"
-            VALUE "FileVersion", "0.9.0"
+            VALUE "FileVersion", "0.9.1"
             VALUE "InternalName", "nybble"
             VALUE "LegalCopyright", "Copyright (c) 2026 Nybble Contributors. Licensed under MIT OR Apache-2.0."
             VALUE "OriginalFilename", "nybble.exe"
             VALUE "ProductName", "Nybble"
-            VALUE "ProductVersion", "0.9.0"
+            VALUE "ProductVersion", "0.9.1"
         END
     END
     BLOCK "VarFileInfo"
