@@ -6,6 +6,12 @@ endian = "little"
 offset = 0
 hex = "42 4D"
 
+# Both reserved header fields must be zero. This keeps text that starts with "BM" from being
+# taken for a bitmap.
+[[magics]]
+offset = 6
+hex = "00 00 00 00"
+
 [[fields]]
 name = "File Header"
 kind = "struct"

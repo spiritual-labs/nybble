@@ -135,6 +135,21 @@ mod tests {
     }
 
     #[test]
+    fn builtin_bmp_schema_needs_zero_reserved_fields() {
+        let mut registry = SchemaRegistry::new();
+        append_builtin_schemas(&mut registry);
+        let bitmap = SliceSource::from(b"BM\x3A\x00\x00\x00\x00\x00\x00\x00".to_vec());
+        assert_eq!(registry.find_matching(&bitmap).unwrap().id, "bmp");
+        // Text that happens to start with "BM" is not a bitmap.
+        let notes = SliceSource::from(b"BMW owners club meeting notes".to_vec());
+        assert!(
+            registry
+                .find_matching(&notes)
+                .is_none_or(|spec| spec.id != "bmp")
+        );
+    }
+
+    #[test]
     fn loaded_schemas_replace_builtins_by_id_and_are_matched_first() {
         let mut registry = SchemaRegistry::new();
         // Same id as the built-in QOI schema: replaces it.
@@ -163,7 +178,8 @@ mod tests {
         assert_eq!(qoi.name, "My QOI");
         assert!(!is_builtin(&builtins, &qoi));
 
-        let bmp_file = SliceSource::from(b"BM\x3A\x00\x00\x00".to_vec());
+        // A header the built-in BMP schema matches too (zero reserved fields).
+        let bmp_file = SliceSource::from(b"BM\x3A\x00\x00\x00\x00\x00\x00\x00".to_vec());
         let matched = registry.find_matching(&bmp_file).unwrap();
         assert!(std::sync::Arc::ptr_eq(&matched, &user_bmp));
         assert!(!is_builtin(&builtins, &user_qoi));

@@ -6523,7 +6523,7 @@ impl NybbleApp {
 
         card_col = card_col.push(menu_divider(mode)).push(
             row![
-                text("Auto-detected on open. override_builtin = true runs before built-in parsers; a built-in schema's id replaces it.")
+                text("Auto-detected on open. override_builtin = true runs before built-in parsers; a schema with a built-in schema's id replaces that built-in.")
                     .size(10)
                     .color(theme::muted_text_color(mode)),
                 Space::new().width(Length::Fill),

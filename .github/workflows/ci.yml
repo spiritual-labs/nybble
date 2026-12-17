@@ -147,6 +147,19 @@ jobs:
           if ($failed) { exit 1 }
       - name: Compile Python scripts
         run: python3 -m py_compile scripts/*.py
+      - name: Validate the desktop entry and AppStream metainfo
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends desktop-file-utils appstream
+          # desktop-file-validate reports some problems only as hints and still exits 0.
+          out=$(desktop-file-validate packaging/linux/*.desktop 2>&1) || { echo "$out"; exit 1; }
+          if [[ -n "$out" ]]; then
+            echo "$out"
+            echo "::error::desktop-file-validate reported problems"
+            exit 1
+          fi
+          appstreamcli validate --no-net packaging/linux/*.metainfo.xml
 
   cargo-deny:
     name: Dependency Audit (cargo-deny)
@@ -437,7 +450,12 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf)) { $failures += "the zip has no $name" }
           }
           foreach ($binary in @(@{ Name = "nybble.exe"; Subsystem = 2 }, @{ Name = "nybble.com"; Subsystem = 3 })) {
-            $image = Get-PeImage (Join-Path $dir $binary.Name)
+            $path = Join-Path $dir $binary.Name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              $failures += "the zip has no $($binary.Name)"
+              continue
+            }
+            $image = Get-PeImage $path
             Write-Host ("{0}: machine 0x{1:X4}, subsystem {2}, imports {3}" -f $binary.Name, $image.Machine, $image.Subsystem, ($image.Imports -join ", "))
             if ($image.Machine -ne 0x8664) { $failures += "$($binary.Name) is not an x86-64 image" }
             if ($image.Subsystem -ne $binary.Subsystem) {
@@ -480,7 +498,8 @@ jobs:
 
   publish-release:
     name: Consolidate Checksums & Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only a tag push publishes; a manual run on a tag ref must not re-upload release assets.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [release-artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -503,9 +522,15 @@ jobs:
         run: |
           VER="${GITHUB_REF_NAME#v}"
           MANIFESTS="nybble-v${VER}-package-manifests.tar.gz"
-          # Each packaging job wrote a .sha256 file next to its artifact: fail if anything
-          # changed on the way here.
-          (cd release-files && sha256sum --check --strict -- *.sha256)
+          # Each packaging job wrote a .sha256 file next to its artifact: fail if one is missing
+          # or if anything changed on the way here.
+          (
+            cd release-files
+            for f in *.dmg *.tar.gz *.AppImage *.zip *.msi; do
+              [[ -f "$f.sha256" ]] || { echo "::error::$f has no .sha256 file"; exit 1; }
+            done
+            sha256sum --check --strict -- *.sha256
+          )
           # Hash the downloaded release files themselves.
           (cd release-files && sha256sum -- *.dmg *.tar.gz *.AppImage *.zip *.msi) > release-files/SHA256SUMS.txt
           python3 scripts/render-manifests.py --version "$VER" --checksums release-files/SHA256SUMS.txt --out-dir release-manifests --strict

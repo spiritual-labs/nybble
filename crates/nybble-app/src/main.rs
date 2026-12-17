@@ -404,5 +404,7 @@ mod tests {
         };
         assert_eq!(value("StartupWMClass"), Some(LINUX_APP_ID));
         assert_eq!(value("Icon"), Some(LINUX_APP_ID));
+        // Exactly one main category: desktop-file-validate only hints at a second one.
+        assert_eq!(value("Categories"), Some("Development;"));
     }
 }

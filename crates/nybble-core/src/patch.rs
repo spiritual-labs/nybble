@@ -80,7 +80,7 @@ impl PatchFormat {
                 "Legacy binary patch (.ips): simple fixed-offset overwrite format for older ROM/firmware tools (max 16 MiB, no checksum verification or shifted inserts)."
             }
             Self::UnifiedHex => {
-                "Human-readable text patch (.hexpatch): shows before/after hex bytes with context—easy to inspect, review, or share."
+                "Human-readable text patch (.hexpatch): lists the original and new hex bytes of each changed range, for review or sharing."
             }
         }
     }

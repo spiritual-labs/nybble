@@ -200,7 +200,11 @@ cat > "${APPDIR}/AppRun" <<'EOF'
 HERE="$(dirname "$(readlink -f "$0")")"
 exec "${HERE}/usr/bin/nybble" "$@"
 EOF
-chmod +x "${APPDIR}/AppRun"
+# The AppDir becomes the AppImage's file system: give it the same modes as the tarball,
+# whatever the umask.
+find "$APPDIR" -type d -exec chmod 0755 {} +
+find "$APPDIR" -type f -exec chmod 0644 {} +
+chmod 0755 "${APPDIR}/AppRun" "${APPDIR}/usr/bin/nybble"
 
 if command -v appimagetool >/dev/null 2>&1; then
     APPIMAGE_NAME="nybble-v${VERSION}-x86_64.AppImage"

@@ -16,7 +16,7 @@ checks that they agree: CI runs it on every pull request, and against the tag wh
 | [`Cargo.toml`](Cargo.toml) | `version` in `[workspace.package]`. The crates inherit it (`version.workspace = true`), and `nybble --version` reports it. |
 | [`Cargo.lock`](Cargo.lock) | Run `cargo update --workspace`; only the `nybble-core`, `nybble-formats` and `nybble-app` entries change. |
 | [`packaging/windows/nybble.rc`](packaging/windows/nybble.rc) | `FILEVERSION` and `PRODUCTVERSION` as `X,Y,Z,0`, and the `"FileVersion"` and `"ProductVersion"` strings as `X.Y.Z`. For a prerelease the numbers stay `X,Y,Z,0` and the strings carry the full version (`1.0.0-rc.1`). |
-| [`packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml`](packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml) | Add `<release version="X.Y.Z" date="YYYY-MM-DD"/>` as the first entry of `<releases>` (newest first). Required for a stable release. A prerelease does not need one; if you add one, mark it `type="development"`. |
+| [`packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml`](packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml) | Add a `<release version="X.Y.Z" date="YYYY-MM-DD">` entry with a short `<description>` of the release notes as the first entry of `<releases>` (newest first). Required for a stable release. Do not add entries for prereleases: AppStream sorts `1.0.0-rc.1` after `1.0.0`, so `appstreamcli validate` rejects such a list, and `check-versions.sh` rejects AppStream's `1.0.0~rc.1` spelling. |
 
 ## 2. Update the changelog
 
@@ -69,15 +69,24 @@ The tag push runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
    but does not block packaging, so check that it passed too.
 2. **Package** runs once per platform. Its first step runs `scripts/check-versions.sh --tag` and stops
    the job if the tag does not match the repository. It then builds the macOS `.dmg` and `.tar.gz`
-   (signed and notarized when the Apple secrets are configured), the Linux `.tar.gz` and `.AppImage`
-   (linked against glibc 2.28 and smoke-tested on AlmaLinux 8) and the Windows `.zip` and `.msi`.
-   Release builds use no dependency cache, and every artifact gets a `.sha256` file.
+   (signed with the Developer ID and notarized; a tag build fails if the Apple signing and
+   notarization secrets are missing), the Linux `.tar.gz` and `.AppImage` (linked against glibc 2.28
+   and smoke-tested on AlmaLinux 8) and the Windows `.zip` and `.msi`. Release builds use no
+   dependency cache, and every artifact gets a `.sha256` file.
+
+   The Linux job also checks that the AppImage runtime, which `appimagetool` downloads, is the build
+   named in Part 3 of [`packaging/licenses/THIRD-PARTY-NOTICES.hbs`](packaging/licenses/THIRD-PARTY-NOTICES.hbs).
+   `appimagetool` is not pinned yet, so when upstream publishes a new runtime this check fails after
+   the build. Update Part 3 (the runtime commit and the versions of its components) in a pull request,
+   then tag again.
 3. **Publish** checks every artifact against its `.sha256` file, writes `SHA256SUMS.txt` from the
    downloaded files, renders the package-manager manifests into
    `nybble-vX.Y.Z-package-manifests.tar.gz` (also listed in `SHA256SUMS.txt`) and creates the GitHub
    Release with generated release notes. Tags with a prerelease suffix become GitHub prereleases.
 
-Pull requests, pushes to `main` and the weekly scheduled run never package or publish anything.
+Pull requests, pushes to `main` and the weekly scheduled run never package or publish anything. A
+manual run of the workflow (**Run workflow** on the Actions page) builds the packages for any branch or
+tag and keeps them as workflow artifacts, but never publishes a release.
 
 If the run fails before the GitHub Release exists, nothing was published: delete the tag
 (`git push --delete origin vX.Y.Z` and `git tag -d vX.Y.Z`), fix `main`, and tag again. Once a release

@@ -233,7 +233,9 @@ pub enum Command {
         /// UTF-16 string query.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         utf16: Option<String>,
-        /// Linear-time byte/ASCII regular expression (supports `\xHH`, classes, quantifiers, `(?i)`).
+        /// Linear-time byte regular expression. Write raw bytes as `\xHH`; `.` matches a newline byte
+        /// (0x0A) only after a leading `(?s)`; `(?i)` or `-i` makes ASCII letters case-insensitive;
+        /// `^` and `$` anchors are not supported.
         #[arg(long, value_name = "PATTERN", allow_hyphen_values = true)]
         regex: Option<String>,
         /// Typed numeric query (`u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f16`, `f32`, `f64`).
