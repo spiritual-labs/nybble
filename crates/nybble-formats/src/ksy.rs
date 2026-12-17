@@ -2315,8 +2315,6 @@ fn sanitize_comment(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use super::*;
 
     /// The root `seq` holds `fan_out` fields of type `t1`, `t1`..`t4` each hold `fan_out` fields of
