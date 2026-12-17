@@ -6,6 +6,8 @@ VERSION=""
 BINARY_PATH=""
 OUT_DIR="${ROOT_DIR}/dist"
 ARCH_TAG="x86_64-linux"
+GLIBC_BASELINE=""
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,6 +23,10 @@ while [[ $# -gt 0 ]]; do
             OUT_DIR="$2"
             shift 2
             ;;
+        --glibc)
+            GLIBC_BASELINE="$2"
+            shift 2
+            ;;
         *)
             echo "Unknown argument: $1" >&2
             exit 1
@@ -32,9 +38,46 @@ if [[ -z "$VERSION" ]]; then
     VERSION="$(awk -F'"' '/^version *= *"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
 fi
 
+# Fails if the binary needs glibc symbol versions newer than the baseline, so a newer
+# build host can never silently raise the minimum glibc a release requires.
+check_glibc_floor() {
+    local bin="$1"
+    local baseline="$2"
+    local required
+    if ! command -v objdump >/dev/null 2>&1; then
+        echo "objdump (binutils) is required to verify the glibc floor of ${bin}" >&2
+        exit 1
+    fi
+    required="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -n 1 || true)"
+    if [[ -z "$required" ]]; then
+        echo "Could not read glibc symbol versions from ${bin}" >&2
+        exit 1
+    fi
+    if [[ "$(printf '%s\n%s\n' "$required" "$baseline" | sort -V | tail -n 1)" != "$baseline" ]]; then
+        echo "${bin} requires GLIBC_${required}, newer than the GLIBC_${baseline} baseline" >&2
+        exit 1
+    fi
+    echo "glibc floor OK: ${bin} requires at most GLIBC_${required} (baseline ${baseline})"
+}
+
 if [[ -z "$BINARY_PATH" ]]; then
-    cargo build --release -p nybble-app
-    BINARY_PATH="${ROOT_DIR}/target/release/nybble"
+    if [[ -n "$GLIBC_BASELINE" ]]; then
+        # Link against an old glibc baseline regardless of the build host's glibc.
+        # Requires cargo-zigbuild + Zig: pip install --require-hashes -r scripts/requirements-release-linux.txt
+        if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            echo "--glibc requires cargo-zigbuild and Zig (see scripts/requirements-release-linux.txt)" >&2
+            exit 1
+        fi
+        cargo zigbuild --locked --release -p nybble-app --target "x86_64-unknown-linux-gnu.${GLIBC_BASELINE}"
+        BINARY_PATH="${TARGET_DIR}/x86_64-unknown-linux-gnu/release/nybble"
+    else
+        cargo build --locked --release -p nybble-app
+        BINARY_PATH="${TARGET_DIR}/release/nybble"
+    fi
+fi
+
+if [[ -n "$GLIBC_BASELINE" ]]; then
+    check_glibc_floor "$BINARY_PATH" "$GLIBC_BASELINE"
 fi
 
 if [[ ! -f "${ROOT_DIR}/packaging/icons/nybble-256.png" ]]; then

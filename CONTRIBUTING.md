@@ -18,6 +18,7 @@ To keep Nybble fast, safe, and portable across VMs, containers, and Remote Deskt
   ```bash
   sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
   ```
+- **Minimum supported Rust version**: CI checks the workspace with Rust 1.92 (`rust-version` in [`Cargo.toml`](Cargo.toml)). Avoid newer language features and std APIs, or bump `rust-version` deliberately in the same pull request.
 
 ## Pre-PR Verification Checklist
 
@@ -50,6 +51,31 @@ On Unix/macOS, also confirm no GPU backend crept into the default dependency tre
    ```
 3. Add a synthetic parsing test in `crates/nybble-formats/tests/parsers.rs` covering magic/extension matching and root fields.
 4. Update `packaging/windows/nybble.wxs` if adding a new bundled schema to `schemas/` so Windows MSI builds include it.
+
+## Fuzzing
+
+Format parsers, the schema engine, the `.ksy` importer, and the diff/patch decoders have [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets in `crates/nybble-formats/fuzz` and `crates/nybble-core/fuzz`. They need a nightly toolchain:
+
+```bash
+cargo install cargo-fuzz --locked
+cd crates/nybble-formats
+cargo +nightly fuzz list
+mkdir -p fuzz/corpus/fuzz_ksy
+cargo +nightly fuzz run fuzz_ksy fuzz/corpus/fuzz_ksy fuzz/seeds/ksy
+```
+
+Pass a scratch corpus directory first: libFuzzer writes new inputs into the first directory it is given, and `fuzz/seeds/` holds the checked-in seeds. If a crafted input crashes a target, minimize it with `cargo +nightly fuzz tmin <target> <artifact>` and report it privately as described in [SECURITY.md](SECURITY.md).
+
+## Release Builds
+
+Tagged releases are built by [CI](.github/workflows/ci.yml). Linux binaries are linked against a **glibc 2.28** baseline with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild), so they run on any distribution with glibc 2.28 or newer, whatever glibc the build machine has. To reproduce the Linux bundle locally (inside a Python virtual environment):
+
+```bash
+python3 -m pip install --require-hashes -r scripts/requirements-release-linux.txt
+./scripts/package-linux.sh --glibc 2.28 --out-dir dist
+```
+
+With `--glibc`, the script fails if the binary needs a newer glibc than the baseline. Without it, the script uses your normal toolchain and the binary requires your machine's glibc. The `.AppImage` is only produced when `appimagetool` is on `PATH`.
 
 ## Licensing
 

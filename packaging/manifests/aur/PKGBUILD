@@ -8,7 +8,7 @@ url="https://github.com/spiritual-labs/nybble"
 license=('MIT OR Apache-2.0')
 provides=('nybble')
 conflicts=('nybble')
-depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
+depends=('libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
 source=("nybble-v${pkgver}-x86_64-linux.tar.gz::https://github.com/spiritual-labs/nybble/releases/download/v${pkgver}/nybble-v${pkgver}-x86_64-linux.tar.gz")
 sha256sums=('@SHA256_LINUX_TAR@')
 

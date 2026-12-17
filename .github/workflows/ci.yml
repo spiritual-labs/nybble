@@ -12,8 +12,14 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Read-only by default; only publish-release asks for write access.
 permissions:
   contents: read
+
+# Cancel superseded pull-request runs; pushes to main and release tags always run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-and-lint:
@@ -26,10 +32,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      # Test-only job: nothing built here ships, and release builds run uncached.
+      - uses: Swatinem/rust-cache@v2 # zizmor: ignore[cache-poisoning]
+        with:
+          # Only main writes the shared cache; pull requests and tags restore it read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux X11/Wayland build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -38,24 +50,50 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Verify zero wgpu dependency (Unix)
         if: runner.os != 'Windows'
-        run: "! cargo tree -p nybble-app | grep -qi wgpu"
+        run: "! cargo tree -p nybble-app --locked | grep -qi wgpu"
       - name: Verify zero wgpu dependency (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $hits = cargo tree -p nybble-app | Select-String -Pattern "wgpu" -SimpleMatch
+          $hits = cargo tree -p nybble-app --locked | Select-String -Pattern "wgpu" -SimpleMatch
           if ($hits) { Write-Error "Unexpected wgpu dependency: $hits"; exit 1 }
+
+  msrv:
+    name: Minimum Supported Rust Version (1.92)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in sync with `rust-version` in Cargo.toml.
+          toolchain: "1.92"
+      # Test-only job: nothing built here ships, and release builds run uncached.
+      - uses: Swatinem/rust-cache@v2 # zizmor: ignore[cache-poisoning]
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+      - name: Check workspace on the MSRV toolchain
+        run: cargo check --workspace --all-targets --locked
 
   validate-packaging:
     name: Validate Packaging & Manifests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -67,25 +105,31 @@ jobs:
   software-renderer-verify:
     name: Headless Software Renderer Verification (No GPU)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # Test-only job: nothing built here ships, and release builds run uncached.
+      - uses: Swatinem/rust-cache@v2 # zizmor: ignore[cache-poisoning]
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
       - name: Verify headless software rendering & 10 GiB sparse file
-        run: cargo run --release -p nybble-app -- --headless-check
+        run: cargo run --release --locked -p nybble-app -- --headless-check
       - name: Validate bundled TOML schemas
-        run: cargo run --release -p nybble-app -- validate-schema schemas/
+        run: cargo run --release --locked -p nybble-app -- validate-schema schemas/
       - name: Run benchmark suite
-        run: cargo run --release -p nybble-app -- --benchmark
+        run: cargo run --release --locked -p nybble-app -- --benchmark
 
   release-artifacts:
     name: Package (${{ matrix.name }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [test-and-lint, validate-packaging, software-renderer-verify]
+    needs: [test-and-lint, msrv, validate-packaging, software-renderer-verify]
     strategy:
       fail-fast: false
       matrix:
@@ -97,19 +141,29 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Release binaries are built without a dependency cache, so a poisoned cache entry can never
+    # reach shipped artifacts. Cold builds take longer than the cached test jobs.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Add macOS Universal Rust targets
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: "3.12"
+      - name: Install pinned Zig toolchain for the glibc 2.28 baseline build
+        if: runner.os == 'Linux'
+        run: python3 -m pip install --require-hashes -r scripts/requirements-release-linux.txt
       - name: Install appimagetool
         if: runner.os == 'Linux'
         run: |
@@ -191,13 +245,22 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
             VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
           fi
-          ./scripts/package-linux.sh --version "$VER" --out-dir dist
+          # Link against glibc 2.28 whatever the runner's glibc is; the script fails if the
+          # binary needs anything newer.
+          ./scripts/package-linux.sh --version "$VER" --glibc 2.28 --out-dir dist
+      - name: Smoke-test the Linux release on glibc 2.28 (AlmaLinux 8)
+        if: runner.os == 'Linux'
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf dist/nybble-v*-x86_64-linux.tar.gz -C "$SMOKE_DIR"
+          docker run --rm -v "$SMOKE_DIR:/opt/nybble:ro" almalinux:8 \
+            sh -c '/opt/nybble/nybble --version && /opt/nybble/nybble --headless-check'
       - name: Package Windows (.zip + .msi)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
-          if ("${{ github.event_name }}" -ne "push") {
+          $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+          if ($env:GITHUB_EVENT_NAME -ne "push") {
             $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           }
           .\scripts\package-windows.ps1 -Version $ver -OutDir dist
@@ -217,10 +280,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-artifacts]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: write # create the GitHub Release and upload its assets
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: release-files
@@ -250,34 +316,52 @@ jobs:
     name: Format, Diff & Patch Fuzz Smoke
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: Run 5s fuzz smoke across format parser targets
         working-directory: crates/nybble-formats
         run: |
-          cargo fuzz run fuzz_sniffer fuzz/seeds/png fuzz/seeds/zip fuzz/seeds/pe fuzz/seeds/elf fuzz/seeds/macho fuzz/seeds/sqlite fuzz/seeds/mp4 fuzz/seeds/pdf fuzz/seeds/wav fuzz/seeds/wasm fuzz/seeds/pcap fuzz/seeds/pcapng fuzz/seeds/tar fuzz/seeds/gzip fuzz/seeds/zstd fuzz/seeds/jpeg fuzz/seeds/webp fuzz/seeds/gif fuzz/seeds/schema -- -max_total_time=5
-          cargo fuzz run fuzz_png fuzz/seeds/png -- -max_total_time=5
-          cargo fuzz run fuzz_zip fuzz/seeds/zip -- -max_total_time=5
-          cargo fuzz run fuzz_pe fuzz/seeds/pe -- -max_total_time=5
-          cargo fuzz run fuzz_elf fuzz/seeds/elf -- -max_total_time=5
-          cargo fuzz run fuzz_macho fuzz/seeds/macho -- -max_total_time=5
-          cargo fuzz run fuzz_sqlite fuzz/seeds/sqlite -- -max_total_time=5
-          cargo fuzz run fuzz_mp4 fuzz/seeds/mp4 -- -max_total_time=5
-          cargo fuzz run fuzz_pdf fuzz/seeds/pdf -- -max_total_time=5
-          cargo fuzz run fuzz_wav fuzz/seeds/wav -- -max_total_time=5
-          cargo fuzz run fuzz_wasm fuzz/seeds/wasm -- -max_total_time=5
-          cargo fuzz run fuzz_pcap fuzz/seeds/pcap fuzz/seeds/pcapng -- -max_total_time=5
-          cargo fuzz run fuzz_archive fuzz/seeds/tar fuzz/seeds/gzip fuzz/seeds/zstd -- -max_total_time=5
-          cargo fuzz run fuzz_images fuzz/seeds/jpeg fuzz/seeds/webp fuzz/seeds/gif -- -max_total_time=5
-          cargo fuzz run fuzz_protobuf fuzz/seeds/protobuf -- -max_total_time=5
-          cargo fuzz run fuzz_schema fuzz/seeds/schema -- -max_total_time=5
+          # libFuzzer writes new inputs into the first corpus directory, so each target gets a
+          # scratch corpus first and the checked-in seeds are only read.
+          smoke() {
+            local target="$1"
+            shift
+            mkdir -p "fuzz/corpus/${target}"
+            cargo fuzz run "$target" "fuzz/corpus/${target}" "$@" -- -max_total_time=5
+          }
+          smoke fuzz_sniffer fuzz/seeds/png fuzz/seeds/zip fuzz/seeds/pe fuzz/seeds/elf fuzz/seeds/macho fuzz/seeds/sqlite fuzz/seeds/mp4 fuzz/seeds/pdf fuzz/seeds/wav fuzz/seeds/wasm fuzz/seeds/pcap fuzz/seeds/pcapng fuzz/seeds/tar fuzz/seeds/gzip fuzz/seeds/zstd fuzz/seeds/jpeg fuzz/seeds/webp fuzz/seeds/gif fuzz/seeds/schema
+          smoke fuzz_png fuzz/seeds/png
+          smoke fuzz_zip fuzz/seeds/zip
+          smoke fuzz_pe fuzz/seeds/pe
+          smoke fuzz_elf fuzz/seeds/elf
+          smoke fuzz_macho fuzz/seeds/macho
+          smoke fuzz_sqlite fuzz/seeds/sqlite
+          smoke fuzz_mp4 fuzz/seeds/mp4
+          smoke fuzz_pdf fuzz/seeds/pdf
+          smoke fuzz_wav fuzz/seeds/wav
+          smoke fuzz_wasm fuzz/seeds/wasm
+          smoke fuzz_pcap fuzz/seeds/pcap fuzz/seeds/pcapng
+          smoke fuzz_archive fuzz/seeds/tar fuzz/seeds/gzip fuzz/seeds/zstd
+          smoke fuzz_images fuzz/seeds/jpeg fuzz/seeds/webp fuzz/seeds/gif
+          smoke fuzz_protobuf fuzz/seeds/protobuf
+          smoke fuzz_schema fuzz/seeds/schema
+          smoke fuzz_ksy fuzz/seeds/ksy
       - name: Run 5s fuzz smoke across core diff & patch targets
         working-directory: crates/nybble-core
         run: |
-          cargo fuzz run fuzz_patch_ips fuzz/seeds/ips -- -max_total_time=5
-          cargo fuzz run fuzz_patch_bps fuzz/seeds/bps -- -max_total_time=5
-          cargo fuzz run fuzz_patch_unified_hex fuzz/seeds/unified_hex -- -max_total_time=5
-          cargo fuzz run fuzz_diff fuzz/seeds/diff -- -max_total_time=5
+          smoke() {
+            local target="$1"
+            shift
+            mkdir -p "fuzz/corpus/${target}"
+            cargo fuzz run "$target" "fuzz/corpus/${target}" "$@" -- -max_total_time=5
+          }
+          smoke fuzz_patch_ips fuzz/seeds/ips
+          smoke fuzz_patch_bps fuzz/seeds/bps
+          smoke fuzz_patch_unified_hex fuzz/seeds/unified_hex
+          smoke fuzz_diff fuzz/seeds/diff

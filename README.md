@@ -268,6 +268,8 @@ Prebuilt native bundles (`.dmg` universal macOS, `.AppImage`/`.tar.gz` Linux, `.
 | **Arch Linux (AUR)** | `nybble-bin` | [`PKGBUILD`](packaging/manifests/aur/PKGBUILD) |
 | **Flathub (Linux)** | `io.github.spiritual_labs.Nybble` | [`io.github.spiritual_labs.Nybble.yml`](packaging/manifests/flathub/io.github.spiritual_labs.Nybble.yml) |
 
+**Linux requirements:** the prebuilt `x86_64` Linux binaries (`.tar.gz`, `.AppImage`) need **glibc 2.28 or newer** (Debian 10+, Ubuntu 20.04+, RHEL / AlmaLinux / Rocky 8+, Fedora 29+, Arch). The GUI loads the desktop's windowing libraries at runtime: `libxkbcommon`, plus `libX11`, `libXcursor`, `libXi` and `libxkbcommon-x11` on X11, or `libwayland-client` on Wayland. Desktop installs normally have them; on minimal systems install `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`). The CLI subcommands need only glibc.
+
 ### Build & Verify from Source
 
 Requires Rust `1.92+` (`edition = "2024"`):

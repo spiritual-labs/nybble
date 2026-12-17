@@ -4,6 +4,18 @@ All notable changes to **Nybble** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Linux `.tar.gz` and `.AppImage` release binaries required glibc 2.43 because they were built on the newest Ubuntu runner, so they failed to start on most distributions (`version 'GLIBC_2.43' not found`). Linux releases are now linked against a glibc 2.28 baseline with `cargo-zigbuild`; CI rejects any build that needs a newer glibc and smoke-tests the bundle on AlmaLinux 8.
+- `nybble import-ksy` and the GUI's **Import .ksy...** no longer crash on a backslash escape followed by a non-ASCII character. YAML `\u`/`\U` and control escapes (`\e`, `\a`, `\N`, ...) are now decoded instead of keeping the escaped letter (`"caf\u00e9"` used to import as `cafu00e9`), and malformed `\u`/`\U` escapes are reported as errors.
+- The AUR `nybble-bin` package now depends on `libxkbcommon-x11`, which the GUI needs under X11.
+- `LICENSE-MIT` contained a duplicated word; it now matches the standard MIT license text.
+- The `cargo-fuzz` crates build again, and a new `fuzz_ksy` target covers the `.ksy` importer.
+
+### Changed
+- CI checks the minimum supported Rust version (1.92), builds release artifacts without a dependency cache, and no longer persists checkout credentials.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added
@@ -26,3 +38,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Headless scriptable CLI: `inspect`, `diff`, `patch`, `hash`, `search` (including `--regex`), `dump` (`xxd` & `--markdown`), `strings`, `slice`, `split`, `concat`, `import-ksy`, `validate-schema`, `--headless-check`, and `--benchmark`.
 - **Packaging & CI**:
   - Cross-platform GitHub Actions CI & release pipelines for macOS Universal (`.app`/`.dmg`/`.tar.gz`), Linux `x86_64` (`.AppImage`/`.tar.gz`), and Windows `x86_64` (`.msi`/`.zip`), plus package manager manifest generators (Homebrew, WinGet, Scoop, AUR, Flathub) and `cargo-fuzz` targets.
+
+[Unreleased]: https://github.com/spiritual-labs/nybble/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/spiritual-labs/nybble/releases/tag/v0.9.0
