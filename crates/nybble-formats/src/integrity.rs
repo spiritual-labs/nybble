@@ -1,13 +1,15 @@
+use std::collections::VecDeque;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use nybble_core::{ByteSource, CrcParams};
 
-use crate::parser::{ParseLimits, ParsedDocument, StructureNode};
+use crate::parser::{ExpandToken, IdGen, ParseLimits, StructureNode};
 use crate::reader::{
     format_ascii_fixed, read_bytes, read_u16_le, read_u32_be, read_u32_le, read_vec_bounded,
 };
-use crate::schema::{SchemaRegistry, SchemaSpec};
+use crate::schema::{self, EvalBudget, SchemaRegistry, SchemaSpec};
 use crate::sniffer::{FormatKind, sniff};
 use crate::tar::{format_tar_name, parse_tar_size, round_up_512};
 
@@ -16,7 +18,12 @@ const MAX_PE_CHECKSUM_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PNG_CHUNK_CRC_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PNG_CHUNKS_SCAN: usize = 512;
 const MAX_TAR_ENTRIES_SCAN: usize = 512;
+const MAX_WAV_CHUNKS_SCAN: usize = 512;
 const MAX_SCHEMA_NODES_SCAN: usize = 4096;
+/// Field evaluations all array expansions of one schema scan may spend together. Each expansion
+/// gets as many as expanding the array in the tree would (up to [`schema::MAX_EVAL_STEPS`]), so one
+/// array cannot leave the arrays after it empty, while the scan's total work stays bounded.
+const MAX_SCHEMA_SCAN_STEPS: usize = 16 * schema::MAX_EVAL_STEPS;
 
 /// Single detected checksum, CRC, or container length mismatch with repair bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +76,13 @@ pub fn scan_integrity_issues_for_path(
     };
     let schema = explicit_schema.or(matched_schema.as_deref());
     if let Some(spec) = schema {
-        collect_schema_issues(source, spec, &mut issues);
+        collect_schema_issues(
+            source,
+            spec,
+            EvalBudget::default(),
+            MAX_SCHEMA_SCAN_STEPS,
+            &mut issues,
+        );
     }
 
     // 2. Built-in container integrity checks (unless an explicit or override_builtin schema claimed the format).
@@ -120,26 +133,71 @@ pub fn scan_integrity_issues_for_path(
     issues
 }
 
+/// Collects schema `verify` mismatches. Arrays stay lazy in the parsed tree, so they are expanded
+/// here to reach `verify` fields in their items: only once the nodes around them have been scanned,
+/// so array items never crowd out fields the tree shows directly.
+///
+/// The parse and every expansion share the verify and measure pools of `budget`. Each expansion
+/// gets its own field evaluations, as it would in the tree, drawn from `array_steps` in all.
 fn collect_schema_issues(
     source: &dyn ByteSource,
     spec: &SchemaSpec,
+    mut budget: EvalBudget,
+    mut array_steps: usize,
     out: &mut Vec<IntegrityIssue>,
 ) {
-    let parsed = ParsedDocument::parse_with_schema(source, ParseLimits::default(), spec);
-    let mut stack: Vec<(&StructureNode, String)> = parsed
-        .roots
-        .iter()
-        .rev()
-        .map(|node| (node, node.name.clone()))
-        .collect();
+    let limits = ParseLimits::default();
+    let mut ids = IdGen::new(0);
+    let roots = schema::parse_top(source, spec, &mut ids, &limits, &mut budget);
+    let mut stack: Vec<(StructureNode, Option<Rc<str>>)> =
+        roots.into_iter().rev().map(|node| (node, None)).collect();
+    let mut arrays: VecDeque<(ExpandToken, usize, Rc<str>)> = VecDeque::new();
     let mut visited = 0usize;
 
-    while let Some((node, path)) = stack.pop() {
+    loop {
+        let Some((mut node, parent)) = stack.pop() else {
+            let Some((token, depth, path)) = arrays.pop_front() else {
+                break;
+            };
+            if let ExpandToken::SchemaArray {
+                offset,
+                count,
+                default_endian,
+                item_fields,
+                vars,
+            } = token
+            {
+                budget.refill_steps();
+                budget.steps = budget.steps.min(array_steps);
+                let given = budget.steps;
+                let items = schema::expand_array(
+                    source,
+                    &mut ids,
+                    &limits,
+                    offset,
+                    count,
+                    default_endian,
+                    &item_fields,
+                    vars.as_ref(),
+                    depth + 1,
+                    &mut budget,
+                );
+                array_steps -= given.saturating_sub(budget.steps);
+                for item in items.into_iter().rev() {
+                    stack.push((item, Some(Rc::clone(&path))));
+                }
+            }
+            continue;
+        };
         visited += 1;
         if visited > MAX_SCHEMA_NODES_SCAN {
             break;
         }
-        if let Some(expected_bytes) = &node.repair_bytes {
+        let path: Rc<str> = match parent {
+            Some(parent) => format!("{parent}/{}", node.name).into(),
+            None => node.name.as_str().into(),
+        };
+        if let Some(expected_bytes) = node.repair_bytes.take() {
             let current_bytes =
                 read_vec_bounded(source, node.offset, expected_bytes.len()).unwrap_or_default();
             out.push(IntegrityIssue {
@@ -147,11 +205,16 @@ fn collect_schema_issues(
                 detail: node.summary.clone(),
                 offset: node.offset,
                 current_bytes,
-                expected_bytes: expected_bytes.clone(),
+                expected_bytes,
             });
         }
-        for child in node.children.iter().rev() {
-            stack.push((child, format!("{path}/{}", child.name)));
+        if let Some(token @ ExpandToken::SchemaArray { .. }) = node.expand_token.take()
+            && node.depth < limits.max_depth
+        {
+            arrays.push_back((token, node.depth, Rc::clone(&path)));
+        }
+        for child in node.children.into_iter().rev() {
+            stack.push((child, Some(Rc::clone(&path))));
         }
     }
 }
@@ -339,8 +402,13 @@ fn scan_wav_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
     }
     let stored = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let expected = (file_len - 8) as u32;
-    // `riff_size == 0` marks streamed / unknown-length WAV capture headers.
-    if stored != 0 && stored != expected {
+    let riff_end = 8 + u64::from(stored);
+    // `riff_size == 0` marks streamed / unknown-length WAV capture headers. A RIFF chunk that ends
+    // before EOF may be followed by trailing data rather than have a stale size.
+    if stored != 0
+        && stored != expected
+        && (riff_end > file_len || riff_size_is_stale(source, riff_end))
+    {
         out.push(IntegrityIssue {
             label: "WAV RIFF Chunk Size".to_owned(),
             detail: format!("{stored} B (0x{stored:08X}) -> {expected} B (0x{expected:08X})"),
@@ -349,6 +417,51 @@ fn scan_wav_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
             expected_bytes: expected.to_le_bytes().to_vec(),
         });
     }
+}
+
+/// `false` only if a RIFF chunk ending at `riff_end` (at most EOF) is followed by trailing data,
+/// such as a 128-byte ID3v1 tag, rather than having a stale size: walking the chunks from offset 12
+/// ends exactly on `riff_end` within [`MAX_WAV_CHUNKS_SCAN`] chunks, they include audio (a
+/// non-empty `data` chunk), and no further WAVE chunk starts at `riff_end`.
+fn riff_size_is_stale(source: &dyn ByteSource, riff_end: u64) -> bool {
+    let mut cursor = 12u64;
+    let mut has_audio = false;
+    for _ in 0..MAX_WAV_CHUNKS_SCAN {
+        if cursor > riff_end {
+            // The RIFF chunk cuts a chunk short.
+            return true;
+        }
+        if cursor == riff_end {
+            return !has_audio || starts_wav_chunk(source, riff_end);
+        }
+        let Some(hdr) = read_bytes::<8>(source, cursor) else {
+            // The RIFF chunk ends inside a truncated chunk header.
+            return true;
+        };
+        let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        has_audio |= &hdr[..4] == b"data" && size > 0;
+        let end = cursor + 8 + size;
+        // Also accepts a final odd-sized chunk whose pad byte the writer left out.
+        cursor = if end == riff_end {
+            end
+        } else {
+            end + (size & 1)
+        };
+    }
+    // Too many chunks to tell: flag it, as for any other size that does not cover the file.
+    true
+}
+
+/// `true` if a known WAVE sub-chunk that fits in the file starts at `offset`.
+fn starts_wav_chunk(source: &dyn ByteSource, offset: u64) -> bool {
+    const IDS: [&[u8; 4]; 18] = [
+        b"data", b"fmt ", b"fact", b"LIST", b"cue ", b"plst", b"smpl", b"inst", b"bext", b"iXML",
+        b"axml", b"cart", b"id3 ", b"ID3 ", b"JUNK", b"junk", b"PAD ", b"PEAK",
+    ];
+    read_bytes::<8>(source, offset).is_some_and(|hdr| {
+        let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        IDS.iter().any(|id| hdr[..4] == id[..]) && offset + 8 + size <= source.len()
+    })
 }
 
 fn scan_tar_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
@@ -434,4 +547,131 @@ fn parse_tar_octal_u32(field: &[u8]) -> Option<u32> {
         acc = acc.checked_mul(8)?.checked_add((b - b'0') as u32)?;
     }
     Some(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nybble_core::SliceSource;
+
+    #[test]
+    fn the_parse_and_array_verify_fields_share_one_scan_budget() {
+        // A checksum before two arrays of three records, each checksumming the same 1 KiB.
+        let records = r#"[
+  { name = "Off", kind = "u32" },
+  { name = "Len", kind = "u32" },
+  { name = "Crc", kind = "u32", verify = { algo = "crc32", start_from = "Off", len_from = "Len" } },
+]"#;
+        let spec = SchemaSpec::from_toml(&format!(
+            r#"
+name = "Tables"
+id = "tables"
+endian = "little"
+[[fields]]
+name = "TopCrc"
+kind = "u32"
+verify = {{ algo = "crc32", start = 1024, len = 1024 }}
+[[fields]]
+name = "CountA"
+kind = "u32"
+[[fields]]
+name = "A"
+kind = "array"
+count_from = "CountA"
+item_fields = {records}
+[[fields]]
+name = "CountB"
+kind = "u32"
+[[fields]]
+name = "B"
+kind = "array"
+count_from = "CountB"
+item_fields = {records}
+"#
+        ))
+        .unwrap();
+        let mut data = 0u32.to_le_bytes().to_vec();
+        for _ in 0..2 {
+            data.extend_from_slice(&3u32.to_le_bytes());
+            for _ in 0..3 {
+                for word in [1024u32, 1024, 0] {
+                    data.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        data.resize(2048, 0xAB);
+        let src = SliceSource::from(data);
+
+        // Room to hash four of them in all: the parse hashes the first, and the arrays share the
+        // rest instead of each expansion (or the parse) getting a budget of its own.
+        let mut budget = EvalBudget::default();
+        budget.verify_bytes = 4 * 1024;
+        let mut issues = Vec::new();
+        collect_schema_issues(&src, &spec, budget, MAX_SCHEMA_SCAN_STEPS, &mut issues);
+        let labels: Vec<_> = issues.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Schema: TopCrc",
+                "Schema: A/Item #0/Crc",
+                "Schema: A/Item #1/Crc",
+                "Schema: A/Item #2/Crc",
+            ]
+        );
+
+        let mut issues = Vec::new();
+        collect_schema_issues(
+            &src,
+            &spec,
+            EvalBudget::default(),
+            MAX_SCHEMA_SCAN_STEPS,
+            &mut issues,
+        );
+        assert_eq!(issues.len(), 7);
+    }
+
+    #[test]
+    fn each_array_expansion_in_a_scan_gets_its_own_field_evaluations() {
+        // The reviewer's steps.toml: array A's one item spends more than an expansion's field
+        // evaluations on fields that are never placed (their offset variable is unset), then
+        // array B holds a stale checksum.
+        let dead = vec![r#"{ name = "d", kind = "u8", offset_from = "nope" }"#; 4100];
+        let spec = SchemaSpec::from_toml(&format!(
+            r#"
+name = "ScanSteps"
+id = "scansteps"
+[[fields]]
+name = "A"
+kind = "array"
+count = 1
+item_fields = [ {}, {{ name = "x", kind = "u8" }} ]
+[[fields]]
+name = "B"
+kind = "array"
+count = 1
+item_fields = [ {{ name = "Crc", kind = "u32", verify = {{ algo = "crc32", start = 0, len = 1 }} }} ]
+"#,
+            dead.join(", ")
+        ))
+        .unwrap();
+        let src = SliceSource::from(b"\x41\x78\x56\x34\x12".to_vec());
+        let scan = |array_steps| {
+            let mut issues = Vec::new();
+            collect_schema_issues(&src, &spec, EvalBudget::default(), array_steps, &mut issues);
+            issues
+                .iter()
+                .map(|i| (i.label.clone(), i.detail.clone()))
+                .collect::<Vec<_>>()
+        };
+        let stale = vec![(
+            "Schema: B/Item #0/Crc".to_owned(),
+            "305419896 [MISMATCH expected 0xD3D99E8B]".to_owned(),
+        )];
+
+        // A spends all 4,096 of its expansion's evaluations; B still gets its own.
+        assert_eq!(scan(MAX_SCHEMA_SCAN_STEPS), stale);
+        // The scan's total still caps them: none left for B, then one, enough for its checksum.
+        assert_eq!(scan(schema::MAX_EVAL_STEPS), []);
+        assert_eq!(scan(schema::MAX_EVAL_STEPS + 1), stale);
+    }
 }

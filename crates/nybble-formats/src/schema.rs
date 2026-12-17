@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 use nybble_core::{
     Adler32, ByteSource, CrcParams, Endianness, InspectorField, crc32_source, parse_hex_pattern,
@@ -16,8 +17,28 @@ use crate::reader::{
 };
 
 const MAX_SCHEMA_DEPTH: usize = 8;
-const MAX_EVAL_STEPS: usize = 4096;
+/// Field evaluations one parse or array expansion may spend (see [`EvalBudget`]).
+pub(crate) const MAX_EVAL_STEPS: usize = 4096;
 const MAX_VERIFY_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes all `verify` checksums of one evaluation may hash together (see [`EvalBudget`]).
+const MAX_VERIFY_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Field evaluations one evaluation may spend measuring variable-width arrays (see [`EvalBudget`]).
+const MAX_MEASURE_STEPS: usize = 4 * MAX_EVAL_STEPS;
+/// Largest schema file [`SchemaSpec::from_file`] reads; stays above the `.ksy` importer's output cap.
+const MAX_SCHEMA_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest total of the schema files one [`SchemaRegistry::load_dir`] or
+/// [`SchemaRegistry::load_dir_lenient`] call reads. A registered schema costs memory for as long as
+/// the registry holds it, so however many files a directory holds, loading it costs no more than
+/// two files of the largest size; files past the total are refused (and reported) unread.
+const MAX_SCHEMA_DIR_BYTES: u64 = 2 * MAX_SCHEMA_FILE_BYTES;
+/// Longest field or bitfield name, variable reference (`len_from`, `offset_from`, ...) or
+/// `enum_values` / `cases` key. Names are copied into every node and references are looked up on
+/// every evaluation, so their length must not scale what one evaluation costs.
+const MAX_NAME_BYTES: usize = 256;
+/// Longest `enum_values` label: labels are copied into the summary of every value they name.
+const MAX_LABEL_BYTES: usize = 1024;
+/// Most `bits` one field may declare: each one is a node of every evaluation of the field.
+const MAX_BITFIELDS: usize = 64;
 
 /// Errors produced when loading or validating declarative `.toml` format schemas.
 #[derive(Debug, Error)]
@@ -131,6 +152,60 @@ pub struct BitFieldSpec {
     pub width: u8,
     #[serde(default)]
     pub enum_values: HashMap<String, String>,
+    #[serde(skip)]
+    enum_index: KeyIndex,
+}
+
+impl BitFieldSpec {
+    /// The `enum_values` label for `val`.
+    fn enum_label(&self, val: i128) -> Option<&str> {
+        self.enum_index
+            .get(&self.enum_values, val)
+            .map(String::as_str)
+    }
+}
+
+/// Lookup by value into a schema map keyed by integer strings (`enum_values`, `cases`), built on
+/// first use so that evaluating a field costs the same however many keys it declares.
+#[derive(Clone, Default)]
+struct KeyIndex(OnceLock<HashMap<i128, Box<str>>>);
+
+impl std::fmt::Debug for KeyIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyIndex")
+    }
+}
+
+impl KeyIndex {
+    /// The entry of `map`, the map this index belongs to, whose key parses to `val`.
+    fn get<'m, V>(&self, map: &'m HashMap<String, V>, val: i128) -> Option<&'m V> {
+        if map.is_empty() {
+            return None;
+        }
+        let index = self.0.get_or_init(|| {
+            let mut index = HashMap::with_capacity(map.len());
+            for key in map.keys() {
+                if let Some(parsed) = parse_key_i128(key) {
+                    // One value spelled several ways: the first key in iteration order wins, as it
+                    // did when every evaluation searched the keys in turn.
+                    index
+                        .entry(parsed)
+                        .or_insert_with(|| Box::from(key.as_str()));
+                }
+            }
+            index
+        });
+        index.get(&val).and_then(|key| map.get(&**key))
+    }
+}
+
+/// Facts about a [`FieldSpec`] that follow from the schema alone, worked out on first use.
+#[derive(Debug, Clone, Default)]
+struct FieldLookups {
+    enum_labels: KeyIndex,
+    cases: KeyIndex,
+    item_width: OnceLock<Option<u64>>,
+    var_keys: OnceLock<FieldVarKeys>,
 }
 
 /// Supported checksum algorithms for bounded declarative field verification.
@@ -191,8 +266,9 @@ pub struct FieldSpec {
     pub count: Option<u64>,
     #[serde(default)]
     pub count_from: Option<String>,
-    #[serde(default)]
-    pub item_fields: Vec<FieldSpec>,
+    /// Shared so every lazy array node can reference the item layout without copying it.
+    #[serde(default, deserialize_with = "deserialize_shared_fields")]
+    pub item_fields: Arc<[FieldSpec]>,
     #[serde(default)]
     pub switch_on: Option<String>,
     #[serde(default)]
@@ -203,6 +279,58 @@ pub struct FieldSpec {
     pub bits: Vec<BitFieldSpec>,
     #[serde(default)]
     pub verify: Option<ChecksumVerifySpec>,
+    /// Kept with the field so evaluating it costs the same however large the schema is.
+    #[serde(skip)]
+    lookups: FieldLookups,
+}
+
+impl FieldSpec {
+    /// The `enum_values` label for `val`.
+    fn enum_label(&self, val: i128) -> Option<&str> {
+        self.lookups
+            .enum_labels
+            .get(&self.enum_values, val)
+            .map(String::as_str)
+    }
+
+    /// The `cases` branch for `val`.
+    fn case_branch(&self, val: i128) -> Option<&[FieldSpec]> {
+        self.lookups.cases.get(&self.cases, val).map(Vec::as_slice)
+    }
+
+    /// Bytes each item of this array spans wherever it is placed, if that does not depend on the
+    /// data. Depth counts from the array (see `measure_array_len`), so items deep in the displayed
+    /// tree still get their fixed width.
+    fn item_width(&self) -> Option<u64> {
+        *self
+            .lookups
+            .item_width
+            .get_or_init(|| fixed_fields_width(&self.item_fields, 1))
+    }
+
+    /// The variables this field sets and reads, hashed once.
+    fn var_keys(&self) -> &FieldVarKeys {
+        self.lookups.var_keys.get_or_init(|| {
+            let key = |name: &Option<String>| name.as_deref().map(VarKey::new);
+            let verify = self.verify.as_ref();
+            FieldVarKeys {
+                name: VarKey::new(&self.name),
+                offset_from: key(&self.offset_from),
+                len_from: key(&self.len_from),
+                count_from: key(&self.count_from),
+                switch_on: key(&self.switch_on),
+                verify_start_from: verify.and_then(|v| key(&v.start_from)),
+                verify_len_from: verify.and_then(|v| key(&v.len_from)),
+            }
+        })
+    }
+}
+
+fn deserialize_shared_fields<'de, D>(deserializer: D) -> Result<Arc<[FieldSpec]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<FieldSpec>::deserialize(deserializer).map(Arc::from)
 }
 
 /// Declarative, non-Turing-complete binary format specification loaded from TOML.
@@ -235,9 +363,19 @@ impl SchemaSpec {
     }
 
     /// Loads and validates a declarative TOML schema file from disk.
+    ///
+    /// Files larger than 8 MiB are rejected before they are read in full or parsed.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SchemaError> {
-        let content = std::fs::read_to_string(path)?;
-        Self::from_toml(&content)
+        Self::from_file_with_source(path).map(|(spec, _)| spec)
+    }
+
+    /// Like [`Self::from_file`], and also returns the TOML text the schema was parsed from, so
+    /// callers that keep or copy the file use exactly the bytes that were validated (read once,
+    /// under the same size limit).
+    pub fn from_file_with_source(path: impl AsRef<Path>) -> Result<(Self, String), SchemaError> {
+        let content = read_schema_file(path.as_ref(), MAX_SCHEMA_FILE_BYTES)?;
+        let spec = Self::from_toml(&content)?;
+        Ok((spec, content))
     }
 
     /// Returns `true` if `source` satisfies all configured magic-byte rules.
@@ -381,8 +519,108 @@ impl SchemaSpec {
         for field in &self.fields {
             validate_field(field, 0)?;
         }
+        check_static_verify_ranges(&self.fields, Some(0), 0)?;
         Ok(())
     }
+}
+
+/// Rejects `verify` ranges that cover their own checksum field wherever its position is fixed:
+/// repairing such a field changes the bytes it is checked against, so it can never converge.
+/// Positions and ranges that depend on the data are caught when parsing instead.
+fn check_static_verify_ranges(
+    fields: &[FieldSpec],
+    mut cursor: Option<u64>,
+    depth: usize,
+) -> Result<Option<u64>, SchemaError> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Ok(None);
+    }
+    for field in fields {
+        let pos = match (field.offset, &field.offset_from) {
+            (Some(abs), _) => Some(abs),
+            (None, Some(_)) => None,
+            (None, None) => cursor,
+        };
+        if let (Some(pos), Some(verify)) = (pos, &field.verify)
+            && verify.start_from.is_none()
+            && let Some(len) = verify.len
+        {
+            let start = verify.start.unwrap_or(0);
+            if verify_range_covers(start, len, pos, 4) {
+                return Err(SchemaError::Validation(format!(
+                    "field '{}' `verify` range {start}..{} covers the checksum field itself (offset {pos})",
+                    field.name,
+                    start.saturating_add(len)
+                )));
+            }
+        }
+        let end = match field.kind {
+            FieldKind::Struct => check_static_verify_ranges(&field.fields, pos, depth + 1)?,
+            FieldKind::Switch => {
+                for branch in field.cases.values().chain([&field.default]) {
+                    check_static_verify_ranges(branch, pos, depth + 1)?;
+                }
+                None
+            }
+            _ => pos
+                .zip(fixed_field_width(field, depth))
+                .and_then(|(pos, width)| pos.checked_add(width)),
+        };
+        if !field.restore_cursor {
+            cursor = end;
+        }
+    }
+    Ok(cursor)
+}
+
+/// Reads a schema file as UTF-8, refusing files larger than `cap` bytes without reading them in full.
+fn read_schema_file(path: &Path, cap: u64) -> Result<String, SchemaError> {
+    use std::io::Read as _;
+
+    let too_large = || {
+        SchemaError::Validation(format!(
+            "schema file exceeds the {} MiB size limit",
+            cap / (1024 * 1024)
+        ))
+    };
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > cap {
+        return Err(too_large());
+    }
+    // `metadata` can under-report (pipes, files growing underneath us), so bound the read too.
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        SchemaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ))
+    })
+}
+
+/// Reads one schema file of a directory load that may read `left` more bytes (of `total`), and takes
+/// the file's size from `left`. A file that does not fit is refused without reading it, unless it is
+/// too large for any load, which [`read_schema_file`] reports instead.
+fn read_dir_schema_file(path: &Path, left: &mut u64, total: u64) -> Result<String, SchemaError> {
+    let over_total = || {
+        SchemaError::Validation(format!(
+            "schema files in one directory exceed the {} MiB total size limit",
+            total / (1024 * 1024)
+        ))
+    };
+    let size = std::fs::metadata(path)?.len();
+    if size <= MAX_SCHEMA_FILE_BYTES && size > *left {
+        return Err(over_total());
+    }
+    let content = read_schema_file(path, MAX_SCHEMA_FILE_BYTES)?;
+    // The file can have grown since `metadata`: charge what was actually read.
+    *left = left
+        .checked_sub(content.len() as u64)
+        .ok_or_else(over_total)?;
+    Ok(content)
 }
 
 fn compile_magic(rule: &mut MagicRule) -> Result<(), SchemaError> {
@@ -397,7 +635,47 @@ fn compile_magic(rule: &mut MagicRule) -> Result<(), SchemaError> {
     Ok(())
 }
 
+/// The first 32 characters of `s` (marked when cut short), for naming an over-long value in an error.
+fn error_excerpt(s: &str) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(32).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+/// Rejects `value`, the `what` of field `field`, if it is longer than `max` bytes.
+fn check_len(field: &str, what: &str, value: &str, max: usize) -> Result<(), SchemaError> {
+    if value.len() > max {
+        return Err(SchemaError::Validation(format!(
+            "field '{field}' {what} '{}' is longer than {max} bytes",
+            error_excerpt(value)
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the key and label lengths of an `enum_values` map of field `field`.
+fn check_enum_lengths(
+    field: &str,
+    enum_values: &HashMap<String, String>,
+) -> Result<(), SchemaError> {
+    for (key, label) in enum_values {
+        check_len(field, "enum key", key, MAX_NAME_BYTES)?;
+        check_len(field, "enum label", label, MAX_LABEL_BYTES)?;
+    }
+    Ok(())
+}
+
 fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
+    if field.name.len() > MAX_NAME_BYTES {
+        return Err(SchemaError::Validation(format!(
+            "field name '{}' is longer than {MAX_NAME_BYTES} bytes",
+            error_excerpt(&field.name)
+        )));
+    }
     if depth >= MAX_SCHEMA_DEPTH {
         return Err(SchemaError::Validation(format!(
             "field '{}' exceeds maximum schema nesting depth ({MAX_SCHEMA_DEPTH})",
@@ -410,6 +688,28 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
         ));
     }
 
+    let verify = field.verify.as_ref();
+    let references = [
+        ("`offset_from`", field.offset_from.as_deref()),
+        ("`len_from`", field.len_from.as_deref()),
+        ("`count_from`", field.count_from.as_deref()),
+        ("`switch_on`", field.switch_on.as_deref()),
+        (
+            "`verify.start_from`",
+            verify.and_then(|v| v.start_from.as_deref()),
+        ),
+        (
+            "`verify.len_from`",
+            verify.and_then(|v| v.len_from.as_deref()),
+        ),
+    ];
+    for (what, reference) in references {
+        if let Some(reference) = reference {
+            check_len(&field.name, what, reference, MAX_NAME_BYTES)?;
+        }
+    }
+
+    check_enum_lengths(&field.name, &field.enum_values)?;
     for key in field.enum_values.keys() {
         parse_key_i128(key).ok_or_else(|| {
             SchemaError::Validation(format!(
@@ -446,7 +746,7 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
                     field.name
                 )));
             }
-            for child in &field.item_fields {
+            for child in field.item_fields.iter() {
                 validate_field(child, depth + 1)?;
             }
         }
@@ -458,6 +758,7 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
                 )));
             }
             for (k, branch) in &field.cases {
+                check_len(&field.name, "case key", k, MAX_NAME_BYTES)?;
                 parse_key_i128(k).ok_or_else(|| {
                     SchemaError::Validation(format!(
                         "switch field '{}' has non-integer case key '{k}'",
@@ -488,7 +789,16 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
                 )));
             }
         };
+        if field.bits.len() > MAX_BITFIELDS {
+            return Err(SchemaError::Validation(format!(
+                "field '{}' declares {} bitfields (at most {MAX_BITFIELDS})",
+                field.name,
+                field.bits.len()
+            )));
+        }
         for bf in &field.bits {
+            check_len(&field.name, "bitfield name", &bf.name, MAX_NAME_BYTES)?;
+            check_enum_lengths(&field.name, &bf.enum_values)?;
             if bf.name.trim().is_empty() {
                 return Err(SchemaError::Validation(format!(
                     "bitfield in '{}' must have a non-empty `name`",
@@ -622,7 +932,13 @@ impl SchemaRegistry {
     }
 
     /// Loads all `*.toml` schema files in `dir` (sorted by filename).
+    ///
+    /// Fails on the first file that does not load, or that takes the files read past 16 MiB in all.
     pub fn load_dir(&mut self, dir: impl AsRef<Path>) -> Result<usize, SchemaError> {
+        self.load_dir_within(dir.as_ref(), MAX_SCHEMA_DIR_BYTES)
+    }
+
+    fn load_dir_within(&mut self, dir: &Path, total: u64) -> Result<usize, SchemaError> {
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -637,9 +953,10 @@ impl SchemaRegistry {
             }
         }
         paths.sort();
+        let mut left = total;
         let mut loaded = 0usize;
         for path in paths {
-            self.load_file(path)?;
+            self.register_toml(&read_dir_schema_file(&path, &mut left, total)?)?;
             loaded += 1;
         }
         Ok(loaded)
@@ -647,10 +964,16 @@ impl SchemaRegistry {
 
     /// Loads all valid `*.toml` schemas from `dir`, continuing past invalid files and
     /// returning `(loaded_count, error_messages)`.
+    ///
+    /// Files that would take the files read past 16 MiB in all are skipped (and reported) unread.
     pub fn load_dir_lenient(&mut self, dir: impl AsRef<Path>) -> (usize, Vec<String>) {
-        let entries = match std::fs::read_dir(dir.as_ref()) {
+        self.load_dir_lenient_within(dir.as_ref(), MAX_SCHEMA_DIR_BYTES)
+    }
+
+    fn load_dir_lenient_within(&mut self, dir: &Path, total: u64) -> (usize, Vec<String>) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(err) => return (0, vec![format!("{}: {err}", dir.as_ref().display())]),
+            Err(err) => return (0, vec![format!("{}: {err}", dir.display())]),
         };
 
         let mut paths = Vec::new();
@@ -672,10 +995,13 @@ impl SchemaRegistry {
         }
         paths.sort();
 
+        let mut left = total;
         let mut loaded = 0usize;
         let mut errors = Vec::new();
         for path in paths {
-            match self.load_file(&path) {
+            match read_dir_schema_file(&path, &mut left, total)
+                .and_then(|content| self.register_toml(&content))
+            {
                 Ok(_) => loaded += 1,
                 Err(err) => errors.push(format!("{}: {err}", path.display())),
             }
@@ -856,15 +1182,262 @@ fn quote_toml_string(raw: &str) -> String {
     escaped
 }
 
+/// Name of a schema variable together with its hash.
+///
+/// The hash is worked out once per field (see [`FieldSpec::var_keys`]) with one process-wide
+/// random key, so looking a name up in each layer of a scope is an integer probe whatever its
+/// length, and crafted names cannot be made to collide.
+#[derive(Clone)]
+struct VarKey {
+    hash: u64,
+    name: Arc<str>,
+}
+
+impl VarKey {
+    fn new(name: &str) -> Self {
+        static HASHER: OnceLock<RandomState> = OnceLock::new();
+        Self {
+            hash: HASHER.get_or_init(RandomState::new).hash_one(name),
+            name: Arc::from(name),
+        }
+    }
+}
+
+impl PartialEq for VarKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.name == other.name
+    }
+}
+
+impl Eq for VarKey {}
+
+impl Hash for VarKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl std::fmt::Debug for VarKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.name.fmt(f)
+    }
+}
+
+/// Hasher for maps keyed by [`VarKey`]: passes the key's precomputed hash through.
+#[derive(Default)]
+struct VarKeyHasher(u64);
+
+impl Hasher for VarKeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Not reached ([`VarKey`] writes a single `u64`); kept as a plain fold for completeness.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+type VarMap = HashMap<VarKey, i128, BuildHasherDefault<VarKeyHasher>>;
+
+/// The variables a [`FieldSpec`] sets (its name) and reads, as [`VarKey`]s.
+#[derive(Debug, Clone)]
+struct FieldVarKeys {
+    name: VarKey,
+    offset_from: Option<VarKey>,
+    len_from: Option<VarKey>,
+    count_from: Option<VarKey>,
+    switch_on: Option<VarKey>,
+    verify_start_from: Option<VarKey>,
+    verify_len_from: Option<VarKey>,
+}
+
+/// Immutable, shareable layer of schema variables, chained to the layers it extends.
+///
+/// Lazy array nodes and the items they expand into hold an `Arc` to the scope they were declared
+/// in, so capturing variables costs O(1) instead of a copy of every variable seen so far.
+#[derive(Default)]
+pub(crate) struct VarLayer {
+    parent: Option<Arc<VarLayer>>,
+    vars: VarMap,
+}
+
+impl std::fmt::Debug for VarLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Summarize ancestors instead of printing every node's copy of the whole chain.
+        let ancestors = std::iter::successors(self.parent.as_deref(), |l| l.parent.as_deref());
+        f.debug_struct("VarLayer")
+            .field("vars", &self.vars)
+            .field("ancestors", &ancestors.count())
+            .finish()
+    }
+}
+
+/// Mutable variable scope: fresh local values layered over a shared, frozen base.
+///
+/// A lookup that misses the local values probes each frozen layer down the chain, so the chain is
+/// kept short: a scope's own layers (those above `origin`) number O(log n) for n variables (see
+/// [`VarScope::snapshot`]), and scopes nest once per array, at most [`MAX_SCHEMA_DEPTH`] deep.
+#[derive(Default)]
+struct VarScope {
+    /// Shared layer this scope was opened over; its own layers are stacked on top of it.
+    origin: Option<Arc<VarLayer>>,
+    /// Newest frozen layer (`origin` until the first snapshot).
+    base: Option<Arc<VarLayer>>,
+    local: VarMap,
+}
+
+impl VarScope {
+    fn new(origin: Option<Arc<VarLayer>>) -> Self {
+        Self {
+            base: origin.clone(),
+            origin,
+            local: VarMap::default(),
+        }
+    }
+
+    fn get(&self, key: &VarKey) -> Option<i128> {
+        #[cfg(test)]
+        tests::VAR_LOOKUPS.with(|n| n.set(n.get() + 1));
+        if let Some(&val) = self.local.get(key) {
+            return Some(val);
+        }
+        let mut layer = self.base.as_deref();
+        while let Some(frozen) = layer {
+            #[cfg(test)]
+            tests::LAYER_PROBES.with(|n| n.set(n.get() + 1));
+            if let Some(&val) = frozen.vars.get(key) {
+                return Some(val);
+            }
+            layer = frozen.parent.as_deref();
+        }
+        None
+    }
+
+    fn insert(&mut self, key: &VarKey, val: i128) {
+        if let Some(slot) = self.local.get_mut(key) {
+            *slot = val;
+        } else {
+            self.local.insert(key.clone(), val);
+        }
+    }
+
+    /// Captures the current variables by freezing (moving, not copying) the local values into a
+    /// new shared layer; later inserts go to a fresh local map.
+    ///
+    /// The new layer absorbs this scope's own layers below it while it holds at least half as
+    /// many variables as the next one (the logarithmic method). Each own layer then holds less than
+    /// half as many as the one below it, so a scope stacks O(log n) of them however many arrays
+    /// it declares, and each variable is copied O(log n) times. Layers from `origin` down are
+    /// shared with other scopes and never copied.
+    fn snapshot(&mut self) -> Option<Arc<VarLayer>> {
+        if self.local.is_empty() {
+            return self.base.clone();
+        }
+        let mut vars = std::mem::take(&mut self.local);
+        let mut parent = self.base.take();
+        while let Some(below) = &parent {
+            let shared = self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| Arc::ptr_eq(origin, below));
+            if shared || vars.len() * 2 <= below.vars.len() {
+                break;
+            }
+            for (key, &val) in &below.vars {
+                // Newer values are already in `vars` and shadow older ones.
+                vars.entry(key.clone()).or_insert(val);
+            }
+            parent = below.parent.clone();
+        }
+        self.base = Some(Arc::new(VarLayer { parent, vars }));
+        self.base.clone()
+    }
+}
+
+/// Work allowed for one schema operation: a [`parse_top`] or [`expand_array`] call (each GUI
+/// parse or expansion gets a fresh one), all expansions of one
+/// [`ParsedDocument::expand_to_depth`](crate::parser::ParsedDocument::expand_to_depth) call, or a
+/// whole integrity scan.
+#[derive(Debug)]
+pub(crate) struct EvalBudget {
+    /// Field evaluations left.
+    pub(crate) steps: usize,
+    /// Bytes `verify` checksums may still hash; past it they render `[UNVERIFIED: budget]`.
+    pub(crate) verify_bytes: u64,
+    /// Field evaluations left for walking variable-width arrays to find where they end. A separate
+    /// pool, so measuring never starves the fields that are actually displayed.
+    pub(crate) measure_steps: usize,
+    /// Set while measuring: `steps` is then the measure pool, and fields only move the cursor and
+    /// record their values (no nodes, labels or checksums).
+    measuring: bool,
+    /// Set while measuring once part of the walk cannot be done: where it ends is then unknown.
+    measure_failure: Option<ExtentUnknown>,
+    /// While measuring: fields around the one being walked, inside the measured item, that put
+    /// the cursor back afterwards (`restore_cursor`). Where anything inside them ends cannot move
+    /// the end of the item, so backward jumps and arrays of unknown extent there do not fail the
+    /// walk.
+    restoring: usize,
+}
+
+impl Default for EvalBudget {
+    fn default() -> Self {
+        Self {
+            steps: MAX_EVAL_STEPS,
+            verify_bytes: MAX_VERIFY_TOTAL_BYTES,
+            measure_steps: MAX_MEASURE_STEPS,
+            measuring: false,
+            measure_failure: None,
+            restoring: 0,
+        }
+    }
+}
+
+/// Why a variable-width array's end could not be found. The array then claims the rest of the
+/// file, so fields after it are left out rather than decoded at a wrong offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtentUnknown {
+    /// The measure pool ran out before the walk reached the end.
+    Budget,
+    /// Items do not simply follow each other: a field in them jumps backwards (an `offset` or
+    /// `offset_from` without `restore_cursor`, and not inside a field with one), or they nest
+    /// deeper than fields are evaluated.
+    Layout,
+}
+
+impl ExtentUnknown {
+    /// Suffix for the array's summary.
+    fn note(self) -> &'static str {
+        match self {
+            Self::Budget => " (extent unknown: measure budget)",
+            Self::Layout => " (extent unknown)",
+        }
+    }
+}
+
+impl EvalBudget {
+    /// Gives the next evaluation of a multi-expansion operation its own field evaluations, while
+    /// the verify and measure pools stay shared by the whole operation.
+    pub(crate) fn refill_steps(&mut self) {
+        self.steps = MAX_EVAL_STEPS;
+    }
+}
+
 pub(crate) fn parse_top(
     source: &dyn ByteSource,
     schema: &SchemaSpec,
     ids: &mut IdGen,
     limits: &ParseLimits,
+    budget: &mut EvalBudget,
 ) -> Vec<StructureNode> {
-    let mut vars = HashMap::new();
+    let mut vars = VarScope::default();
     let mut cursor = 0u64;
-    let mut budget = MAX_EVAL_STEPS;
     eval_fields(
         source,
         &schema.fields,
@@ -874,7 +1447,7 @@ pub(crate) fn parse_top(
         ids,
         limits,
         0,
-        &mut budget,
+        budget,
     )
 }
 
@@ -887,23 +1460,23 @@ pub(crate) fn expand_array(
     count: u64,
     default_endian: SchemaEndian,
     item_fields: &[FieldSpec],
-    base_vars: &HashMap<String, i128>,
+    base_vars: Option<&Arc<VarLayer>>,
     depth: usize,
+    budget: &mut EvalBudget,
 ) -> Vec<StructureNode> {
     let file_len = source.len();
     let max_items = usize::try_from(count)
         .unwrap_or(usize::MAX)
         .min(limits.max_nodes_per_expand);
     let mut cursor = start_offset;
-    let mut budget = MAX_EVAL_STEPS;
     let mut out = Vec::with_capacity(max_items);
 
     for idx in 0..max_items {
-        if cursor >= file_len || budget == 0 {
+        if cursor >= file_len || budget.steps == 0 {
             break;
         }
         let item_start = cursor;
-        let mut item_vars = base_vars.clone();
+        let mut item_vars = VarScope::new(base_vars.cloned());
         let children = eval_fields(
             source,
             item_fields,
@@ -913,7 +1486,7 @@ pub(crate) fn expand_array(
             ids,
             limits,
             depth + 1,
-            &mut budget,
+            budget,
         );
         let item_len = cursor.saturating_sub(item_start);
         if item_len == 0 && children.is_empty() {
@@ -942,41 +1515,176 @@ pub(crate) fn expand_array(
     out
 }
 
+/// Byte length of a variable-width array, found by walking its items the way [`expand_array`]
+/// does, but over all `count` items and without building nodes, labels or checksums. Draws on
+/// `budget.measure_steps`; fails if that runs out before the end is known, or if the items cannot
+/// be walked one after another.
+#[allow(clippy::too_many_arguments)]
+fn measure_array_len(
+    source: &dyn ByteSource,
+    item_fields: &[FieldSpec],
+    default_endian: SchemaEndian,
+    start: u64,
+    count: u64,
+    base_vars: Option<&Arc<VarLayer>>,
+    limits: &ParseLimits,
+    depth: usize,
+    budget: &mut EvalBudget,
+) -> Result<u64, ExtentUnknown> {
+    if budget.measuring {
+        // An array nested in measured items: share the active pool, but walk with a failure and
+        // restore context of its own. The caller decides whether the walk it is part of fails too.
+        let outer_failure = budget.measure_failure.take();
+        let outer_restoring = std::mem::take(&mut budget.restoring);
+        let extent = walk_array_items(
+            source,
+            item_fields,
+            default_endian,
+            start,
+            count,
+            base_vars,
+            limits,
+            depth,
+            budget,
+        );
+        budget.restoring = outer_restoring;
+        budget.measure_failure = outer_failure;
+        return extent;
+    }
+    let mut pool = EvalBudget {
+        steps: budget.measure_steps,
+        verify_bytes: 0,
+        measure_steps: 0,
+        measuring: true,
+        measure_failure: None,
+        restoring: 0,
+    };
+    // Depth counts from the array itself: where it sits in the displayed tree does not change
+    // where it ends, and a validated schema then never reaches the depth limit.
+    let extent = walk_array_items(
+        source,
+        item_fields,
+        default_endian,
+        start,
+        count,
+        base_vars,
+        limits,
+        0,
+        &mut pool,
+    );
+    budget.measure_steps = pool.steps;
+    extent
+}
+
+/// Walks the items of an array for [`measure_array_len`], with `budget` measuring.
+#[allow(clippy::too_many_arguments)]
+fn walk_array_items(
+    source: &dyn ByteSource,
+    item_fields: &[FieldSpec],
+    default_endian: SchemaEndian,
+    start: u64,
+    count: u64,
+    base_vars: Option<&Arc<VarLayer>>,
+    limits: &ParseLimits,
+    depth: usize,
+    budget: &mut EvalBudget,
+) -> Result<u64, ExtentUnknown> {
+    let file_len = source.len();
+    let mut ids = IdGen::new(0);
+    let mut cursor = start;
+    for _ in 0..count {
+        if cursor >= file_len {
+            break;
+        }
+        if budget.steps == 0 {
+            // Items are left unwalked.
+            return Err(ExtentUnknown::Budget);
+        }
+        let item_start = cursor;
+        let mut item_vars = VarScope::new(base_vars.cloned());
+        eval_fields(
+            source,
+            item_fields,
+            default_endian,
+            &mut cursor,
+            &mut item_vars,
+            &mut ids,
+            limits,
+            depth + 1,
+            budget,
+        );
+        if let Some(reason) = budget.measure_failure.take() {
+            return Err(reason);
+        }
+        if cursor <= item_start {
+            // The item took up no room, so neither will the rest: the array ends here. (Ending
+            // before its start takes a backwards jump, which fails the walk above.)
+            break;
+        }
+    }
+    Ok(cursor.clamp(start, file_len) - start)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_fields(
     source: &dyn ByteSource,
     fields: &[FieldSpec],
     default_endian: SchemaEndian,
     cursor: &mut u64,
-    vars: &mut HashMap<String, i128>,
+    vars: &mut VarScope,
     ids: &mut IdGen,
     limits: &ParseLimits,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut EvalBudget,
 ) -> Vec<StructureNode> {
     let file_len = source.len();
     let mut out = Vec::new();
     if depth > limits.max_depth || depth > MAX_SCHEMA_DEPTH {
+        if budget.measuring && !fields.is_empty() && budget.restoring == 0 {
+            // Skipped fields would make the measured length wrong: report it as unknown instead.
+            budget.measure_failure.get_or_insert(ExtentUnknown::Layout);
+        }
         return out;
     }
 
     for field in fields {
-        if *budget == 0 || out.len() >= limits.max_nodes_per_expand {
+        if budget.measuring && budget.measure_failure.is_some() {
             break;
         }
-        *budget -= 1;
+        if budget.steps == 0 {
+            if budget.measuring {
+                // A field is left unwalked, so the measured length would come out short.
+                budget.measure_failure.get_or_insert(ExtentUnknown::Budget);
+            }
+            break;
+        }
+        // The node cap bounds what is displayed; a measurement must see every field (its pool
+        // bounds the work instead).
+        if out.len() >= limits.max_nodes_per_expand && !budget.measuring {
+            break;
+        }
+        budget.steps -= 1;
 
         let saved_cursor = *cursor;
         if let Some(abs_off) = field.offset {
             *cursor = abs_off;
-        } else if let Some(var_name) = &field.offset_from {
-            let Some(&val) = vars.get(var_name) else {
+        } else if let Some(key) = &field.var_keys().offset_from {
+            let Some(val) = vars.get(key) else {
                 continue;
             };
             let Ok(abs_off) = u64::try_from(val) else {
                 continue;
             };
             *cursor = abs_off;
+        }
+        if budget.measuring
+            && budget.restoring == 0
+            && !field.restore_cursor
+            && *cursor < saved_cursor
+        {
+            // Later items would start inside earlier ones: where the array ends is unknown.
+            budget.measure_failure.get_or_insert(ExtentUnknown::Layout);
+            break;
         }
 
         if *cursor >= file_len {
@@ -997,6 +1705,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 1,
                 |s, o| read_bytes::<1>(s, o).map(|b| b[0] as i128),
             ),
@@ -1008,6 +1717,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 1,
                 |s, o| read_bytes::<1>(s, o).map(|b| (b[0] as i8) as i128),
             ),
@@ -1019,6 +1729,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 2,
                 |s, o| read_u16(s, o, is_le).map(|v| v as i128),
             ),
@@ -1030,6 +1741,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 2,
                 |s, o| read_u16(s, o, is_le).map(|v| (v as i16) as i128),
             ),
@@ -1041,6 +1753,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 4,
                 |s, o| read_u32(s, o, is_le).map(|v| v as i128),
             ),
@@ -1052,6 +1765,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 4,
                 |s, o| read_u32(s, o, is_le).map(|v| (v as i32) as i128),
             ),
@@ -1063,6 +1777,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 8,
                 |s, o| read_u64(s, o, is_le).map(|v| v as i128),
             ),
@@ -1074,6 +1789,7 @@ fn eval_fields(
                 vars,
                 ids,
                 depth,
+                budget,
                 8,
                 |s, o| read_u64(s, o, is_le).map(|v| (v as i64) as i128),
             ),
@@ -1082,23 +1798,26 @@ fn eval_fields(
                     && next <= file_len
                     && let Some(raw) = read_u32(source, *cursor, is_le)
                 {
-                    let val = f32::from_bits(raw);
-                    let mut node = StructureNode::leaf(
-                        ids,
-                        &field.name,
-                        format!("{val}"),
-                        *cursor,
-                        4,
-                        field_color(field, ColorTag::Metadata),
-                        depth,
-                    );
-                    node.edit_hint = Some(NodeEditHint {
-                        field: InspectorField::F32,
-                        endian: eff_endian.to_core(),
-                        seed: val.to_string(),
+                    let node = (!budget.measuring).then(|| {
+                        let val = f32::from_bits(raw);
+                        let mut node = StructureNode::leaf(
+                            ids,
+                            &field.name,
+                            format!("{val}"),
+                            *cursor,
+                            4,
+                            field_color(field, ColorTag::Metadata),
+                            depth,
+                        );
+                        node.edit_hint = Some(NodeEditHint {
+                            field: InspectorField::F32,
+                            endian: eff_endian.to_core(),
+                            seed: val.to_string(),
+                        });
+                        node
                     });
                     *cursor = next;
-                    Some(node)
+                    node
                 } else {
                     None
                 }
@@ -1108,23 +1827,26 @@ fn eval_fields(
                     && next <= file_len
                     && let Some(raw) = read_u64(source, *cursor, is_le)
                 {
-                    let val = f64::from_bits(raw);
-                    let mut node = StructureNode::leaf(
-                        ids,
-                        &field.name,
-                        format!("{val}"),
-                        *cursor,
-                        8,
-                        field_color(field, ColorTag::Metadata),
-                        depth,
-                    );
-                    node.edit_hint = Some(NodeEditHint {
-                        field: InspectorField::F64,
-                        endian: eff_endian.to_core(),
-                        seed: val.to_string(),
+                    let node = (!budget.measuring).then(|| {
+                        let val = f64::from_bits(raw);
+                        let mut node = StructureNode::leaf(
+                            ids,
+                            &field.name,
+                            format!("{val}"),
+                            *cursor,
+                            8,
+                            field_color(field, ColorTag::Metadata),
+                            depth,
+                        );
+                        node.edit_hint = Some(NodeEditHint {
+                            field: InspectorField::F64,
+                            endian: eff_endian.to_core(),
+                            seed: val.to_string(),
+                        });
+                        node
                     });
                     *cursor = next;
-                    Some(node)
+                    node
                 } else {
                     None
                 }
@@ -1137,86 +1859,92 @@ fn eval_fields(
                     continue;
                 };
                 let avail = byte_len.min(file_len - *cursor);
-                let preview_cap = field.max_len.unwrap_or(256).min(1024);
-                let preview = if avail > 0 {
-                    read_vec_bounded(source, *cursor, avail.min(preview_cap as u64) as usize)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let full_for_edit = if matches!(field.kind, FieldKind::Ascii | FieldKind::Utf8)
-                    && avail > 0
-                    && avail <= 256
-                {
-                    if preview.len() as u64 == avail {
-                        Some(preview.clone())
+                let node = (!budget.measuring).then(|| {
+                    let preview_cap = field.max_len.unwrap_or(256).min(1024);
+                    let preview = if avail > 0 {
+                        read_vec_bounded(source, *cursor, avail.min(preview_cap as u64) as usize)
+                            .unwrap_or_default()
                     } else {
-                        read_vec_bounded(source, *cursor, avail as usize)
+                        Vec::new()
+                    };
+                    let full_for_edit = if matches!(field.kind, FieldKind::Ascii | FieldKind::Utf8)
+                        && avail > 0
+                        && avail <= 256
+                    {
+                        if preview.len() as u64 == avail {
+                            Some(preview.clone())
+                        } else {
+                            read_vec_bounded(source, *cursor, avail as usize)
+                        }
+                    } else {
+                        None
+                    };
+                    let (summary, edit_seed) = match field.kind {
+                        FieldKind::Ascii => {
+                            let s = format_ascii_fixed(&preview);
+                            let seed = full_for_edit
+                                .as_deref()
+                                .and_then(|bytes| lossless_fixed_string_seed(bytes, true));
+                            (format!("\"{s}\" ({avail} B)"), seed)
+                        }
+                        FieldKind::Utf8 => {
+                            let s = String::from_utf8_lossy(&preview).into_owned();
+                            let seed = full_for_edit
+                                .as_deref()
+                                .and_then(|bytes| lossless_fixed_string_seed(bytes, false));
+                            (format!("\"{s}\" ({avail} B)"), seed)
+                        }
+                        _ => (format!("{avail} B"), None),
+                    };
+                    let default_col = if field.len_to_eof {
+                        ColorTag::Payload
+                    } else {
+                        ColorTag::Metadata
+                    };
+                    let mut node = StructureNode::leaf(
+                        ids,
+                        &field.name,
+                        summary,
+                        *cursor,
+                        avail,
+                        field_color(field, default_col),
+                        depth,
+                    );
+                    if let Some(seed) = edit_seed {
+                        node.edit_hint = Some(NodeEditHint {
+                            field: InspectorField::Utf8,
+                            endian: eff_endian.to_core(),
+                            seed,
+                        });
                     }
-                } else {
-                    None
-                };
-                let (summary, edit_seed) = match field.kind {
-                    FieldKind::Ascii => {
-                        let s = format_ascii_fixed(&preview);
-                        let seed = full_for_edit
-                            .as_deref()
-                            .and_then(|bytes| lossless_fixed_string_seed(bytes, true));
-                        (format!("\"{s}\" ({avail} B)"), seed)
-                    }
-                    FieldKind::Utf8 => {
-                        let s = String::from_utf8_lossy(&preview).into_owned();
-                        let seed = full_for_edit
-                            .as_deref()
-                            .and_then(|bytes| lossless_fixed_string_seed(bytes, false));
-                        (format!("\"{s}\" ({avail} B)"), seed)
-                    }
-                    _ => (format!("{avail} B"), None),
-                };
-                let default_col = if field.len_to_eof {
-                    ColorTag::Payload
-                } else {
-                    ColorTag::Metadata
-                };
-                let mut node = StructureNode::leaf(
-                    ids,
-                    &field.name,
-                    summary,
-                    *cursor,
-                    avail,
-                    field_color(field, default_col),
-                    depth,
-                );
-                if let Some(seed) = edit_seed {
-                    node.edit_hint = Some(NodeEditHint {
-                        field: InspectorField::Utf8,
-                        endian: eff_endian.to_core(),
-                        seed,
-                    });
-                }
+                    node
+                });
                 *cursor = cursor.saturating_add(avail);
-                Some(node)
+                node
             }
             FieldKind::CString => {
                 let max_l = field.max_len.unwrap_or(256).clamp(1, 4096);
                 let raw = read_vec_bounded(source, *cursor, max_l).unwrap_or_default();
                 let nul_pos = raw.iter().position(|&b| b == 0);
                 let actual_len = nul_pos.map(|p| p + 1).unwrap_or(raw.len()) as u64;
-                let text = String::from_utf8_lossy(&raw[..nul_pos.unwrap_or(raw.len())]);
-                let node = StructureNode::leaf(
-                    ids,
-                    &field.name,
-                    format!("\"{text}\" ({actual_len} B)"),
-                    *cursor,
-                    actual_len,
-                    field_color(field, ColorTag::Metadata),
-                    depth,
-                );
+                let node = (!budget.measuring).then(|| {
+                    let text = String::from_utf8_lossy(&raw[..nul_pos.unwrap_or(raw.len())]);
+                    StructureNode::leaf(
+                        ids,
+                        &field.name,
+                        format!("\"{text}\" ({actual_len} B)"),
+                        *cursor,
+                        actual_len,
+                        field_color(field, ColorTag::Metadata),
+                        depth,
+                    )
+                });
                 *cursor = cursor.saturating_add(actual_len);
-                Some(node)
+                node
             }
             FieldKind::Struct => {
                 let start = *cursor;
+                budget.restoring += usize::from(field.restore_cursor);
                 let children = eval_fields(
                     source,
                     &field.fields,
@@ -1228,80 +1956,115 @@ fn eval_fields(
                     depth + 1,
                     budget,
                 );
+                budget.restoring -= usize::from(field.restore_cursor);
                 let len = cursor.saturating_sub(start);
-                let mut node = StructureNode::leaf(
-                    ids,
-                    &field.name,
-                    format!("{} fields, {len} B", children.len()),
-                    start,
-                    len,
-                    field_color(field, ColorTag::Header),
-                    depth,
-                );
-                if !children.is_empty() {
-                    node.children = children;
-                    node.has_children = true;
-                    node.children_loaded = true;
-                }
-                Some(node)
+                (!budget.measuring).then(|| {
+                    let mut node = StructureNode::leaf(
+                        ids,
+                        &field.name,
+                        format!("{} fields, {len} B", children.len()),
+                        start,
+                        len,
+                        field_color(field, ColorTag::Header),
+                        depth,
+                    );
+                    if !children.is_empty() {
+                        node.children = children;
+                        node.has_children = true;
+                        node.children_loaded = true;
+                    }
+                    node
+                })
             }
             FieldKind::Array => {
                 let count = if let Some(c) = field.count {
                     c
-                } else if let Some(var_name) = &field.count_from {
-                    vars.get(var_name)
-                        .and_then(|&v| u64::try_from(v).ok())
+                } else if let Some(key) = &field.var_keys().count_from {
+                    vars.get(key)
+                        .and_then(|v| u64::try_from(v).ok())
                         .unwrap_or(0)
                 } else {
                     0
                 };
                 if count > 0 {
-                    let (span_len, advance) =
-                        match fixed_fields_width(&field.item_fields, depth + 1) {
-                            Some(0) => (0, 0),
-                            Some(stride) => {
-                                let avail = count.saturating_mul(stride).min(file_len - *cursor);
-                                (avail, avail)
-                            }
-                            None => (file_len - *cursor, 0),
-                        };
-                    let node = StructureNode::lazy(
-                        ids,
-                        &field.name,
-                        format!("{count} items"),
-                        *cursor,
-                        span_len,
-                        field_color(field, ColorTag::Table),
-                        depth,
-                        ExpandToken::SchemaArray {
-                            offset: *cursor,
-                            count,
-                            default_endian: eff_endian,
-                            item_fields: Arc::from(field.item_fields.clone()),
-                            vars: Arc::new(vars.clone()),
-                        },
-                    );
+                    let scope = vars.snapshot();
+                    let mut note = "";
+                    let (span_len, advance) = match field.item_width() {
+                        Some(0) => (0, 0),
+                        Some(stride) => {
+                            let avail = count.saturating_mul(stride).min(file_len - *cursor);
+                            (avail, avail)
+                        }
+                        // Variable-width items: walk them so following fields start where the
+                        // array really ends. If the walk fails, claim the rest of the file
+                        // rather than decode later fields at a wrong offset.
+                        None => {
+                            let len = match measure_array_len(
+                                source,
+                                &field.item_fields,
+                                eff_endian,
+                                *cursor,
+                                count,
+                                scope.as_ref(),
+                                limits,
+                                depth,
+                                budget,
+                            ) {
+                                Ok(len) => len,
+                                Err(reason) => {
+                                    // While measuring, the walk this array is part of fails too,
+                                    // unless the cursor is put back after the array or a field
+                                    // around it, so that where the array ends does not matter
+                                    // there. Out of budget, that walk cannot go on either way.
+                                    if budget.measuring
+                                        && (reason == ExtentUnknown::Budget
+                                            || (budget.restoring == 0 && !field.restore_cursor))
+                                    {
+                                        budget.measure_failure.get_or_insert(reason);
+                                    }
+                                    note = reason.note();
+                                    file_len - *cursor
+                                }
+                            };
+                            (len, len)
+                        }
+                    };
+                    let node = (!budget.measuring).then(|| {
+                        StructureNode::lazy(
+                            ids,
+                            &field.name,
+                            format!("{count} items{note}"),
+                            *cursor,
+                            span_len,
+                            field_color(field, ColorTag::Table),
+                            depth,
+                            ExpandToken::SchemaArray {
+                                offset: *cursor,
+                                count,
+                                default_endian: eff_endian,
+                                item_fields: Arc::clone(&field.item_fields),
+                                vars: scope,
+                            },
+                        )
+                    });
                     *cursor = cursor.saturating_add(advance);
-                    Some(node)
+                    node
                 } else {
                     None
                 }
             }
             FieldKind::Switch => {
                 let disc = field
+                    .var_keys()
                     .switch_on
-                    .as_deref()
-                    .and_then(|k| vars.get(k))
-                    .copied();
+                    .as_ref()
+                    .and_then(|k| vars.get(k));
                 let selected_branch = disc
-                    .and_then(|val| {
-                        field.cases.iter().find_map(|(k, v)| {
-                            (parse_key_i128(k) == Some(val)).then_some(v.as_slice())
-                        })
-                    })
+                    .and_then(|val| field.case_branch(val))
                     .unwrap_or(field.default.as_slice());
 
                 let start = *cursor;
+                budget.restoring += usize::from(field.restore_cursor);
                 let children = eval_fields(
                     source,
                     selected_branch,
@@ -1313,26 +2076,29 @@ fn eval_fields(
                     depth + 1,
                     budget,
                 );
+                budget.restoring -= usize::from(field.restore_cursor);
                 let len = cursor.saturating_sub(start);
-                let label = match disc {
-                    Some(v) => format!("case {v} ({len} B)"),
-                    None => format!("default ({len} B)"),
-                };
-                let mut node = StructureNode::leaf(
-                    ids,
-                    &field.name,
-                    label,
-                    start,
-                    len,
-                    field_color(field, ColorTag::Directory),
-                    depth,
-                );
-                if !children.is_empty() {
-                    node.children = children;
-                    node.has_children = true;
-                    node.children_loaded = true;
-                }
-                Some(node)
+                (!budget.measuring).then(|| {
+                    let label = match disc {
+                        Some(v) => format!("case {v} ({len} B)"),
+                        None => format!("default ({len} B)"),
+                    };
+                    let mut node = StructureNode::leaf(
+                        ids,
+                        &field.name,
+                        label,
+                        start,
+                        len,
+                        field_color(field, ColorTag::Directory),
+                        depth,
+                    );
+                    if !children.is_empty() {
+                        node.children = children;
+                        node.has_children = true;
+                        node.children_loaded = true;
+                    }
+                    node
+                })
             }
         };
 
@@ -1353,9 +2119,10 @@ fn eval_scalar<F>(
     field: &FieldSpec,
     eff_endian: SchemaEndian,
     cursor: &mut u64,
-    vars: &mut HashMap<String, i128>,
+    vars: &mut VarScope,
     ids: &mut IdGen,
     depth: usize,
+    budget: &mut EvalBudget,
     width: u64,
     read_fn: F,
 ) -> Option<StructureNode>
@@ -1368,13 +2135,15 @@ where
         return None;
     }
     let val = read_fn(source, field_offset)?;
-    vars.insert(field.name.clone(), val);
+    let keys = field.var_keys();
+    vars.insert(&keys.name, val);
+    if budget.measuring {
+        // A measurement only needs where the field ends and its value: no label, checksum or node.
+        *cursor = next;
+        return None;
+    }
 
-    let mut formatted = if let Some(label) = field
-        .enum_values
-        .iter()
-        .find_map(|(k, v)| (parse_key_i128(k) == Some(val)).then_some(v.as_str()))
-    {
+    let mut formatted = if let Some(label) = field.enum_label(val) {
         format!("{label} ({val})")
     } else if field.format == ScalarFormat::Hex {
         if val >= 0 {
@@ -1390,21 +2159,43 @@ where
     if field.kind == FieldKind::U32
         && let Some(verify) = &field.verify
     {
-        let range_start = match (verify.start, verify.start_from.as_deref()) {
+        let range_start = match (verify.start, keys.verify_start_from.as_ref()) {
             (Some(s), _) => Some(s),
-            (None, Some(k)) => vars.get(k).and_then(|&v| u64::try_from(v).ok()),
+            (None, Some(k)) => vars.get(k).and_then(|v| u64::try_from(v).ok()),
             (None, None) => Some(0),
         };
-        let range_len = match (range_start, verify.len, verify.len_from.as_deref()) {
+        let range_len = match (range_start, verify.len, keys.verify_len_from.as_ref()) {
             (Some(_), Some(l), _) => Some(l),
-            (Some(_), None, Some(k)) => vars.get(k).and_then(|&v| u64::try_from(v).ok()),
+            (Some(_), None, Some(k)) => vars.get(k).and_then(|v| u64::try_from(v).ok()),
             (Some(rs), None, None) => field_offset.checked_sub(rs),
             (None, _, _) => None,
         };
 
-        if let (Some(rs), Some(rl)) = (range_start, range_len)
-            && let Some(expected) = compute_schema_checksum(source, rs, rl, verify.algo)
-        {
+        let expected = match (range_start, range_len) {
+            (Some(rs), Some(rl)) if verify_range_fits(source.len(), rs, rl) => {
+                if verify_range_covers(rs, rl, field_offset, width) {
+                    // Writing the expected value would change the checksummed bytes again.
+                    formatted.push_str(" [UNVERIFIED: range covers field]");
+                    None
+                } else if rl > budget.verify_bytes {
+                    // Cumulative cap: a crafted table must not hash e.g. 1024 x 16 MiB per parse.
+                    formatted.push_str(" [UNVERIFIED: budget]");
+                    None
+                } else {
+                    budget.verify_bytes -= rl;
+                    let expected = compute_schema_checksum(source, rs, rl, verify.algo);
+                    if expected.is_none() {
+                        formatted.push_str(" [UNVERIFIED]");
+                    }
+                    expected
+                }
+            }
+            _ => {
+                formatted.push_str(" [UNVERIFIED]");
+                None
+            }
+        };
+        if let Some(expected) = expected {
             let actual = val as u32;
             if actual == expected {
                 formatted.push_str(" [OK]");
@@ -1416,8 +2207,6 @@ where
                     expected.to_be_bytes().to_vec()
                 });
             }
-        } else {
-            formatted.push_str(" [UNVERIFIED]");
         }
     }
 
@@ -1458,9 +2247,7 @@ where
             } else {
                 format!("{} [{}:{}]", bf.name, bf.offset + bf.width - 1, bf.offset)
             };
-            let bf_summary = if let Some(label) = bf.enum_values.iter().find_map(|(k, v)| {
-                (parse_key_i128(k) == Some(i128::from(bf_val))).then_some(v.as_str())
-            }) {
+            let bf_summary = if let Some(label) = bf.enum_label(i128::from(bf_val)) {
                 format!("{label} ({bf_val})")
             } else {
                 format!("{bf_val}")
@@ -1495,6 +2282,18 @@ fn schema_kind_to_inspector(kind: FieldKind) -> Option<InspectorField> {
         FieldKind::I64 => Some(InspectorField::I64),
         _ => None,
     }
+}
+
+/// `true` if a `verify` range lies inside the file and within the per-field hashing cap.
+fn verify_range_fits(file_len: u64, start: u64, len: u64) -> bool {
+    start.checked_add(len).is_some_and(|end| end <= file_len) && len <= MAX_VERIFY_BYTES
+}
+
+/// `true` if the `verify` range `start..start + len` overlaps the checksum field's own bytes.
+fn verify_range_covers(start: u64, len: u64, field_offset: u64, width: u64) -> bool {
+    len > 0
+        && start < field_offset.saturating_add(width)
+        && field_offset < start.saturating_add(len)
 }
 
 fn compute_schema_checksum(
@@ -1554,36 +2353,40 @@ fn fixed_fields_width(fields: &[FieldSpec], depth: usize) -> Option<u64> {
         if field.offset.is_some() || field.offset_from.is_some() {
             return None;
         }
-        let w = match field.kind {
-            FieldKind::U8 | FieldKind::I8 => 1,
-            FieldKind::U16 | FieldKind::I16 => 2,
-            FieldKind::U32 | FieldKind::I32 | FieldKind::F32 => 4,
-            FieldKind::U64 | FieldKind::I64 | FieldKind::F64 => 8,
-            FieldKind::Bytes | FieldKind::Ascii | FieldKind::Utf8 => {
-                if !field.len_to_eof && field.len_from.is_none() {
-                    field.len?
-                } else {
-                    return None;
-                }
-            }
-            FieldKind::Struct => fixed_fields_width(&field.fields, depth + 1)?,
-            FieldKind::Array => {
-                let c = field.count?;
-                let item_w = fixed_fields_width(&field.item_fields, depth + 1)?;
-                c.checked_mul(item_w)?
-            }
-            FieldKind::CString | FieldKind::Switch => return None,
-        };
-        total = total.checked_add(w)?;
+        total = total.checked_add(fixed_field_width(field, depth)?)?;
     }
     Some(total)
+}
+
+/// Bytes `field` spans wherever it is placed, if that does not depend on the data.
+fn fixed_field_width(field: &FieldSpec, depth: usize) -> Option<u64> {
+    Some(match field.kind {
+        FieldKind::U8 | FieldKind::I8 => 1,
+        FieldKind::U16 | FieldKind::I16 => 2,
+        FieldKind::U32 | FieldKind::I32 | FieldKind::F32 => 4,
+        FieldKind::U64 | FieldKind::I64 | FieldKind::F64 => 8,
+        FieldKind::Bytes | FieldKind::Ascii | FieldKind::Utf8 => {
+            if !field.len_to_eof && field.len_from.is_none() {
+                field.len?
+            } else {
+                return None;
+            }
+        }
+        FieldKind::Struct => fixed_fields_width(&field.fields, depth + 1)?,
+        FieldKind::Array => {
+            let c = field.count?;
+            let item_w = fixed_fields_width(&field.item_fields, depth + 1)?;
+            c.checked_mul(item_w)?
+        }
+        FieldKind::CString | FieldKind::Switch => return None,
+    })
 }
 
 fn resolve_slice_len(
     field: &FieldSpec,
     cursor: u64,
     file_len: u64,
-    vars: &HashMap<String, i128>,
+    vars: &VarScope,
 ) -> Option<u64> {
     if field.len_to_eof {
         let trim = field.trim_end.unwrap_or(0);
@@ -1593,8 +2396,8 @@ fn resolve_slice_len(
     if let Some(l) = field.len {
         return Some(l);
     }
-    if let Some(var_name) = &field.len_from {
-        return vars.get(var_name).and_then(|&v| u64::try_from(v).ok());
+    if let Some(key) = &field.var_keys().len_from {
+        return vars.get(key).and_then(|v| u64::try_from(v).ok());
     }
     None
 }
@@ -1604,6 +2407,8 @@ fn field_color(field: &FieldSpec, default: ColorTag) -> ColorTag {
 }
 
 fn parse_key_i128(raw: &str) -> Option<i128> {
+    #[cfg(test)]
+    tests::KEY_PARSES.with(|n| n.set(n.get() + 1));
     let trimmed = raw.trim();
     if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -1628,5 +2433,931 @@ fn lossless_fixed_string_seed(full: &[u8], ascii_only: bool) -> Option<String> {
         String::from_utf8(trimmed.to_vec()).ok()
     } else {
         std::str::from_utf8(trimmed).ok().map(str::to_owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::ParsedDocument;
+    use nybble_core::SliceSource;
+
+    thread_local! {
+        /// Integer keys parsed on this thread (see `parse_key_i128`).
+        pub(super) static KEY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Variable lookups on this thread (see `VarScope::get`).
+        pub(super) static VAR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Frozen variable layers those lookups probed.
+        pub(super) static LAYER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn directory_loads_stop_reading_files_past_their_total_size() {
+        let dir =
+            std::env::temp_dir().join(format!("nybble-schema-dir-total-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema = |id: &str, pad: usize| {
+            format!(
+                "name = \"{id}\"\nid = \"{id}\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n#{}\n",
+                "x".repeat(pad)
+            )
+        };
+        let files = [
+            ("a.toml", schema("a", 0)),
+            ("b.toml", "not = = toml\n".to_owned()),
+            ("c.toml", schema("c", 200)),
+            ("d.toml", schema("d", 0)),
+        ];
+        for (name, text) in &files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let size = |i: usize| files[i].1.len() as u64;
+        // Room for a, b and d but not c: files that fail to parse still count, and a file that
+        // does not fit is reported while later files that fit still load.
+        let total = size(0) + size(1) + size(3);
+        assert!(size(2) > size(3));
+
+        let mut reg = SchemaRegistry::new();
+        let (loaded, errors) = reg.load_dir_lenient_within(&dir, total);
+        assert_eq!(loaded, 2);
+        let ids: Vec<_> = reg.schemas.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["a", "d"]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("b.toml") && errors[0].contains("TOML parse error"));
+        assert!(errors[1].contains("c.toml") && errors[1].contains("total size limit"));
+        // With one byte less, d no longer fits either.
+        let (loaded, errors) = SchemaRegistry::new().load_dir_lenient_within(&dir, total - 1);
+        assert_eq!((loaded, errors.len()), (1, 3));
+
+        // Strict loading fails on the first file that does not fit.
+        std::fs::remove_file(dir.join("b.toml")).unwrap();
+        let err = SchemaRegistry::new()
+            .load_dir_within(&dir, size(0) + size(3))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("total size limit"), "{err}");
+        let all = size(0) + size(2) + size(3);
+        assert_eq!(SchemaRegistry::new().load_dir_within(&dir, all).unwrap(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enum_and_switch_keys_are_parsed_once_not_per_evaluation() {
+        // 400 records whose opcode has a 1,000-entry enum and picks one of 1,000 switch cases.
+        let labels: Vec<String> = (0..1000).map(|i| format!("\"{i}\" = \"OP_{i}\"")).collect();
+        let cases: Vec<String> = (0..1000)
+            .map(|i| format!("\"{i}\" = [ {{ name = \"x\", kind = \"u8\" }} ]"))
+            .collect();
+        let spec = SchemaSpec::from_toml(&format!(
+            r#"
+name = "Opcodes"
+id = "opcodes"
+endian = "little"
+[[fields]]
+name = "Count"
+kind = "u16"
+[[fields]]
+name = "Recs"
+kind = "array"
+count_from = "Count"
+item_fields = [
+  {{ name = "Op", kind = "u16", enum_values = {{ {} }} }},
+  {{ name = "Body", kind = "switch", switch_on = "Op", cases = {{ {} }}, default = [ {{ name = "y", kind = "u16" }} ] }},
+]
+[[fields]]
+name = "Trailer"
+kind = "u32"
+"#,
+            labels.join(", "),
+            cases.join(", ")
+        ))
+        .unwrap();
+        // Even records use a known opcode (one-byte body), odd ones an unknown one (two bytes).
+        let mut data = 400u16.to_le_bytes().to_vec();
+        for i in 0..400u16 {
+            if i % 2 == 0 {
+                data.extend_from_slice(&i.to_le_bytes());
+                data.push(0xAA);
+            } else {
+                data.extend_from_slice(&5000u16.to_le_bytes());
+                data.extend_from_slice(&[0xBB; 2]);
+            }
+        }
+        data.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let src = SliceSource::from(data);
+
+        KEY_PARSES.with(|n| n.set(0));
+        // Opening measures all 400 records; expanding shows them.
+        let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+        let recs_id = doc.roots[1].id;
+        assert!(doc.expand_node(&src, recs_id));
+        // Each map is indexed once; searching it per evaluation parsed over a million keys.
+        assert_eq!(KEY_PARSES.with(|n| n.get()), 2000);
+
+        assert_eq!(doc.roots[2].name, "Trailer");
+        assert_eq!(doc.roots[2].summary, "3735928559");
+        let items = &doc.roots[1].children;
+        assert_eq!(items.len(), 400);
+        assert_eq!(items[6].children[0].summary, "OP_6 (6)");
+        assert_eq!(items[6].children[1].summary, "case 6 (1 B)");
+        assert_eq!(items[7].children[0].summary, "5000");
+        assert_eq!(items[7].children[1].summary, "case 5000 (2 B)");
+    }
+
+    #[test]
+    fn indexed_keys_resolve_as_a_linear_search_would() {
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Keys"
+id = "keys"
+[[fields]]
+name = "Op"
+kind = "u8"
+enum_values = { "1" = "one", "0x1" = "hex one", " 01 " = "padded one", "0X1f" = "thirty-one", "-5" = "minus five", "170141183460469231731687303715884105727" = "max" }
+bits = [ { name = "lo", offset = 0, width = 4, enum_values = { "0xF" = "all", "2" = "two" } } ]
+[[fields]]
+name = "Pick"
+kind = "switch"
+switch_on = "Op"
+cases = { "1" = [ { name = "a", kind = "u8" } ], "0x01" = [ { name = "b", kind = "u8" } ], "0x20" = [ { name = "c", kind = "u8" } ] }
+"#,
+        )
+        .unwrap();
+        let op = &spec.fields[0];
+        let pick = &spec.fields[1];
+        let bits = &op.bits[0];
+        fn linear<V>(map: &HashMap<String, V>, val: i128) -> Option<&V> {
+            map.iter()
+                .find_map(|(k, v)| (parse_key_i128(k) == Some(val)).then_some(v))
+        }
+        for val in (-40..=40).chain([i128::MAX, i128::MIN, 1 << 70]) {
+            assert_eq!(
+                op.enum_label(val),
+                linear(&op.enum_values, val).map(String::as_str)
+            );
+            assert_eq!(
+                pick.case_branch(val).map(<[FieldSpec]>::as_ptr),
+                linear(&pick.cases, val).map(|branch| branch.as_ptr())
+            );
+            assert_eq!(
+                bits.enum_label(val),
+                linear(&bits.enum_values, val).map(String::as_str)
+            );
+        }
+        assert_eq!(op.enum_label(31), Some("thirty-one"));
+        assert_eq!(op.enum_label(i128::MAX), Some("max"));
+        assert_eq!(pick.case_branch(32).unwrap()[0].name, "c");
+        assert_eq!(bits.enum_label(15), Some("all"));
+        assert_eq!(op.enum_label(2), None);
+    }
+
+    /// The verifier's `tbl.toml`: a record table whose entries checksum `[Off, Off + Len)`.
+    const TABLE_SCHEMA: &str = r#"
+name = "Table With CRCs"
+id = "tblcrc"
+endian = "little"
+[[fields]]
+name = "Magic"
+kind = "ascii"
+len = 4
+[[fields]]
+name = "Count"
+kind = "u32"
+[[fields]]
+name = "Records"
+kind = "array"
+count_from = "Count"
+item_fields = [
+  { name = "Off", kind = "u32" },
+  { name = "Len", kind = "u32" },
+  { name = "Crc", kind = "u32", verify = { algo = "crc32", start_from = "Off", len_from = "Len" } },
+]
+"#;
+
+    /// `TBL1` table of `count` records that all checksum `[off, off + len)`, padded to `file_len`.
+    fn table_file(count: u32, off: u32, len: u32, file_len: usize) -> Vec<u8> {
+        let mut data = b"TBL1".to_vec();
+        data.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..count {
+            data.extend_from_slice(&off.to_le_bytes());
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+        }
+        data.resize(file_len, 0xAB);
+        data
+    }
+
+    fn expand_root_array(
+        src: &SliceSource,
+        roots: &[StructureNode],
+        name: &str,
+        budget: &mut EvalBudget,
+    ) -> Vec<StructureNode> {
+        let node = roots.iter().find(|n| n.name == name).unwrap();
+        let Some(ExpandToken::SchemaArray {
+            offset,
+            count,
+            default_endian,
+            item_fields,
+            vars,
+        }) = &node.expand_token
+        else {
+            panic!("{name} must be a lazy schema array");
+        };
+        expand_array(
+            src,
+            &mut IdGen::new(1_000_000),
+            &ParseLimits::default(),
+            *offset,
+            *count,
+            *default_endian,
+            item_fields,
+            vars.as_ref(),
+            node.depth + 1,
+            budget,
+        )
+    }
+
+    #[test]
+    fn verify_budget_marks_later_entries_unverified() {
+        // Scaled-down tbl bomb: 64 records that each checksum the same 1 KiB data region, with a
+        // verify budget that covers only three of them.
+        let spec = SchemaSpec::from_toml(TABLE_SCHEMA).unwrap();
+        let src = SliceSource::from(table_file(64, 1024, 1024, 2048));
+        let mut ids = IdGen::new(1);
+        let roots = parse_top(
+            &src,
+            &spec,
+            &mut ids,
+            &ParseLimits::default(),
+            &mut EvalBudget::default(),
+        );
+
+        let mut budget = EvalBudget {
+            verify_bytes: 3 * 1024 + 1023,
+            ..EvalBudget::default()
+        };
+        let items = expand_root_array(&src, &roots, "Records", &mut budget);
+        assert_eq!(items.len(), 64);
+        for (idx, item) in items.iter().enumerate() {
+            let crc = &item.children[2];
+            assert_eq!(crc.name, "Crc");
+            if idx < 3 {
+                assert!(
+                    crc.summary.contains("[MISMATCH expected"),
+                    "{}",
+                    crc.summary
+                );
+                assert!(crc.repair_bytes.is_some());
+            } else {
+                assert!(
+                    crc.summary.ends_with(" [UNVERIFIED: budget]"),
+                    "{}",
+                    crc.summary
+                );
+                assert!(crc.repair_bytes.is_none());
+            }
+        }
+        assert_eq!(budget.verify_bytes, 1023);
+
+        // The default per-expansion budget is 64 MiB, so this small table verifies in full.
+        assert_eq!(EvalBudget::default().verify_bytes, 64 * 1024 * 1024);
+        let items = expand_root_array(&src, &roots, "Records", &mut EvalBudget::default());
+        assert!(
+            items
+                .iter()
+                .all(|item| item.children[2].summary.contains("[MISMATCH expected"))
+        );
+    }
+
+    /// Loaded nodes whose `/`-separated name path (from the roots) is `path`, in tree order.
+    fn nodes_at<'a>(roots: &'a [StructureNode], path: &str) -> Vec<&'a StructureNode> {
+        let mut level: Vec<&StructureNode> = roots.iter().collect();
+        for (i, name) in path.split('/').enumerate() {
+            if i > 0 {
+                level = level.iter().flat_map(|n| &n.children).collect();
+            }
+            level.retain(|n| n.name == name || (name == "*" && n.name.starts_with("Item #")));
+        }
+        level
+    }
+
+    #[test]
+    fn expand_to_depth_shares_one_verify_budget_across_expansions() {
+        // The reviewer's grp.toml, scaled down: three groups of two entries that each checksum the
+        // same 1 KiB, with a verify budget that covers three entries in all.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Groups With CRC Tables"
+id = "grpcrc"
+endian = "little"
+[[fields]]
+name = "GroupCount"
+kind = "u32"
+[[fields]]
+name = "Groups"
+kind = "array"
+count_from = "GroupCount"
+item_fields = [
+  { name = "EntryCount", kind = "u32" },
+  { name = "Entries", kind = "array", count_from = "EntryCount", item_fields = [
+    { name = "Off", kind = "u32" },
+    { name = "Len", kind = "u32" },
+    { name = "Crc", kind = "u32", verify = { algo = "crc32", start_from = "Off", len_from = "Len" } },
+  ] },
+]
+"#,
+        )
+        .unwrap();
+        let mut data = 3u32.to_le_bytes().to_vec();
+        for _ in 0..3 {
+            data.extend_from_slice(&2u32.to_le_bytes());
+            for word in [1024u32, 1024, 0, 1024, 1024, 0] {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        data.resize(2048, 0xAB);
+        let src = SliceSource::from(data);
+
+        let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+        let mut budget = EvalBudget {
+            verify_bytes: 3 * 1024 + 1023,
+            ..EvalBudget::default()
+        };
+        doc.expand_to_depth_with_budget(&src, 3, 8192, &mut budget);
+        let crcs = nodes_at(&doc.roots, "Groups/*/Entries/*/Crc");
+        assert_eq!(crcs.len(), 6);
+        for (idx, crc) in crcs.iter().enumerate() {
+            if idx < 3 {
+                assert!(
+                    crc.summary.contains("[MISMATCH expected"),
+                    "{}",
+                    crc.summary
+                );
+                assert!(crc.repair_bytes.is_some());
+            } else {
+                assert!(
+                    crc.summary.ends_with(" [UNVERIFIED: budget]"),
+                    "{}",
+                    crc.summary
+                );
+                assert!(crc.repair_bytes.is_none());
+            }
+        }
+        assert_eq!(budget.verify_bytes, 1023);
+    }
+
+    #[test]
+    fn expand_to_depth_shares_one_measure_pool_across_expansions() {
+        // The reviewer's ptrtbl.toml, scaled down: four chunks point at one record of three tags.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "PtrTables"
+id = "ptrtbl"
+endian = "little"
+[[fields]]
+name = "Count"
+kind = "u8"
+[[fields]]
+name = "Chunks"
+kind = "array"
+count_from = "Count"
+item_fields = [
+  { name = "RecOff", kind = "u32" },
+  { name = "NRec", kind = "u8" },
+  { name = "Records", kind = "array", count_from = "NRec", offset_from = "RecOff", restore_cursor = true, item_fields = [
+    { name = "NTag", kind = "u8" },
+    { name = "Tags", kind = "array", count_from = "NTag", item_fields = [
+      { name = "Len", kind = "u8" },
+      { name = "Data", kind = "bytes", len_from = "Len" },
+    ] },
+  ] },
+]
+"#,
+        )
+        .unwrap();
+        let mut data = vec![4u8];
+        for _ in 0..4 {
+            data.extend_from_slice(&21u32.to_le_bytes());
+            data.push(1);
+        }
+        data.extend_from_slice(b"\x03\x01a\x01b\x01c\xEE\xEE");
+        let src = SliceSource::from(data);
+        let expand = |measure_steps| {
+            let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+            let mut budget = EvalBudget {
+                measure_steps,
+                ..EvalBudget::default()
+            };
+            doc.expand_to_depth_with_budget(&src, 3, 8192, &mut budget);
+            let extents = |path| -> Vec<(u64, String)> {
+                nodes_at(&doc.roots, path)
+                    .iter()
+                    .map(|n| (n.length, n.summary.clone()))
+                    .collect()
+            };
+            (
+                extents("Chunks/*/Records"),
+                extents("Chunks/*/Records/*/Tags"),
+                budget.measure_steps,
+            )
+        };
+        let known = |len, count| (len, format!("{count} items"));
+        let unknown = |len, count| {
+            (
+                len,
+                format!("{count} items (extent unknown: measure budget)"),
+            )
+        };
+
+        // Measuring a record takes eight field evaluations: the record is 7 bytes, its tags 6.
+        assert_eq!(
+            expand(MAX_MEASURE_STEPS),
+            (
+                vec![known(7, 1); 4],
+                vec![known(6, 3); 4],
+                MAX_MEASURE_STEPS - 4 * 8 - 4 * 6
+            )
+        );
+        // Twenty evaluations measure two records for the whole call; everything measured later,
+        // in the other expansions too, claims the rest of the file (9 and 8 bytes) instead.
+        assert_eq!(
+            expand(20),
+            (
+                vec![known(7, 1), known(7, 1), unknown(9, 1), unknown(9, 1)],
+                vec![unknown(8, 3); 4],
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn measuring_walks_fields_without_building_nodes() {
+        // One field of every kind, with an enum, bitfields and a checksum on the scalars.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Kinds"
+id = "kinds"
+endian = "little"
+[[fields]]
+name = "Op"
+kind = "u16"
+enum_values = { "1" = "ONE" }
+bits = [ { name = "lo", offset = 0, width = 4 } ]
+[[fields]]
+name = "Sum"
+kind = "u32"
+verify = { algo = "crc32", start = 0, len = 2 }
+[[fields]]
+name = "F"
+kind = "f32"
+[[fields]]
+name = "D"
+kind = "f64"
+[[fields]]
+name = "Tag"
+kind = "ascii"
+len = 3
+[[fields]]
+name = "Txt"
+kind = "utf8"
+len_from = "Op"
+[[fields]]
+name = "Name"
+kind = "cstring"
+[[fields]]
+name = "Body"
+kind = "struct"
+fields = [ { name = "N", kind = "u8" } ]
+[[fields]]
+name = "Fixed"
+kind = "array"
+count = 2
+item_fields = [ { name = "w", kind = "u16" } ]
+[[fields]]
+name = "Var"
+kind = "array"
+count_from = "N"
+item_fields = [ { name = "l", kind = "u8" }, { name = "b", kind = "bytes", len_from = "l" } ]
+[[fields]]
+name = "Pick"
+kind = "switch"
+switch_on = "Op"
+cases = { "1" = [ { name = "One", kind = "u8" } ] }
+[[fields]]
+name = "End"
+kind = "u8"
+"#,
+        )
+        .unwrap();
+        let mut data = vec![1, 0, 0, 0, 0, 0];
+        data.extend_from_slice(&1f32.to_le_bytes());
+        data.extend_from_slice(&1f64.to_le_bytes());
+        data.extend_from_slice(b"abcxhi\0\x02\x11\x11\x22\x22\x01a\x02bc\x09\x7F\xEE");
+        let src = SliceSource::from(data);
+        let eval = |measuring| {
+            let mut budget = EvalBudget {
+                measuring,
+                ..EvalBudget::default()
+            };
+            let mut vars = VarScope::default();
+            let mut cursor = 0;
+            let nodes = eval_fields(
+                &src,
+                &spec.fields,
+                spec.endian,
+                &mut cursor,
+                &mut vars,
+                &mut IdGen::new(1),
+                &ParseLimits::default(),
+                0,
+                &mut budget,
+            );
+            let values = ["Op", "Sum", "N", "One", "End"].map(|name| vars.get(&VarKey::new(name)));
+            (nodes, cursor, values, budget)
+        };
+
+        let (shown, shown_end, shown_values, shown_budget) = eval(false);
+        assert_eq!(shown.len(), 12);
+        assert_eq!(shown_end, 37);
+        assert_eq!(
+            shown_values,
+            [Some(1), Some(0), Some(2), Some(9), Some(0x7F)]
+        );
+        assert_eq!(shown_budget.verify_bytes, MAX_VERIFY_TOTAL_BYTES - 2);
+
+        // Measuring ends in the same place with the same variables, but builds no nodes and
+        // hashes nothing. Its 18 steps are the 14 fields above plus the 4 fields of `Var`'s items.
+        let (walked, walked_end, walked_values, walked_budget) = eval(true);
+        assert!(walked.is_empty());
+        assert_eq!(walked_end, shown_end);
+        assert_eq!(walked_values, shown_values);
+        assert_eq!(walked_budget.verify_bytes, MAX_VERIFY_TOTAL_BYTES);
+        assert_eq!(shown_budget.steps, MAX_EVAL_STEPS - 14);
+        assert_eq!(walked_budget.steps, MAX_EVAL_STEPS - 18);
+    }
+
+    #[test]
+    fn arrays_too_long_to_measure_claim_the_rest_of_the_file() {
+        // The verifier's `varw.toml` plus a field anchored at an absolute offset.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "VarWidth"
+id = "varw"
+endian = "little"
+[[fields]]
+name = "Magic"
+kind = "ascii"
+len = 4
+[[fields]]
+name = "Count"
+kind = "u8"
+[[fields]]
+name = "Recs"
+kind = "array"
+count_from = "Count"
+item_fields = [
+  { name = "Len", kind = "u8" },
+  { name = "Data", kind = "bytes", len_from = "Len" },
+]
+[[fields]]
+name = "Trailer"
+kind = "u32"
+[[fields]]
+name = "Head"
+kind = "u8"
+offset = 4
+"#,
+        )
+        .unwrap();
+        let src = SliceSource::from(b"VAR1\x02\x03abc\x02de\xEF\xBE\xAD\xDE".to_vec());
+        let parse = |measure_steps| {
+            let mut budget = EvalBudget {
+                measure_steps,
+                ..EvalBudget::default()
+            };
+            let roots = parse_top(
+                &src,
+                &spec,
+                &mut IdGen::new(1),
+                &ParseLimits::default(),
+                &mut budget,
+            );
+            let layout: Vec<_> = roots
+                .iter()
+                .map(|n| (n.name.clone(), n.offset, n.length))
+                .collect();
+            let recs = roots.iter().find(|n| n.name == "Recs").unwrap();
+            (layout, recs.summary.clone(), budget.measure_steps)
+        };
+        let layout = |fields: &[(&str, u64, u64)]| -> Vec<_> {
+            fields
+                .iter()
+                .map(|&(name, off, len)| (name.to_owned(), off, len))
+                .collect()
+        };
+
+        // Walking both records takes four field evaluations from the measure pool, so a pool of
+        // exactly four is enough.
+        let expected = [
+            ("Magic", 0, 4),
+            ("Count", 4, 1),
+            ("Recs", 5, 7),
+            ("Trailer", 12, 4),
+            ("Head", 4, 1),
+        ];
+        for (pool, left) in [(16, 12), (4, 0)] {
+            let (roots, summary, rest) = parse(pool);
+            assert_eq!(roots, layout(&expected), "pool {pool}");
+            assert_eq!(summary, "2 items");
+            assert_eq!(rest, left);
+        }
+
+        // Out of measure budget: the array claims the rest of the file, and says so, so the
+        // trailer is skipped instead of being decoded inside the records. Anchored fields still
+        // decode.
+        let expected = [
+            ("Magic", 0, 4),
+            ("Count", 4, 1),
+            ("Recs", 5, 11),
+            ("Head", 4, 1),
+        ];
+        for pool in [3, 0] {
+            let (roots, summary, rest) = parse(pool);
+            assert_eq!(roots, layout(&expected), "pool {pool}");
+            assert_eq!(summary, "2 items (extent unknown: measure budget)");
+            assert_eq!(rest, 0);
+        }
+    }
+
+    #[test]
+    fn arrays_whose_items_jump_backwards_claim_the_rest_of_the_file() {
+        // The reviewer's backoff.toml: each record ends by reading a header byte at offset 0.
+        let schema = |hdr: &str| {
+            SchemaSpec::from_toml(&format!(
+                r#"
+name = "BackOff"
+id = "backoff"
+endian = "little"
+[[fields]]
+name = "Count"
+kind = "u8"
+[[fields]]
+name = "Recs"
+kind = "array"
+count_from = "Count"
+item_fields = [
+  {{ name = "Len", kind = "u8" }},
+  {{ name = "Data", kind = "bytes", len_from = "Len" }},
+  {{ name = "Hdr", kind = "u8", {hdr} }},
+]
+[[fields]]
+name = "Trailer"
+kind = "u32"
+format = "hex"
+"#
+            ))
+            .unwrap()
+        };
+        let src = SliceSource::from(b"\x02\x02ab\x01c\xEF\xBE\xAD\xDE".to_vec());
+        let roots = |spec: &SchemaSpec| {
+            let doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), spec);
+            doc.roots
+                .iter()
+                .map(|n| (n.name.clone(), n.offset, n.length, n.summary.clone()))
+                .collect::<Vec<_>>()
+        };
+        let node =
+            |name: &str, off, len, summary: &str| (name.to_owned(), off, len, summary.to_owned());
+
+        // The first record ends back where it started: its fields cannot be walked one after the
+        // other, so the trailer is left out instead of being read from inside that record.
+        assert_eq!(
+            roots(&schema("offset = 0")),
+            [
+                node("Count", 0, 1, "2"),
+                node("Recs", 1, 9, "2 items (extent unknown)"),
+            ]
+        );
+        // Reading the header and coming back is fine: the records end where the trailer starts.
+        assert_eq!(
+            roots(&schema("offset = 0, restore_cursor = true")),
+            [
+                node("Count", 0, 1, "2"),
+                node("Recs", 1, 5, "2 items"),
+                node("Trailer", 6, 4, "0xDEADBEEF"),
+            ]
+        );
+        // So are records that take up no room at all.
+        let empty = SchemaSpec::from_toml(
+            r#"
+name = "Empty"
+id = "empty"
+[[fields]]
+name = "Zero"
+kind = "u8"
+[[fields]]
+name = "Recs"
+kind = "array"
+count = 3
+item_fields = [ { name = "Data", kind = "bytes", len_from = "Zero" } ]
+[[fields]]
+name = "Trailer"
+kind = "u8"
+"#,
+        )
+        .unwrap();
+        let src = SliceSource::from(b"\x00\x7F".to_vec());
+        let doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &empty);
+        let summary: Vec<_> = doc
+            .roots
+            .iter()
+            .map(|n| (n.name.as_str(), n.offset, n.length, n.summary.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Zero", 0, 1, "0"),
+                ("Recs", 1, 0, "3 items"),
+                ("Trailer", 1, 1, "127"),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_nodes_share_item_fields_and_variable_scope() {
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Share"
+id = "share"
+[[fields]]
+name = "Ver"
+kind = "u8"
+[[fields]]
+name = "Outer"
+kind = "array"
+count = 8
+item_fields = [
+  { name = "t", kind = "u8" },
+  { name = "inner", kind = "array", count_from = "Ver", item_fields = [ { name = "b", kind = "u8" } ] },
+]
+"#,
+        )
+        .unwrap();
+        let src = SliceSource::from(vec![2u8; 64]);
+        let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+
+        let outer = &doc.roots[1];
+        let Some(ExpandToken::SchemaArray {
+            item_fields, vars, ..
+        }) = &outer.expand_token
+        else {
+            panic!("Outer must be a lazy schema array");
+        };
+        assert!(Arc::ptr_eq(item_fields, &spec.fields[1].item_fields));
+        let outer_vars = vars.clone().expect("Ver is captured");
+        let outer_id = outer.id;
+        assert!(doc.expand_node(&src, outer_id));
+
+        let items = &doc.roots[1].children;
+        assert_eq!(items.len(), 8);
+        for item in items {
+            let inner = item.children.iter().find(|n| n.name == "inner").unwrap();
+            let Some(ExpandToken::SchemaArray {
+                count,
+                item_fields,
+                vars,
+                ..
+            }) = &inner.expand_token
+            else {
+                panic!("inner must be a lazy schema array");
+            };
+            // `count_from` resolved through the shared outer layer.
+            assert_eq!(*count, 2);
+            // No per-node copies: the layout and the enclosing variables are shared.
+            assert!(Arc::ptr_eq(
+                item_fields,
+                &spec.fields[1].item_fields[1].item_fields
+            ));
+            let layer = vars.as_ref().unwrap();
+            assert_eq!(layer.vars.len(), 1);
+            assert!(Arc::ptr_eq(layer.parent.as_ref().unwrap(), &outer_vars));
+        }
+    }
+
+    #[test]
+    fn var_scope_snapshots_are_immutable_and_chains_stay_logarithmic() {
+        let get = |scope: &VarScope, name: &str| scope.get(&VarKey::new(name));
+        let mut outer = VarScope::default();
+        outer.insert(&VarKey::new("base"), 7);
+        let origin = outer.snapshot();
+
+        let mut scope = VarScope::new(origin.clone());
+        let mut snaps = Vec::new();
+        for i in 0..300i128 {
+            scope.insert(&VarKey::new("a"), i);
+            scope.insert(&VarKey::new(&format!("v{i}")), i);
+            snaps.push(scope.snapshot());
+        }
+        scope.insert(&VarKey::new("a"), 999);
+        assert_eq!(get(&scope, "a"), Some(999));
+        assert_eq!(get(&scope, "base"), Some(7));
+
+        for (i, snap) in snaps.iter().enumerate() {
+            let view = VarScope::new(snap.clone());
+            assert_eq!(get(&view, "a"), Some(i as i128));
+            assert_eq!(get(&view, "v0"), Some(0));
+            assert_eq!(get(&view, &format!("v{i}")), Some(i as i128));
+            assert_eq!(get(&view, &format!("v{}", i + 1)), None);
+            assert_eq!(get(&view, "base"), Some(7));
+            // Merging never reaches past the shared origin, and each of the scope's own layers
+            // holds less than half as many variables as the one below it, so the chain is
+            // logarithmic: at most 9 own layers for these at most 301 variables.
+            let chain: Vec<&VarLayer> =
+                std::iter::successors(snap.as_deref(), |l| l.parent.as_deref()).collect();
+            let at_origin = chain
+                .iter()
+                .position(|l| std::ptr::eq(*l, &**origin.as_ref().unwrap()))
+                .expect("the origin stays in the chain");
+            assert_eq!(at_origin, chain.len() - 1);
+            for pair in chain[..at_origin].windows(2) {
+                assert!(pair[0].vars.len() * 2 <= pair[1].vars.len());
+            }
+            assert!(at_origin <= 9, "{at_origin} own layers");
+        }
+    }
+
+    #[test]
+    fn variable_lookups_in_nested_scopes_probe_few_layers() {
+        // The reviewer's click3 layout, scaled down. Three nested scopes each set 31 variables,
+        // each followed by an array, so each scope freezes a layer per variable. The innermost
+        // array's items read a variable that is never set, so each of those lookups probes every
+        // layer down the chain.
+        let pairs = |level: usize| -> Vec<String> {
+            (0..31)
+                .flat_map(|i| {
+                    [
+                        format!("{{ name = \"L{level}_v{i}\", kind = \"u8\" }}"),
+                        format!(
+                            "{{ name = \"L{level}_a{i}\", kind = \"array\", count = 1, item_fields = [ {{ name = \"x\", kind = \"u8\", restore_cursor = true }} ] }}"
+                        ),
+                    ]
+                })
+                .collect()
+        };
+        let unset = "z".repeat(256);
+        let dead: Vec<String> = (0..7)
+            .map(|i| format!("{{ name = \"d{i}\", kind = \"u8\", offset_from = \"{unset}\" }}"))
+            .collect();
+        let mut level2 = pairs(2);
+        level2.push(format!(
+            "{{ name = \"M\", kind = \"array\", count = 100, item_fields = [ {{ name = \"k\", kind = \"u8\" }}, {} ] }}",
+            dead.join(", ")
+        ));
+        let mut level1 = pairs(1);
+        level1.push(format!(
+            "{{ name = \"Q1\", kind = \"array\", count = 1, item_fields = [ {} ] }}",
+            level2.join(", ")
+        ));
+        let mut level0 = pairs(0);
+        level0.push(format!(
+            "{{ name = \"Q0\", kind = \"array\", count = 1, item_fields = [ {} ] }}",
+            level1.join(", ")
+        ));
+        let spec = SchemaSpec::from_toml(&format!(
+            "name = \"Chain\"\nid = \"chain\"\nfields = [\n{}\n]\n",
+            level0.join(",\n")
+        ))
+        .unwrap();
+        let src = SliceSource::from(vec![1u8; 4096]);
+
+        VAR_LOOKUPS.with(|n| n.set(0));
+        LAYER_PROBES.with(|n| n.set(0));
+        // Open, then click down to M as the GUI would.
+        let mut doc = ParsedDocument::parse_with_schema(&src, ParseLimits::default(), &spec);
+        for path in ["Q0", "Q0/*/Q1", "Q0/*/Q1/*/M"] {
+            let id = nodes_at(&doc.roots, path)[0].id;
+            assert!(doc.expand_node(&src, id), "{path}");
+        }
+        let lookups = VAR_LOOKUPS.with(std::cell::Cell::get);
+        let probes = LAYER_PROBES.with(std::cell::Cell::get);
+        // M's 700 unset lookups run when opening (measuring Q0), on each click above M
+        // (measuring the arrays the expanded item declares) and when showing M.
+        assert!(lookups >= 4 * 700, "{lookups} lookups");
+        // Each scope keeps at most log2(31) + 1 = 5 own layers (31 variables merge into layers
+        // of 16, 8, 4, 2 and 1), so no lookup probes more than 15. With a frozen layer per
+        // variable it was 93.
+        assert!(
+            probes <= 15 * lookups,
+            "{probes} layer probes for {lookups} lookups"
+        );
+
+        // M's items still show `k` and skip the fields placed by the unset variable.
+        let m = nodes_at(&doc.roots, "Q0/*/Q1/*/M")[0];
+        assert_eq!(m.summary, "100 items");
+        assert_eq!(m.children.len(), 100);
+        assert!(m.children.iter().all(|item| item.children.len() == 1));
     }
 }

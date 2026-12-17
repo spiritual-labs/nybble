@@ -1978,7 +1978,7 @@ id = "  self-id  "
 [[fields]]
 name = "as"
 kind = "u32"
-verify = { algo = "crc32", start = 0, len = 4 }
+verify = { algo = "crc32", start = 4, len = 4 }
 "#,
     )
     .unwrap();

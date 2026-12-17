@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -243,7 +242,7 @@ pub(crate) enum ExpandToken {
         count: u64,
         default_endian: SchemaEndian,
         item_fields: Arc<[FieldSpec]>,
-        vars: Arc<HashMap<String, i128>>,
+        vars: Option<Arc<schema::VarLayer>>,
     },
 }
 
@@ -479,7 +478,13 @@ impl ParsedDocument {
         schema: &SchemaSpec,
     ) -> Self {
         let mut ids = IdGen::new(1);
-        let roots = schema::parse_top(source, schema, &mut ids, &limits);
+        let roots = schema::parse_top(
+            source,
+            schema,
+            &mut ids,
+            &limits,
+            &mut schema::EvalBudget::default(),
+        );
         Self {
             format: FormatKind::Custom,
             format_label: schema.name.clone(),
@@ -494,19 +499,46 @@ impl ParsedDocument {
     /// Returns `true` if new children were loaded, or `false` if already loaded,
     /// not found, or depth-capped.
     pub fn expand_node(&mut self, source: &dyn ByteSource, node_id: u64) -> bool {
+        self.expand_node_with_budget(source, node_id, &mut schema::EvalBudget::default())
+    }
+
+    fn expand_node_with_budget(
+        &mut self,
+        source: &dyn ByteSource,
+        node_id: u64,
+        budget: &mut schema::EvalBudget,
+    ) -> bool {
         let mut ids = IdGen::new(self.next_id);
         let limits = self.limits;
-        let expanded = expand_in_slice(&mut self.roots, source, node_id, &mut ids, &limits);
+        let expanded = expand_in_slice(&mut self.roots, source, node_id, &mut ids, &limits, budget);
         self.next_id = ids.current();
         expanded
     }
 
     /// Expands all expandable nodes shallower than `max_depth` (up to `max_total_nodes`).
+    ///
+    /// Schema `verify` checksums and variable-width array measuring draw on one budget for the
+    /// whole call, so expanding many arrays costs no more of either than expanding one.
     pub fn expand_to_depth(
         &mut self,
         source: &dyn ByteSource,
         max_depth: usize,
         max_total_nodes: usize,
+    ) {
+        self.expand_to_depth_with_budget(
+            source,
+            max_depth,
+            max_total_nodes,
+            &mut schema::EvalBudget::default(),
+        );
+    }
+
+    pub(crate) fn expand_to_depth_with_budget(
+        &mut self,
+        source: &dyn ByteSource,
+        max_depth: usize,
+        max_total_nodes: usize,
+        budget: &mut schema::EvalBudget,
     ) {
         if max_depth == 0 {
             return;
@@ -517,7 +549,9 @@ impl ParsedDocument {
             if depth >= max_depth || self.total_loaded_nodes() >= max_total_nodes {
                 continue;
             }
-            let _ = self.expand_node(source, id);
+            // Each expansion displays as much as it would on its own; only the pools are shared.
+            budget.refill_steps();
+            let _ = self.expand_node_with_budget(source, id, budget);
             if let Some(node) = self.find_node(id) {
                 let next_ids: Vec<(u64, usize)> =
                     node.children.iter().map(|c| (c.id, c.depth)).collect();
@@ -655,6 +689,7 @@ fn expand_in_slice(
     node_id: u64,
     ids: &mut IdGen,
     limits: &ParseLimits,
+    budget: &mut schema::EvalBudget,
 ) -> bool {
     for node in nodes {
         if node.id == node_id {
@@ -942,8 +977,9 @@ fn expand_in_slice(
                     count,
                     default_endian,
                     &item_fields,
-                    &vars,
+                    vars.as_ref(),
                     child_depth,
+                    budget,
                 ),
             };
             node.children = children;
@@ -951,7 +987,7 @@ fn expand_in_slice(
             node.children_loaded = true;
             return true;
         }
-        if expand_in_slice(&mut node.children, source, node_id, ids, limits) {
+        if expand_in_slice(&mut node.children, source, node_id, ids, limits, budget) {
             return true;
         }
     }
