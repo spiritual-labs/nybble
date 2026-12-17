@@ -124,12 +124,12 @@ A schema is one UTF-8 TOML file of at most 8 MiB, usually named after its `id`, 
 
 | Key | Type | Default | Meaning |
 | :--- | :--- | :--- | :--- |
-| `name` | string | required | Name shown as the format, for example `Format: Sprite Pack (custom)`. Surrounding whitespace is removed, and it must not be empty. |
-| `id` | string | required | Stable identifier. Surrounding whitespace is removed, and it must not be empty. A schema loaded later with the same `id` replaces the earlier one, and a schema of yours with the `id` of a built-in schema replaces the built-in schema. The GUI also names installed files after it. |
+| `name` | string | required | Name shown as the format, for example `Format: Sprite Pack (custom)`. Surrounding whitespace is removed, and what is left must not be empty or longer than 1,024 bytes. |
+| `id` | string | required | Stable identifier. Surrounding whitespace is removed, and what is left must not be empty or longer than 256 bytes. A schema loaded later with the same `id` replaces the earlier one, and a schema of yours with the `id` of a built-in schema replaces the built-in schema. The GUI also names installed files after it. |
 | `endian` | `"little"` or `"big"` | `"little"` | Byte order of multi-byte numbers. Fields and containers can override it, see [Endianness](#endianness). |
 | `magic` | table | none | One [magic rule](#magic-rules): `{ offset, hex }`. |
 | `magics` | array of tables | `[]` | More magic rules, written as `[[magics]]`. `magic` and `magics` can be combined, and all rules must match. |
-| `extensions` | array of strings | `[]` | File extensions for [detection](#extensions), for example `["sav", "sav0"]`. |
+| `extensions` | array of strings | `[]` | At most 32 file extensions for [detection](#extensions), for example `["sav", "sav0"]`. |
 | `override_builtin` | boolean | `false` | Try this schema before Nybble's built-in parsers, see [Overriding a built-in parser](#overriding-a-built-in-parser). |
 | `fields` | array of tables | `[]` | The fields, written as `[[fields]]`. Reading starts at offset 0. |
 
@@ -146,7 +146,7 @@ A magic rule is a byte pattern that must appear at a fixed offset:
 | Key | Type | Default | Meaning |
 | :--- | :--- | :--- | :--- |
 | `offset` | integer | `0` | Absolute file offset of the first byte. |
-| `hex` | string | required | The bytes, written in hex. At most 256 bytes. |
+| `hex` | string | required | The bytes, written in hex. At most 256 bytes, in a text of at most 2,048 bytes. |
 
 Write each byte as two hex digits. Spaces, commas, semicolons, braces and square brackets between bytes are ignored, and each group may start with `0x` or `0X`; a single digit after `0x` is a whole byte (`0x5` is `05`). These all mean the same four bytes:
 
@@ -191,9 +191,9 @@ color = "signature"
 
 ### Extensions
 
-`extensions` lists file extensions without the dot. Each entry is trimmed, a leading dot is removed, and it is stored in lower case, so `".SAV0"` becomes `sav0`. An entry must not be empty or contain whitespace, control characters, `/` or `\`.
+`extensions` lists up to 32 file extensions without the dot. Each entry is trimmed, leading dots are removed, and its ASCII letters are stored in lower case, so `".SAV0"` becomes `sav0`. What is left must not be empty, be longer than 255 bytes, or contain whitespace, control characters, `/` or `\`.
 
-Only the last extension of a file name is compared, ignoring case: `slot1.SAV0` and `backup.tar.sav` match, `slot1.sav.bak` does not. Data read from standard input (`nybble inspect -`) has no extension.
+Only the last extension of a file name is compared, ignoring the case of ASCII letters: `slot1.SAV0` and `backup.tar.sav` match, `slot1.sav.bak` does not. Data read from standard input (`nybble inspect -`) has no extension.
 
 ```toml
 # save-slot.toml
@@ -229,13 +229,13 @@ When a file is opened in the GUI, or `nybble inspect` runs without `--schema FIL
 3. All other schemas.
 4. Nothing matched: the file is shown without structure (`Format: Raw (unknown)`).
 
-Within steps 1 and 3, your schemas are tried before the built-in schemas. Within each of these two groups, schemas with magic rules come before schemas that only have `extensions`, and otherwise the load order applies. So even an extension-only schema of yours wins over a built-in schema whose magic matches. Your schemas are, in load order:
+In steps 1 and 3, every schema of yours is tried before any built-in schema. Among your schemas, those with magic rules come before those that only have `extensions`, and otherwise the load order applies; the same goes for the built-in schemas. So even an extension-only schema of yours wins over a built-in schema whose magic matches. Your schemas are, in load order:
 
 - in the GUI: the `schemas/` folder of your config directory, then the folder or file passed with `nybble --schema`, then the files opened with **Tools > Load Custom Schema (.toml)...**;
 - for `nybble inspect`, and `nybble diff --attribute-sections`, without `--schema`: the `schemas/` folder of your config directory;
 - for these commands with `--schema DIR`: the files in `DIR`. Your `schemas/` folder is not read.
 
-From a folder, Nybble loads the files whose extension is `.toml` in any letter case, in file-name order (byte order, so `B.toml` comes before `a.toml`); subfolders are not read. A schema whose `id` is already loaded replaces the earlier schema at the earlier schema's position. A built-in schema whose `id` you already loaded is not added at all, so your schema replaces it.
+From a folder, Nybble loads the files whose extension is `.toml` in any letter case, in file-name order (byte order, so `B.toml` comes before `a.toml`), and reads at most 16 MiB of them in all (see [Limits](#limits)); subfolders are not read. A schema whose `id` is already loaded replaces the earlier schema at the earlier schema's position. A built-in schema whose `id` you already loaded is not added at all, so your schema replaces it.
 
 For example, a schema of yours for `.ico` files, without magic rules, takes files named `*.ico` away from the built-in ICO schema, which still parses the same bytes under another name:
 
@@ -364,7 +364,7 @@ Every entry of `fields` is a table with at least a `name` and a `kind`. In TOML,
 | `bits` | `u8`, `u16`, `u32`, `u64` | array of tables | `[]` | Named bit ranges, see [Bitfields](#bitfields). |
 | `verify` | `u32` | table | none | Checksum check, see [Checksums](#checksums-verify). |
 
-A key that does not apply to a field's kind is ignored, for example `len` on a `u32` or `trim_end` without `len_to_eof`.
+A key that does not apply to a field's kind is ignored, for example `len` on a `u32` or `trim_end` without `len_to_eof`. The exceptions are `bits` and `verify`, which are rejected on other kinds, and `enum_values`, whose keys and labels are [checked](#validation-and-error-messages) on every kind. The [length limit](#limits) of the variable names in references also applies on every kind. The values of keys that do not apply must still have the right type, and fields listed under them must still have a `name` and a `kind`.
 
 ### Kinds
 
@@ -606,7 +606,7 @@ The array node covers all of its items, and the cursor continues after the last 
 - If the size of an item is known from the schema alone (numbers, `bytes`/`ascii`/`utf8` with a fixed `len`, and structs or arrays with a fixed `count` made of such fields; a field with `restore_cursor` adds nothing to it), the array covers `count` times the item size, cut short at the end of the file.
 - Otherwise, for example when items contain `cstring`, `len_from`, `len_to_eof`, a `switch`, an array with `count_from`, or a field with `offset` or `offset_from`, Nybble measures the array by reading through its items before showing it.
 
-If the items cannot be measured, the array covers the rest of the file, and its summary ends in `(extent unknown: measure budget)` when the measuring budget ran out (see [Limits](#limits)), or in `(extent unknown)` when a field inside the items jumps backwards with `offset` or `offset_from`, the items are nested too deeply, or an array inside the items has an unknown extent itself. None of these counts inside a field with `restore_cursor` (the jumping field itself, or a struct, switch or array around it in the item), because such a field cannot move the end of the item. Fields after an array of unknown extent are skipped, unless they set their own `offset` or `offset_from`.
+If the items cannot be measured, the array covers the rest of the file, and its summary ends in `(extent unknown: measure budget)` when the measuring budget ran out (see [Limits](#limits)), or in `(extent unknown)` when a field inside the items jumps backwards with `offset` or `offset_from`, the items are nested too deeply, or an array inside the items has an unknown extent itself. These three causes do not count inside a field with `restore_cursor` (the jumping field itself, or a struct, switch or array around it in the item), because such a field cannot move the end of the item. Measuring skips arrays with `restore_cursor` in the items, but it reads the fields of a struct or switch with `restore_cursor`, and they take from the measuring budget like any other. Fields after an array of unknown extent are skipped, unless they set their own `offset` or `offset_from`, or `restore_cursor` on the array, or on a struct or switch around it, puts the cursor back.
 
 ```toml
 # records-demo.toml
@@ -801,7 +801,7 @@ Nodes: 4
 | `width` | integer, 0-255 | required | Number of bits, at least 1. `offset + width` must not exceed the field's size in bits. |
 | `enum_values` | table | `{}` | Labels, as for [Enums](#enums). |
 
-The bits are counted in the field's value after its bytes have been put in order, so the same `bits` work for both byte orders. Each range becomes a child node named `Name [bit]` or `Name [high:low]` that covers the bytes of the whole field and shows its value in decimal. Bitfields do not create variables, and overlapping ranges are allowed.
+The bits are counted in the field's value after its bytes have been put in order, so the same `bits` work for both byte orders. Each range becomes a child node named `Name [bit]` or `Name [high:low]` that covers the bytes of the whole field and shows its value in decimal. Bitfields do not create variables, and overlapping ranges are allowed. One parse or array expansion builds at most 16,384 bitfield nodes: a field whose bitfields do not all fit in what is left is shown without them, and its value is followed by `(bitfields not shown: budget)`.
 
 ```toml
 # bits-demo.toml
@@ -867,7 +867,7 @@ A `u32` field can hold a checksum of a range of the file. Nybble computes the ch
 | `len` | integer | up to the checksum | Number of checked bytes. Without `len` and `len_from`, the range ends where the checksum field starts. |
 | `len_from` | string | none | The length from a variable. Cannot be combined with `len`. |
 
-Offsets are absolute file offsets. A range must not include the checksum field itself, because changing the checksum would change what it covers: a schema whose range is fixed and covers its own field is rejected, and when the overlap depends on the data, the field shows `[UNVERIFIED: range covers field]`.
+Offsets are absolute file offsets. A range must not include the checksum field itself, because changing the checksum would change what it covers: a schema whose range is fixed and covers its own field is rejected, and when the overlap depends on the data, the field shows `[UNVERIFIED: range covers field]`. For the same reason, checksums must not depend on each other in a loop: a checksum field is left unverified when it shares bytes with another checksum field checked before it, or when its range covers a checked checksum field whose range covers it in turn, directly or through further checksum fields. Nested checksums, such as a checksum over records that carry their own, are checked as usual.
 
 The result is added to the value:
 
@@ -877,7 +877,9 @@ The result is added to the value:
 | `[MISMATCH expected 0x0A1F01FF]` | The stored value is wrong; the correct value is shown. |
 | `[UNVERIFIED]` | The range could not be checked: a variable is not defined or is negative, the range ends past the end of the file, it is longer than 16 MiB, or it starts after the checksum field and has no length. |
 | `[UNVERIFIED: range covers field]` | The range includes the checksum field itself. |
-| `[UNVERIFIED: budget]` | The checksums of this parse already read 64 MiB (see [Limits](#limits)). |
+| `[UNVERIFIED: range covers checksum field]` | The range covers a checksum field checked before this one whose range covers this field, directly or through further checksum fields. |
+| `[UNVERIFIED: overlaps checksum field]` | The field shares bytes with a checksum field checked before it that is not the same check (another position, range, algorithm or byte order). |
+| `[UNVERIFIED: budget]` | Checking the range would take the checksums of this parse or expansion past 64 MiB of data, or the search for checksums that depend on each other reached its limit (see [Limits](#limits)). |
 
 For a mismatch, the GUI tree shows a **Fix** button that writes the expected value in the field's byte order, and **Tools > Check / Repair Integrity...** and the Pre-Save Integrity Repair Checklist list the field as `Schema: path/to/field`, including checksum fields inside arrays. Neither is offered for read-only files.
 
@@ -958,14 +960,14 @@ The top-level `endian` (default `"little"`) applies to every field. An `endian` 
 - that `name`, `id`, and every field and bitfield name are not empty;
 - the magic patterns and extensions;
 - that fields are nested at most 8 levels deep;
-- the lengths of names, variable references, enum and case keys, and enum labels, and the number of bitfields per field (see [Limits](#limits));
+- the lengths of the schema's `name` and `id`, magic `hex` texts, extensions, field and bitfield names, variable references, enum and case keys, and enum labels, and the number of extensions and of bitfields per field (see [Limits](#limits));
 - that `bytes`, `ascii` and `utf8` have a length, arrays have a count and item fields, and switches have `switch_on`;
 - that enum keys and case keys are integers;
 - that bitfields are only used on unsigned integers and fit in them;
 - that `verify` is only used on `u32` fields, does not combine `start` with `start_from` or `len` with `len_from`, and does not cover its own field where the range and the field's position are fixed;
 - the file size (8 MiB) and that the file is UTF-8.
 
-Errors start with `schema TOML parse error:` (followed by the line, the column, the offending text and the problem), `invalid schema:`, or `schema I/O error:`. For example:
+Errors start with `schema TOML parse error:` (followed by the line, the column, the offending text and the problem; of a line longer than 200 characters, only the 200 around the error are quoted), `invalid schema:`, or `schema I/O error:`. For example:
 
 ```toml
 # broken.toml
@@ -989,17 +991,21 @@ ERR broken.toml: schema TOML parse error: TOML parse error at line 8, column 42
 
 The command-line tools indent the continuation lines of a message that spans several lines, so that they cannot be mistaken for further results.
 
-The problems after the TOML syntax and types are checked one at a time, so after fixing one, run the check again. Messages of the `invalid schema:` kind (`X` stands for a field name, `K` for a key, and `N` for the first 32 characters of a value that is too long, followed by `...`):
+The problems after the TOML syntax and types are checked one at a time, so after fixing one, run the check again. Messages of the `invalid schema:` kind (`X` stands for a field name, `B` for a bitfield name and `K` for a key; a magic `hex` text `H`, an extension `E` and a value `N` that is too long are quoted up to their first 32 characters, followed by `...` when longer):
 
 | Message | Fix |
 | :--- | :--- |
 | ``schema `name` must be non-empty`` / ``schema `id` must be non-empty`` | Give the schema a `name` and an `id`. |
+| ``schema `name` 'N' is longer than 1024 bytes`` / ``schema `id` 'N' is longer than 256 bytes`` | Shorten the name or the id. |
 | `invalid magic hex 'H': invalid hex pattern: unexpected character 'Z'` | Use only hex digits and the separators listed under [Magic rules](#magic-rules); there are no wildcards. |
 | `invalid magic hex 'H': invalid hex pattern: odd number of hex nibbles` | Write every byte as two digits. |
 | `invalid magic hex '': invalid hex pattern: pattern must contain at least one byte` | Give the pattern at least one byte. |
 | `invalid magic hex 'H': invalid hex pattern: incomplete '0x' hex token` | Follow every `0x` with a digit. |
 | `magic pattern exceeds 256 bytes` | Shorten the pattern, or split it into several `[[magics]]`. |
-| `invalid schema extension 'E'` | Remove whitespace, `/` and `\` from the extension. |
+| ``magic `hex` 'N' is longer than 2048 bytes`` | Write the pattern with fewer spaces and separators, or split it into several `[[magics]]`. |
+| `invalid schema extension 'E'` | Remove whitespace, control characters, `/` and `\` from the extension, and do not leave it empty. |
+| `schema declares 33 extensions (at most 32)` | List at most 32 extensions. |
+| `schema extension 'N' is longer than 255 bytes` | Shorten the extension. |
 | ``field `name` must be non-empty`` | Name every field. |
 | `field name 'N' is longer than 256 bytes` | Shorten the field name. |
 | `` field 'X' `len_from` 'N' is longer than 256 bytes `` | Shorten the variable name. The same message exists for the other references (`offset_from`, `count_from`, `switch_on`, `verify.start_from`, `verify.len_from`), and with `bitfield name`, `enum key` or `case key` in place of `` `len_from` ``. |
@@ -1016,11 +1022,13 @@ The problems after the TOML syntax and types are checked one at a time, so after
 | `` bitfield in 'X' must have a non-empty `name` `` | Name every bit range. |
 | `bitfield 'B' in 'X' exceeds 16-bit bounds (offset=14, width=4)` | Keep `offset + width` within the field's size, and `width` at least 1. |
 | `bitfield 'B' in 'X' has non-integer enum key 'K'` | Use decimal or `0x` hex keys. |
+| `bitfield 'B' in 'X' enum key 'N' is longer than 256 bytes` / `bitfield 'B' in 'X' enum label 'N' is longer than 1024 bytes` | Shorten the key or the label. |
 | `` field 'X' cannot define `verify` (supported on u32 checksum fields only) `` | Use `verify` on `u32` fields only. |
 | `` field 'X' `verify` cannot specify both `start` and `start_from` `` | Keep one of the two. The same message exists for `len` and `len_from`. |
 | `` field 'X' `verify.start_from` must be non-empty `` | Name the variable, or remove the key. The same message exists for `verify.len_from`. |
 | `` field 'X' `verify` range 0..12 covers the checksum field itself (offset 8) `` | Make the range end before the field, or start after it. |
 | `schema file exceeds the 8 MiB size limit` | Split the schema. |
+| `schema files in one directory exceed the 16 MiB total size limit` | Keep the `.toml` files of one folder under 16 MiB in total (see [Limits](#limits)). |
 
 Other messages come from the TOML parser, for example `` missing field `kind` ``, `` unknown variant `le`, expected `little` or `big` ``, ``invalid type: string "4", expected u64`` (a number written in quotes), or ``invalid value: integer `-1`, expected u64`` (offsets, lengths and counts cannot be negative). A file that is not UTF-8 gives `schema I/O error: stream did not contain valid UTF-8`.
 
@@ -1031,7 +1039,8 @@ Validation does not catch:
 - references to variables that do not exist or are only set later, which make the field skip at parse time;
 - a `len_from` or `count_from` that names a float, string or bitfield, which never sets a variable;
 - duplicate field names, two case or enum keys with the same value, or overlapping bitfields;
-- two files with the same `id`, except when you validate a whole folder.
+- two files with the same `id`, except when you validate a whole folder;
+- a folder whose files are over the 16 MiB total of a folder load, because `validate-schema` checks each file on its own.
 
 Always check a schema against real files with `nybble inspect`.
 
@@ -1042,22 +1051,27 @@ Nybble opens untrusted files, so schemas run within fixed limits. Some limits ar
 | Limit | Value | When it is reached |
 | :--- | :--- | :--- |
 | Schema file size | 8 MiB | The schema is rejected. |
+| Schema files in one folder | 16 MiB read in total, invalid files included | A file that would take the total past it is not read: `nybble inspect` and `nybble diff` with `--schema DIR` fail, and other folder loads skip the file (the GUI reports it as a load error). |
+| Schema name and id | 1,024 bytes for `name` and 256 bytes for `id`, after trimming | The schema is rejected. |
 | Field nesting | 8 levels (top-level fields are level 1) | The schema is rejected. |
-| Magic pattern | 256 bytes per rule | The schema is rejected. |
+| Magic pattern | 256 bytes per rule, written in at most 2,048 bytes of `hex` text | The schema is rejected. |
+| Extensions | 32 per schema, each at most 255 bytes without its leading dots | The schema is rejected. |
 | Names and references | 256 bytes for field and bitfield names, the variable names in `offset_from`, `len_from`, `count_from`, `switch_on`, `verify.start_from` and `verify.len_from`, and enum and case keys | The schema is rejected. |
 | Enum labels | 1,024 bytes | The schema is rejected. |
 | Bitfields | 64 per field | The schema is rejected. |
 | Field reads | 4,096 per parse or array expansion, counting every field tried, including skipped ones | Later fields are not shown. |
+| Bitfield nodes | 16,384 per parse or array expansion | Fields whose bitfields do not all fit are shown without them, marked `(bitfields not shown: budget)`. |
 | Fields per level, items per expansion | 1,024 | Later fields or items are not shown. |
 | Tree depth | 9 levels (top-level fields are level 1); every struct, switch, array and array item adds one | Deeper fields are not shown, even when the schema is valid. Arrays nested in arrays are the usual cause, because each array adds two levels: one for its items and one for their fields. |
-| Array measuring | 16,384 field reads per parse or array expansion, shared by all arrays measured in it | The array is marked `(extent unknown: measure budget)`, see [Arrays](#arrays). |
+| Array measuring | 16,384 field reads per parse or array expansion, shared by all arrays measured in it, and another 16,384 for arrays that put the cursor back (`restore_cursor` on the array, or on a struct or switch around it); an array inside the items of an array that is being measured uses that array's budget | The array is marked `(extent unknown: measure budget)`, see [Arrays](#arrays). |
 | One checksum range | 16 MiB | The field shows `[UNVERIFIED]`. |
-| All checksums | 64 MiB of checked data per parse or array expansion | Further checksums show `[UNVERIFIED: budget]`. |
+| All checksums | 64 MiB of checked data per parse or array expansion | A checksum whose range does not fit in what is left shows `[UNVERIFIED: budget]`. |
+| Checksum loop search | 1,048,576 looks at checked checksum fields per parse or array expansion, to find [checksums that depend on each other](#checksums-verify) | Later checksums that need another look show `[UNVERIFIED: budget]`. |
 | `cstring` | `max_len` up to 4,096 bytes | The string ends at `max_len`. |
 | Text preview | `max_len` up to 1,024 bytes | The rest of the text is not shown. |
 | `nybble inspect --depth` | at most 8; at most 8,192 nodes in total | Deeper arrays stay collapsed, and expanding stops at 8,192 nodes. |
 
-`nybble inspect --depth` shares its checksum and measuring budgets across all of its expansions, and so does the integrity check across the arrays it expands. In the GUI, every expansion starts with fresh budgets.
+`nybble inspect --depth` shares its checksum and measuring budgets across all of its expansions. The integrity check shares them between its parse and all the arrays it expands, and checks at most 4,096 nodes, with at most 65,536 field reads in arrays. Each expansion still gets its own field reads and bitfield nodes. In the GUI tree, every expansion starts with fresh budgets, so checksums that depend on each other are only found within one parse or expansion there.
 
 ## Testing a schema
 
@@ -1066,7 +1080,8 @@ Nybble opens untrusted files, so schemas run within fixed limits. Some limits ar
 `nybble validate-schema PATH` (also `nybble --validate-schema PATH`) checks one file, or every `.toml` file in a folder, without opening any data:
 
 - For a file, it prints `OK path: Name (id=…, N magic(s), M root field(s))`, or `ERR path: message` on standard error, and exits with status 1 on errors.
-- For a folder, it prints an `OK` or `ERR` line per file (in file-name order) and `Validated N schema(s) successfully`, or ends with `K of N schema(s) failed validation` on standard error and status 1. It also reports two files with the same `id`.
+- For a folder, it prints an `OK` or `ERR` line per file (in file-name order) and `Validated N schema(s) successfully`, or ends with `K of N schema(s) failed validation` on standard error and status 1. It also reports two files with the same `id`, but it checks each file on its own, so it does not apply the 16 MiB total of a folder load (see [Limits](#limits)).
+- A path that does not exist gives `schema path does not exist: PATH`, and a folder without `.toml` files gives `no .toml schemas found in DIR`, both on standard error with status 1.
 
 ```console
 $ mkdir -p check
@@ -1086,8 +1101,8 @@ Validation does not read the data, so test the schema on sample files as well.
 `nybble inspect FILE` prints the file's structure:
 
 - `--schema my.toml` applies one schema to the whole file, without detection. A schema that does not load is an error (`failed to load schema my.toml: …`).
-- `--schema DIR` detects the format with the schemas in `DIR` and the built-in schemas and parsers, which tests your detection rules. Any invalid file in `DIR` is an error (`failed to load schema dir DIR: …`); `validate-schema DIR` tells you which file it is.
-- Without `--schema`, the schemas in your config directory are used, and invalid files there are skipped without a message.
+- `--schema DIR` detects the format with the schemas in `DIR` and the built-in schemas and parsers, which tests your detection rules. Any invalid file in `DIR` is an error (`failed to load schema dir DIR: …`), and so are files of more than 16 MiB in all; `validate-schema DIR` tells you which file is invalid, but does not check the total.
+- Without `--schema`, the schemas in your config directory are used. Invalid files there, and files past the 16 MiB total, are skipped, with a `warning: user schema not loaded: ...` line on standard error for each.
 - `--depth N` expands arrays that are less than `N` levels deep in the tree (default 2, at most 8; 0 expands none). An array inside an array item is 2 levels deeper than its parent array, so `Rows` → `Item #0` → `Cells` needs `--depth 3` to show the cells.
 - `--json` prints the tree as JSON. Its `schema` object names the schema that was used (`id`, and `source`: `--schema`, `user` or `built-in`), including one given with `--schema FILE`, and is `null` when none was.
 - `--export c` or `--export rust` prints the schema as a packed C or Rust struct declaration, and `--export csv` prints the parsed tree as CSV.
@@ -1104,7 +1119,7 @@ Point `NYBBLE_CONFIG_DIR` at another directory to test with a clean configuratio
 The **Tools** menu (and the command palette) has these schema commands:
 
 - **Manage User Schemas (Auto-Detect)...** opens the Schema Manager (also the **Schemas...** button of the Structure panel). It lists the schemas in your `schemas/` folder with their detection rules (for example `magic @0x0 (4B)`, `.sav, .sav0`, `manual only` or `override`) and any load errors, with **Apply** and **Remove** buttons, and has **Install .toml...**, **Import .ksy...**, **Reload**, **Open Folder** and **Copy Path** buttons.
-- **Install Schema for Auto-Detect (.toml)...** validates a schema and copies it to the `schemas/` folder as `<id>.toml`, replacing a file with that name.
+- **Install Schema for Auto-Detect (.toml)...** validates a schema and copies it to the `schemas/` folder in a file named after its `id`: ASCII letters and digits are kept, a run of other characters between two of them becomes one `-` if it holds `_`, `.`, `-` or whitespace and is left out otherwise, and other characters at the start and end are left out (`sprite_pack` becomes `sprite-pack.toml`, and an `id` with no ASCII letter or digit gives `custom-schema.toml`). The file replaces one with that name, which may hold another schema whose `id` gives the same name. When a file that loads after it holds a schema with the same `id`, that schema stays in effect, and the status message names its file; this also applies to **Import Kaitai Schema** and **Create Starter Schema**.
 - **Import Kaitai Schema (.ksy)...** converts a `.ksy` file and saves the result in the `schemas/` folder under a new name.
 - **Create Starter Schema from Current File** writes a starter schema to the `schemas/` folder. It uses the selected bytes (1 to 16) or the first 4 bytes as the magic, the file's extension, and the current byte order, and sets `override_builtin` when a built-in parser recognizes the file. Because it has both a magic and an extension, it only matches files that have both; remove one of them if that is too narrow.
 - **Load Custom Schema (.toml)...** applies a schema file to the current tab without installing it.
@@ -1168,13 +1183,13 @@ OK sprite_pack.toml: Sprite Pack (id=sprite_pack, 1 magic(s), 6 root field(s))
 
 | Kaitai Struct | Nybble schema |
 | :--- | :--- |
-| `meta/id`, `meta/title` | `id` (lower case, other characters replaced by `_`), `name` |
+| `meta/id`, `meta/title` | `id` (lower case, other characters replaced by `_`) and `name` (made from the id when there is no title); an id over 256 bytes or a title over 1,024 bytes is shortened, with a warning |
 | `meta/license`, `meta/xref`, copyright lines | `# License:`, `# Reference:` and copyright comments at the top; a warning when the license is missing or not in the list above |
 | `meta/endian: le` or `be` | `endian`; when missing or computed, `"little"` with a note |
-| `meta/file-extension` | `extensions`, left out when magic rules were generated, because both would then have to match |
+| `meta/file-extension` | `extensions`, left out when magic rules were generated, because both would then have to match; extensions over 255 bytes, and those past the 32nd, are dropped with a warning |
 | `contents` | a `[[magics]]` rule when the field's offset is fixed, and an `ascii` or `bytes` field with `color = "signature"` |
 | `u1` … `u8`, `s1` … `s8`, `f4`, `f8` (with `le`/`be`) | `u8` … `u64`, `i8` … `i64`, `f32`, `f64` (with `endian`) |
-| `enum` | `enum_values` |
+| `enum` | `enum_values`; labels over 1,024 bytes are shortened with a warning, and a field whose enum would take the schema past 65,536 enum entries in all is left without labels, also with a warning |
 | `type: str` with `encoding` | `ascii` for ASCII encodings, otherwise `utf8` |
 | `type: strz` | `cstring` |
 | `size: 16`, `size: other_field` | `len`, `len_from` |
