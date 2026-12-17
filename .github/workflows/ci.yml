@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # Weekly run on the default branch: new RustSec advisories (cargo-deny) and fuzz smoke tests.
+  # It never packages or publishes: those jobs need a v* tag (or a manual dispatch).
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -52,15 +54,28 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
+        env:
+          # The 10 GiB sparse-file tests are opt-in on Windows; CI always runs them.
+          NYBBLE_BIG_FILE_TESTS: "1"
         run: cargo test --workspace --locked
+      # Both guards fail if `cargo tree` itself fails, instead of passing without checking.
       - name: Verify zero wgpu dependency (Unix)
         if: runner.os != 'Windows'
-        run: "! cargo tree -p nybble-app --locked | grep -qi wgpu"
+        shell: bash
+        run: |
+          tree="$(cargo tree -p nybble-app --locked)"
+          if grep -qi wgpu <<<"$tree"; then
+            echo "::error::Unexpected wgpu dependency in nybble-app's default dependency tree"
+            grep -i wgpu <<<"$tree"
+            exit 1
+          fi
       - name: Verify zero wgpu dependency (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $hits = cargo tree -p nybble-app --locked | Select-String -Pattern "wgpu" -SimpleMatch
+          $tree = cargo tree -p nybble-app --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hits = $tree | Select-String -Pattern "wgpu" -SimpleMatch
           if ($hits) { Write-Error "Unexpected wgpu dependency: $hits"; exit 1 }
 
   msrv:
@@ -99,8 +114,55 @@ jobs:
           python-version: "3.12"
       - name: Check icons, bundle metadata, and package manager manifests
         run: python3 scripts/render-manifests.py --check
-      - name: Syntax check shell packaging scripts
-        run: bash -n scripts/package-macos.sh scripts/package-linux.sh
+      - name: Check that versions agree (Cargo.toml, nybble.rc, AppStream metainfo)
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            bash scripts/check-versions.sh --tag "$GITHUB_REF_NAME"
+          else
+            bash scripts/check-versions.sh
+          fi
+      # The packaging scripts otherwise only run on release tags.
+      - name: Syntax check and lint shell scripts
+        shell: bash
+        run: |
+          status=0
+          for f in scripts/*.sh; do
+            bash -n "$f" || status=1
+          done
+          shellcheck scripts/*.sh || status=1
+          exit "$status"
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($script in Get-ChildItem -Path scripts -Filter *.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors) | Out-Null
+            foreach ($e in $errors) {
+              Write-Output "::error file=scripts/$($script.Name),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Compile Python scripts
+        run: python3 -m py_compile scripts/*.py
+
+  cargo-deny:
+    name: Dependency Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Uses the runner's preinstalled Rust; cargo-deny 0.22.3 needs Rust 1.95 or newer.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.3
+      - name: Check advisories, licenses, bans and sources (deny.toml)
+        run: cargo deny --locked check
 
   software-renderer-verify:
     name: Headless Software Renderer Verification (No GPU)
@@ -151,6 +213,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check that the tag matches the versions in the repository
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          # Git on the Windows runner may check the script out with CRLF line endings, which
+          # bash cannot run, so run a copy with the carriage returns removed.
+          tr -d '\r' < scripts/check-versions.sh > scripts/check-versions.lf.sh
+          bash scripts/check-versions.lf.sh --tag "$GITHUB_REF_NAME"
+          rm scripts/check-versions.lf.sh
       - uses: dtolnay/rust-toolchain@stable
       - name: Add macOS Universal Rust targets
         if: runner.os == 'macOS'
@@ -426,14 +497,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Consolidate SHA256SUMS and render package manifests
+      - name: Verify artifacts, write SHA256SUMS.txt and render package manifests
+        id: assets
+        shell: bash
         run: |
-          cat release-files/*.sha256 | tr -d '\r' | LC_ALL=C sort -k2 > release-files/SHA256SUMS.txt
           VER="${GITHUB_REF_NAME#v}"
+          MANIFESTS="nybble-v${VER}-package-manifests.tar.gz"
+          # Each packaging job wrote a .sha256 file next to its artifact: fail if anything
+          # changed on the way here.
+          (cd release-files && sha256sum --check --strict -- *.sha256)
+          # Hash the downloaded release files themselves.
+          (cd release-files && sha256sum -- *.dmg *.tar.gz *.AppImage *.zip *.msi) > release-files/SHA256SUMS.txt
           python3 scripts/render-manifests.py --version "$VER" --checksums release-files/SHA256SUMS.txt --out-dir release-manifests --strict
-          tar -czf "release-files/nybble-v${VER}-package-manifests.tar.gz" -C release-manifests .
+          tar -czf "release-files/${MANIFESTS}" -C release-manifests .
+          # The manifests archive is a release asset too: give it a .sha256 file and an
+          # entry in SHA256SUMS.txt, so SHA256SUMS.txt covers every published archive.
+          (cd release-files && sha256sum -- "$MANIFESTS" | tee "${MANIFESTS}.sha256" >> SHA256SUMS.txt)
+          LC_ALL=C sort -k2 -o release-files/SHA256SUMS.txt release-files/SHA256SUMS.txt
+          (cd release-files && sha256sum --check --strict SHA256SUMS.txt)
+          # Tags with a SemVer prerelease suffix (v1.2.3-rc.1) are published as prereleases.
+          if [[ "${VER%%+*}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.assets.outputs.prerelease }}
           files: |
             release-files/*.dmg
             release-files/*.tar.gz

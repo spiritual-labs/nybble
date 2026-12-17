@@ -1,0 +1,46 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+#
+# CI runs `cargo deny --locked check` on every push and pull request, and weekly so that
+# new RustSec advisories show up even when no code changes. Run the same command locally
+# after adding or updating dependencies.
+
+[graph]
+# Check the default feature set, which is what the release artifacts ship. The opt-in
+# `gpu` feature (wgpu) is not part of any release.
+all-features = false
+
+[advisories]
+# Vulnerability and unsound advisories always fail. Unmaintained crates fail only when a
+# workspace crate depends on them directly: the current ones (ttf-parser, zvariant,
+# zbus_names, zvariant_derive) all come in through iced 0.14 / winit 0.30 and have no
+# maintained upgrade yet.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Keep this list identical to the `accepted` licenses in the cargo-about configuration
+# that generates the third-party notices shipped with the release artifacts.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace crates are not published (`publish = false`), so their versionless path
+# dependencies on each other are allowed.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
