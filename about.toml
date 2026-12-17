@@ -1,0 +1,245 @@
+# cargo-about configuration for THIRD-PARTY-NOTICES.txt, the third-party notices file that
+# ships in every Nybble release artifact.
+#
+# The packaging scripts generate it with scripts/third-party-notices.sh (Linux, macOS) or
+# scripts/third-party-notices.ps1 (Windows). Both require cargo-about 0.9.3
+# (cargo install --locked --version 0.9.3 --features cli cargo-about), check the result, and run:
+#
+#   cargo fetch --locked
+#   cargo about generate --frozen --fail -c about.toml -m crates/nybble-app/Cargo.toml \
+#       -o <file> packaging/licenses/THIRD-PARTY-NOTICES.hbs
+#
+# --frozen keeps cargo-about offline: it reads only Cargo.lock and the crate sources that
+# `cargo fetch` downloaded. cargo-about 0.9.3 has no ClearlyDefined lookups, and this file
+# configures no `git` clarifications or workarounds, so it never fetches license files.
+
+# Accepted licenses, in order of preference. When a crate offers a choice, the first accepted
+# license wins; MIT comes first because its license file carries the crate's copyright notice.
+# Keep this list in sync with [licenses] allow in deny.toml.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# The union of the release targets. Each binary contains only part of this list.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+# Build scripts and dev/test-only dependencies are not part of the shipped binaries.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Nybble's own crates are covered by LICENSE-MIT and LICENSE-APACHE, not by this file. This
+# drops them once they are marked `publish = false`; until then the template skips them,
+# because they are the only crates without a registry source.
+[private]
+ignore = true
+
+# ---------------------------------------------------------------------------------------------
+# Clarifications
+#
+# cargo-about falls back to the generic SPDX text, with placeholders such as
+# "<year> <copyright holders>", when it cannot identify a crate's license file. The entries
+# below point it at the real file instead. Each checksum is the SHA-256 of the file as published
+# on crates.io (`sha256sum <file>` in ~/.cargo/registry/src/*/<crate>-<version>/). A mismatch
+# after a dependency update makes cargo-about ignore the entry, and the generator then fails on
+# the placeholder text, so re-check the file and update the checksum.
+#
+# Crates whose published packages contain no license file at all (the objc2, lyon, dispatch and
+# clipboard-win crates) cannot be clarified this way; the template lists them with their
+# declared license and package metadata instead (see the note in THIRD-PARTY-NOTICES.hbs).
+# ---------------------------------------------------------------------------------------------
+
+# Full Apache-2.0 text without the appendix, which falls below the detection threshold.
+[ab_glyph.clarify]
+license = "Apache-2.0"
+files = [{ path = "LICENSE", checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9" }]
+
+[ab_glyph_rasterizer.clarify]
+license = "Apache-2.0"
+files = [{ path = "LICENSE", checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9" }]
+
+[owned_ttf_parser.clarify]
+license = "Apache-2.0"
+files = [{ path = "LICENSE", checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9" }]
+
+# Apache-2.0 for the crate, MIT (with the libm/musl copyright notices) for the code it took from libm.
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+files = [
+    { path = "LICENSE", license = "Apache-2.0", checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a" },
+    { path = "LICENSE-LIBM-MIT", license = "MIT", checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997" },
+]
+
+# LICENSE.txt holds the MIT text, the Apache-2.0 contributor terms and the musl/CORE-MATH notices.
+[libm.clarify]
+license = "MIT"
+files = [{ path = "LICENSE.txt", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" }]
+
+# Without this, cargo-about also picks up plasma-wayland-protocols/LICENSES/MIT.txt, a REUSE
+# template whose copyright line is a placeholder.
+[wayland-protocols-plasma.clarify]
+license = "MIT"
+files = [{ path = "LICENSE.txt", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" }]
+
+# The iced sub-crates ship no license file. They are published from the iced repository, whose
+# single LICENSE file is included in the `iced` crate of the same release; cargo unpacks all
+# crates.io packages side by side, so the path is relative to the sub-crate's directory.
+# Update the iced version in these paths when iced is upgraded.
+[iced_core.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_debug.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_futures.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_graphics.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_program.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_renderer.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_runtime.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_tiny_skia.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_widget.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+[iced_winit.clarify]
+license = "MIT"
+files = [{ path = "../iced-0.14.0/LICENSE", checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398" }]
+
+# The windows-rs crates name their license files license-mit and license-apache-2.0, which
+# cargo-about does not scan. Every version in the graph ships the same two files.
+[windows.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-collections.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-core.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-future.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-implement.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-interface.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-link.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-numerics.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-result.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-strings.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-sys.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-targets.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows-threading.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows_x86_64_gnu.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]
+
+[windows_x86_64_msvc.clarify]
+license = "MIT OR Apache-2.0"
+files = [
+    { path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" },
+    { path = "license-apache-2.0", license = "Apache-2.0", checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b" },
+]

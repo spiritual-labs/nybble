@@ -10,16 +10,20 @@ class Nybble < Formula
   end
 
   on_linux do
-    on_intel do
-      url "https://github.com/spiritual-labs/nybble/releases/download/v@VERSION@/nybble-v@VERSION@-x86_64-linux.tar.gz"
-      sha256 "@SHA256_LINUX_TAR@"
-    end
+    url "https://github.com/spiritual-labs/nybble/releases/download/v@VERSION@/nybble-v@VERSION@-x86_64-linux.tar.gz"
+    sha256 "@SHA256_LINUX_TAR@"
+    # Releases include only an x86_64 Linux build. The URL is set for every Linux architecture, so
+    # that on ARM this requirement fails with a clear message rather than a missing-URL error.
+    depends_on arch: :x86_64
   end
 
   def install
+    # The release tarballs hold a single top-level directory (nybble-v<version>-<platform>/), and
+    # Homebrew changes into it before calling install, so these paths are relative to it.
     bin.install "nybble"
     pkgshare.install "schemas"
     doc.install "README.md"
+    doc.install "THIRD-PARTY-NOTICES.txt"
   end
 
   test do

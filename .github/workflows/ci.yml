@@ -142,8 +142,11 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     # Release binaries are built without a dependency cache, so a poisoned cache entry can never
-    # reach shipped artifacts. Cold builds take longer than the cached test jobs.
-    timeout-minutes: 60
+    # reach shipped artifacts. Cold builds take longer than the cached test jobs. The macOS leg also
+    # waits for up to three notarizations (app, CLI and DMG) of up to 15 minutes each
+    # (notarytool --timeout in scripts/package-macos.sh): 45 minutes on top of about 30 for
+    # cargo-about, the two cold release builds and the DMG.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -152,6 +155,9 @@ jobs:
       - name: Add macOS Universal Rust targets
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # The packaging scripts generate THIRD-PARTY-NOTICES.txt with this pinned cargo-about.
+      - name: Install cargo-about
+        run: cargo install --locked --version 0.9.3 --features cli cargo-about
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -173,7 +179,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 4.*
+          # An exact version, so that a new WiX release never changes the MSI unnoticed.
+          dotnet tool install --global wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Import Apple Developer ID signing certificate
         if: runner.os == 'macOS'
@@ -182,6 +190,11 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           if [[ -z "${APPLE_CERTIFICATE_P12:-}" ]]; then
+            # A release tag must never publish ad-hoc-signed macOS artifacts.
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::APPLE_CERTIFICATE_P12 is not set; release tags need the Developer ID signing secrets."
+              exit 1
+            fi
             echo "APPLE_CERTIFICATE_P12 secret not set; macOS build will use ad-hoc signing."
             exit 0
           fi
@@ -196,7 +209,8 @@ jobs:
           security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -A -T /usr/bin/codesign -T /usr/bin/security -k "$KEYCHAIN_PATH"
           curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$G2_CA_PATH"
           security import "$G2_CA_PATH" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign || true
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          # Its output lists the imported key's attributes; only errors (on stderr) belong in the log.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
           existing=()
           while IFS= read -r kc; do
             kc="${kc//\"/}"
@@ -207,11 +221,11 @@ jobs:
           security default-keychain -d user -s "$KEYCHAIN_PATH"
           echo "APPLE_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
           rm -f "$CERT_PATH" "$G2_CA_PATH"
-          IDENTITIES_OUT="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
-          echo "$IDENTITIES_OUT"
-          if echo "$IDENTITIES_OUT" | grep -q "0 valid identities found"; then
-            echo "Valid codesigning identity not found; listing unvalidated codesigning identities in temporary keychain:"
-            security find-identity -p codesigning "$KEYCHAIN_PATH" || true
+          # Check only the count: each identity line carries the certificate's subject, which names
+          # the developer, and this log becomes public.
+          identities="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          if ! grep -Eq '[1-9][0-9]* valid identities found' <<<"$identities"; then
+            echo "::error::no valid Developer ID codesigning identity in the temporary keychain"
             exit 1
           fi
       - name: Package macOS Universal (.app + .dmg + .tar.gz)
@@ -229,7 +243,13 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
             VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
           fi
-          ./scripts/package-macos.sh --universal --version "$VER" --out-dir dist
+          args=(--universal --version "$VER" --out-dir dist)
+          # publish-release uploads these for every v* tag, so they must be signed and notarized:
+          # without the signing or notary secrets, the script fails instead of falling back.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=(--require-notarization)
+          fi
+          ./scripts/package-macos.sh "${args[@]}"
       - name: Clean up Apple signing keychain
         if: always() && runner.os == 'macOS'
         run: |
@@ -251,9 +271,22 @@ jobs:
       - name: Smoke-test the Linux release on glibc 2.28 (AlmaLinux 8)
         if: runner.os == 'Linux'
         run: |
+          tarballs=(dist/nybble-v*-x86_64-linux.tar.gz)
+          if [[ ${#tarballs[@]} -ne 1 || ! -f "${tarballs[0]}" ]]; then
+            echo "::error::expected one Linux tarball in dist"
+            exit 1
+          fi
+          # Every member must sit in the top-level directory named after the tarball and be owned
+          # by root (0/0), so that extracting it never changes the directory it is extracted into.
+          top="$(basename "${tarballs[0]}" .tar.gz)"
+          listing="$(tar --numeric-owner -tvzf "${tarballs[0]}")"
+          awk -v top="$top" '
+            $2 != "0/0" { print "::error::" $NF " is owned by " $2 ", not 0/0"; bad = 1 }
+            index($NF, top "/") != 1 { print "::error::" $NF " is outside " top "/"; bad = 1 }
+            END { exit bad }' <<<"$listing"
           SMOKE_DIR="$(mktemp -d)"
-          tar -xzf dist/nybble-v*-x86_64-linux.tar.gz -C "$SMOKE_DIR"
-          docker run --rm -v "$SMOKE_DIR:/opt/nybble:ro" almalinux:8 \
+          tar -xzf "${tarballs[0]}" -C "$SMOKE_DIR"
+          docker run --rm -v "$SMOKE_DIR/$top:/opt/nybble:ro" almalinux:8 \
             sh -c '/opt/nybble/nybble --version && /opt/nybble/nybble --headless-check'
       - name: Package Windows (.zip + .msi)
         if: runner.os == 'Windows'
@@ -264,6 +297,105 @@ jobs:
             $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           }
           .\scripts\package-windows.ps1 -Version $ver -OutDir dist
+      - name: Check the Windows binaries in the zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # nybble.exe must be the GUI build (PE subsystem 2) that the Start-menu shortcut launches,
+          # and nybble.com the console build (subsystem 3) that "nybble" resolves to in cmd and
+          # PowerShell. Neither may import the Visual C++ runtime DLLs (VCRUNTIME140.dll and
+          # friends), which clean Windows installs lack: .cargo/config.toml links the CRT statically.
+          function Read-UInt16([byte[]]$Bytes, [int64]$Offset) {
+            if ($Offset -lt 0 -or $Offset + 2 -gt $Bytes.Length) { throw "offset $Offset is outside the file" }
+            return [int64][BitConverter]::ToUInt16($Bytes, [int]$Offset)
+          }
+          function Read-UInt32([byte[]]$Bytes, [int64]$Offset) {
+            if ($Offset -lt 0 -or $Offset + 4 -gt $Bytes.Length) { throw "offset $Offset is outside the file" }
+            return [int64][BitConverter]::ToUInt32($Bytes, [int]$Offset)
+          }
+          function Get-PeImage([string]$Path) {
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            if ((Read-UInt16 $bytes 0) -ne 0x5A4D) { throw "${Path}: no MZ header" }
+            $pe = Read-UInt32 $bytes 0x3C
+            if ((Read-UInt32 $bytes $pe) -ne 0x00004550) { throw "${Path}: no PE signature" }
+            $sectionCount = Read-UInt16 $bytes ($pe + 6)
+            $optional = $pe + 24
+            $sectionTable = $optional + (Read-UInt16 $bytes ($pe + 20))
+            if ((Read-UInt16 $bytes $optional) -ne 0x20B) { throw "${Path}: not a PE32+ image" }
+            # Maps a relative virtual address to a file offset through the section table.
+            $toOffset = {
+              param([int64]$Rva)
+              for ($i = 0; $i -lt $sectionCount; $i++) {
+                $section = $sectionTable + 40 * $i
+                $start = Read-UInt32 $bytes ($section + 12)
+                $size = [Math]::Max((Read-UInt32 $bytes ($section + 8)), (Read-UInt32 $bytes ($section + 16)))
+                if ($Rva -ge $start -and $Rva -lt $start + $size) {
+                  return $Rva - $start + (Read-UInt32 $bytes ($section + 20))
+                }
+              }
+              throw "${Path}: RVA $Rva is outside every section"
+            }
+            # Names of the DLLs in the import directory (data directory 1).
+            $imports = @()
+            if ((Read-UInt32 $bytes ($optional + 108)) -ge 2 -and (Read-UInt32 $bytes ($optional + 120)) -ne 0) {
+              $descriptor = & $toOffset (Read-UInt32 $bytes ($optional + 120))
+              while (($nameRva = Read-UInt32 $bytes ($descriptor + 12)) -ne 0) {
+                $start = & $toOffset $nameRva
+                $end = $start
+                while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+                if ($end -ge $bytes.Length) { throw "${Path}: unterminated import name" }
+                $imports += [System.Text.Encoding]::ASCII.GetString($bytes, [int]$start, [int]($end - $start))
+                $descriptor += 20
+              }
+            }
+            [pscustomobject]@{
+              Machine = Read-UInt16 $bytes ($pe + 4)
+              Subsystem = Read-UInt16 $bytes ($optional + 68)
+              Imports = $imports
+            }
+          }
+
+          $zips = @(Get-ChildItem -Path dist -Filter "nybble-v*-x86_64-windows.zip")
+          if ($zips.Count -ne 1) { throw "expected one Windows zip in dist, found $($zips.Count)" }
+          $dir = Join-Path $env:RUNNER_TEMP "nybble-windows-zip"
+          if (Test-Path -LiteralPath $dir) { Remove-Item -Recurse -Force -LiteralPath $dir }
+          Expand-Archive -LiteralPath $zips[0].FullName -DestinationPath $dir
+
+          $failures = @()
+          foreach ($name in "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt", "README.md") {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf)) { $failures += "the zip has no $name" }
+          }
+          foreach ($binary in @(@{ Name = "nybble.exe"; Subsystem = 2 }, @{ Name = "nybble.com"; Subsystem = 3 })) {
+            $image = Get-PeImage (Join-Path $dir $binary.Name)
+            Write-Host ("{0}: machine 0x{1:X4}, subsystem {2}, imports {3}" -f $binary.Name, $image.Machine, $image.Subsystem, ($image.Imports -join ", "))
+            if ($image.Machine -ne 0x8664) { $failures += "$($binary.Name) is not an x86-64 image" }
+            if ($image.Subsystem -ne $binary.Subsystem) {
+              $failures += "$($binary.Name) has PE subsystem $($image.Subsystem), expected $($binary.Subsystem)"
+            }
+            $crt = @($image.Imports | Where-Object { $_ -match '^(vcruntime|msvcp)[0-9]' })
+            if ($crt.Count -gt 0) { $failures += "$($binary.Name) imports $($crt -join ', ')" }
+          }
+          if ($failures.Count -gt 0) {
+            $failures | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
+      - name: Smoke-test nybble.com
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          # The version check shows that the console build starts and reports the release version.
+          # It cannot show that console output works (a pipe gives even a GUI-subsystem binary a
+          # stdout); the PE subsystem check above covers that.
+          $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+          if ($env:GITHUB_EVENT_NAME -ne "push") {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+          $out = & (Join-Path (Join-Path $env:RUNNER_TEMP "nybble-windows-zip") "nybble.com") --version
+          if ($LASTEXITCODE -ne 0) { throw "nybble.com --version exited with code $LASTEXITCODE" }
+          $out = ($out | Out-String).Trim()
+          if ($out -cne "nybble $ver") { throw "nybble.com --version printed '$out', expected 'nybble $ver'" }
+          Write-Host "nybble.com --version: $out"
       - uses: actions/upload-artifact@v4
         with:
           name: nybble-${{ matrix.name }}

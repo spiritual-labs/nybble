@@ -20,11 +20,44 @@
   <url type="homepage">https://github.com/spiritual-labs/nybble</url>
   <url type="bugtracker">https://github.com/spiritual-labs/nybble/issues</url>
   <url type="vcs-browser">https://github.com/spiritual-labs/nybble</url>
+  <url type="contribute">https://github.com/spiritual-labs/nybble/blob/main/CONTRIBUTING.md</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A PNG image with the structure tree, data inspector, bookmarks and overview minimap</caption>
+      <image type="source" width="1600" height="1025">https://raw.githubusercontent.com/spiritual-labs/nybble/main/docs/screenshots/hero-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The same view in the light theme</caption>
+      <image type="source" width="1600" height="1025">https://raw.githubusercontent.com/spiritual-labs/nybble/main/docs/screenshots/hero-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Side-by-side diff with selective hunk merge</caption>
+      <image type="source" width="1600" height="1025">https://raw.githubusercontent.com/spiritual-labs/nybble/main/docs/screenshots/diff-hunks.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Command palette and anomaly quick switcher</caption>
+      <image type="source" width="1600" height="1025">https://raw.githubusercontent.com/spiritual-labs/nybble/main/docs/screenshots/command-palette.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Pre-save integrity check with a repair checklist</caption>
+      <image type="source" width="1600" height="1025">https://raw.githubusercontent.com/spiritual-labs/nybble/main/docs/screenshots/integrity-checklist.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Settings with memory budget profiles</caption>
+      <image type="source" width="1600" height="1025">https://raw.githubusercontent.com/spiritual-labs/nybble/main/docs/screenshots/settings-memory.png</image>
+    </screenshot>
+  </screenshots>
   <provides>
     <binary>nybble</binary>
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.9.0" date="2026-12-14"/>
+    <release version="0.9.0" date="2026-12-14">
+      <description>
+        <p>
+          The first release: a CPU-rendered hex editor and scriptable command-line tool with paged access to very large files, 18 built-in format parsers, 11 bundled TOML schemas, Kaitai Struct (.ksy) import, side-by-side diffing, a pre-save integrity check, and IPS, BPS and Unified-Hex patches.
+        </p>
+      </description>
+    </release>
   </releases>
 </component>

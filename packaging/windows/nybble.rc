@@ -17,7 +17,7 @@ BEGIN
             VALUE "FileDescription", "Nybble Hex Editor"
             VALUE "FileVersion", "0.9.0"
             VALUE "InternalName", "nybble"
-            VALUE "LegalCopyright", "MIT OR Apache-2.0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Nybble Contributors. Licensed under MIT OR Apache-2.0."
             VALUE "OriginalFilename", "nybble.exe"
             VALUE "ProductName", "Nybble"
             VALUE "ProductVersion", "0.9.0"

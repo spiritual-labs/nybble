@@ -1,0 +1,6 @@
+# Link the C runtime statically into Windows (MSVC) builds, so that nybble.exe and nybble.com
+# start on systems without the Visual C++ Redistributable (VCRUNTIME140.dll): clean installs,
+# Windows Sandbox, LTSC and Server editions. A RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS environment
+# variable replaces these flags, so release builds must not set either.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

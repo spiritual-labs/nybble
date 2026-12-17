@@ -10,10 +10,19 @@ cask "nybble" do
   depends_on macos: ">= :big_sur"
 
   app "Nybble.app"
-  binary "#{appdir}/Nybble.app/Contents/MacOS/nybble"
+  # No `binary` stanza: the nybble formula installs the command-line tool as bin/nybble, and a cask
+  # link at the same path would collide with it (Homebrew does not enforce `conflicts_with formula:`).
 
+  # Nybble keeps its settings, schemas, bookmarks and session in ~/.config/nybble (or
+  # $XDG_CONFIG_HOME/nybble, which zap cannot follow); the formula's command-line tool shares it.
   zap trash: [
-    "~/Library/Application Support/nybble",
+    "~/.config/nybble",
     "~/Library/Preferences/io.github.spiritual-labs.nybble.plist",
+    "~/Library/Saved Application State/io.github.spiritual-labs.nybble.savedState",
   ]
+
+  caveats <<~EOS
+    The nybble command-line tool is installed by the nybble formula:
+      brew install nybble
+  EOS
 end

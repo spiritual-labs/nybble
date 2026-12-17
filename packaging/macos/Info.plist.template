@@ -29,22 +29,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright (c) Nybble Contributors. Dual-licensed under MIT OR Apache-2.0.</string>
-    <key>CFBundleDocumentTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>Binary File</string>
-            <key>CFBundleTypeRole</key>
-            <string>Editor</string>
-            <key>LSHandlerRank</key>
-            <string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array>
-                <string>public.data</string>
-                <string>public.item</string>
-            </array>
-        </dict>
-    </array>
+    <string>Copyright (c) 2026 Nybble Contributors. Licensed under MIT OR Apache-2.0.</string>
 </dict>
 </plist>

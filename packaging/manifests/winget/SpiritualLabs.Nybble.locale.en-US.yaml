@@ -2,12 +2,12 @@ PackageIdentifier: SpiritualLabs.Nybble
 PackageVersion: @VERSION@
 PackageLocale: en-US
 Publisher: Spiritual Labs
-PublisherUrl: https://github.com/spiritual-labs/nybble
+PublisherUrl: https://github.com/spiritual-labs
 PublisherSupportUrl: https://github.com/spiritual-labs/nybble/issues
 PackageName: Nybble
 PackageUrl: https://github.com/spiritual-labs/nybble
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/spiritual-labs/nybble/blob/main/LICENSE-MIT
+LicenseUrl: https://github.com/spiritual-labs/nybble#license
 ShortDescription: Fast, lightweight hex editor with zero-config binary parsing, diff, and patch export.
 Moniker: nybble
 Tags:
@@ -16,5 +16,6 @@ Tags:
   - diff
   - patch
   - rust
+ReleaseNotesUrl: https://github.com/spiritual-labs/nybble/releases/tag/v@VERSION@
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

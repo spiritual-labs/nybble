@@ -16,6 +16,10 @@ path = "src/main.rs"
 [features]
 default = []
 gpu = ["iced/wgpu"]
+# Windows only: build for the console subsystem. Release builds otherwise use the GUI subsystem
+# and start without a console, so CLI output would not reach the terminal. The Windows release
+# ships this build as nybble.com next to the GUI nybble.exe (scripts/package-windows.ps1).
+console = []
 
 [dependencies]
 nybble-core = { path = "../nybble-core" }

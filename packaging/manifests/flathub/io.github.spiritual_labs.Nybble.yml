@@ -1,14 +1,37 @@
+# Flathub manifest template. scripts/render-manifests.py fills in the version, but the rendered
+# manifest cannot be built or submitted yet. Before submitting it to Flathub:
+# 1. Generate cargo-sources.json from the tag's Cargo.lock with flatpak-cargo-generator.py (from
+#    flatpak-builder-tools), add it to the module's sources (see the commented entry there), and
+#    regenerate it for every release. Flatpak builds have no network access, so
+#    `cargo build --offline` cannot fetch the crates.
+# 2. Pin the source: add `commit:` with the full commit id of the tag next to `tag:`.
+# 3. Check the screenshots in packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml: they
+#    are docs/screenshots/*.png on the main branch, served by raw.githubusercontent.com, so they
+#    only resolve while the repository is public and the files stay there.
+# 4. Ship THIRD-PARTY-NOTICES.txt (see the note in build-commands).
+# 5. Build with flatpak-builder, check the manifest and the build with flatpak-builder-lint, and
+#    explain --filesystem=host (below) in the submission.
 app-id: io.github.spiritual_labs.Nybble
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+# 24.08 is end of life. When 25.08 reaches its end of life, move to a newer branch.
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
+  # Takes the runtime's branch. It ships the latest stable Rust, which is newer than the
+  # workspace's rust-version (1.92).
   - org.freedesktop.Sdk.Extension.rust-stable
 command: nybble
 finish-args:
   - --share=ipc
   - --socket=wayland
   - --socket=fallback-x11
+  # A hex editor has to open files wherever they are, and Nybble gets many paths without the
+  # FileChooser portal: paths on the command line (`flatpak run io.github.spiritual_labs.Nybble
+  # [--watch] <file>`, --workspace <file>) are host paths, recent files and the restored session
+  # reopen host paths after a restart, and on X11 files dropped on the window arrive as host paths
+  # (winit reads text/uri-list and does not use the file transfer portal). A narrower grant such
+  # as --filesystem=home would block removable media under /run/media, /mnt and every other file
+  # outside the home directory.
   - --filesystem=host
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
@@ -18,7 +41,7 @@ modules:
   - name: nybble
     buildsystem: simple
     build-commands:
-      - cargo build --release --offline -p nybble-app
+      - cargo build --release --locked --offline -p nybble-app
       - install -Dm755 target/release/nybble /app/bin/nybble
       - install -Dm644 packaging/linux/io.github.spiritual_labs.Nybble.desktop /app/share/applications/io.github.spiritual_labs.Nybble.desktop
       - install -Dm644 packaging/linux/io.github.spiritual_labs.Nybble.metainfo.xml /app/share/metainfo/io.github.spiritual_labs.Nybble.metainfo.xml
@@ -26,8 +49,14 @@ modules:
       - install -Dm644 packaging/icons/nybble.svg /app/share/icons/hicolor/scalable/apps/io.github.spiritual_labs.Nybble.svg
       - install -d /app/share/nybble/schemas
       - install -Dm644 schemas/*.toml /app/share/nybble/schemas/
+      - install -Dm644 -t "/app/share/licenses/${FLATPAK_ID}" LICENSE-MIT LICENSE-APACHE
+      # THIRD-PARTY-NOTICES.txt cannot be generated in this offline build: the generator needs
+      # cargo-about 0.9.3 (scripts/third-party-notices.sh). Before submitting to Flathub, ship the
+      # file generated for the release: commit it to the tagged source, or add the release's Linux
+      # tarball (which contains it) as an archive source, then install it next to the licenses.
     sources:
       - type: git
         url: https://github.com/spiritual-labs/nybble.git
         tag: v@VERSION@
-      # - cargo-sources.json  # generated via flatpak-cargo-generator Cargo.lock -o cargo-sources.json
+        # commit: the full commit id of the tag (see item 2 at the top)
+      # - cargo-sources.json  # flatpak-cargo-generator.py Cargo.lock -o cargo-sources.json (item 1)

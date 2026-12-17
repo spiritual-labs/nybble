@@ -11,11 +11,14 @@ Installers:
     UpgradeBehavior: install
     Commands:
       - nybble
+    AppsAndFeaturesEntries:
+      - UpgradeCode: "{8E4A8F16-3C4C-4F1D-9B7A-3F6C2B5F1101}"
   - Architecture: x64
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
-      - RelativeFilePath: nybble.exe
+      # The console build. nybble.exe, next to it in the zip, is the GUI build.
+      - RelativeFilePath: nybble.com
         PortableCommandAlias: nybble
     InstallerUrl: https://github.com/spiritual-labs/nybble/releases/download/v@VERSION@/nybble-v@VERSION@-x86_64-windows.zip
     InstallerSha256: @SHA256_WINDOWS_ZIP_UPPER@
