@@ -69,7 +69,8 @@ pub fn format_bytes(bytes: &[u8], format: CopyFormat) -> String {
 }
 
 /// Formats `bytes` according to `format`, using `base_offset` for addressed formats
-/// such as [`CopyFormat::IntelHex`] and [`CopyFormat::SRecord`].
+/// such as [`CopyFormat::IntelHex`] and [`CopyFormat::SRecord`]. Those formats return a
+/// single `ERROR: ...` line instead of records when the data would extend past 4 GiB.
 pub fn format_bytes_at(bytes: &[u8], format: CopyFormat, base_offset: u64) -> String {
     if bytes.is_empty() {
         return match format {
@@ -499,7 +500,10 @@ fn encode_intel_hex(bytes: &[u8], base_offset: u64) -> String {
     let mut current_upper: Option<u16> = None;
     let fits_u32 = base_offset <= u64::from(u32::MAX)
         && (bytes.len() as u64) <= (u64::from(u32::MAX) - base_offset).saturating_add(1);
-    let mut addr = if fits_u32 { base_offset } else { 0 };
+    if !fits_u32 {
+        return address_overflow_warning("Intel HEX", bytes.len(), base_offset);
+    }
+    let mut addr = base_offset;
 
     for chunk in bytes.chunks(16) {
         let addr32 = (addr & 0xFFFF_FFFF) as u32;
@@ -542,6 +546,15 @@ fn encode_intel_hex(bytes: &[u8], base_offset: u64) -> String {
     }
     out.push_str(":00000001FF");
     out
+}
+
+/// Returned instead of records when the data does not fit in the 32-bit address space of
+/// Intel HEX or S-Record; relocating it would misplace it without any notice.
+fn address_overflow_warning(format_name: &str, len: usize, base_offset: u64) -> String {
+    format!(
+        "ERROR: {format_name} addresses are limited to 32 bits; \
+         cannot encode {len} byte(s) starting at 0x{base_offset:X}"
+    )
 }
 
 fn write_ihex_data_line(out: &mut String, low16: u16, data: &[u8]) {
@@ -680,8 +693,10 @@ pub fn parse_intel_hex(input: &str) -> Result<Vec<u8>, CoreError> {
 fn encode_srecord(bytes: &[u8], base_offset: u64) -> String {
     let fits_u32 = base_offset <= u64::from(u32::MAX)
         && (bytes.len() as u64) <= (u64::from(u32::MAX) - base_offset).saturating_add(1);
-    let eff_base = if fits_u32 { base_offset } else { 0 };
-    let max_addr = eff_base.saturating_add(bytes.len().saturating_sub(1) as u64);
+    if !fits_u32 {
+        return address_overflow_warning("S-Record", bytes.len(), base_offset);
+    }
+    let max_addr = base_offset.saturating_add(bytes.len().saturating_sub(1) as u64);
     let (data_type, term_type, addr_len): (char, char, usize) = if max_addr <= 0xFFFF {
         ('1', '9', 2)
     } else if max_addr <= 0x00FF_FFFF {
@@ -691,7 +706,7 @@ fn encode_srecord(bytes: &[u8], base_offset: u64) -> String {
     };
 
     let mut out = String::new();
-    let mut addr = eff_base;
+    let mut addr = base_offset;
     for chunk in bytes.chunks(16) {
         let count = (addr_len + chunk.len() + 1) as u8;
         let addr_bytes = ((addr & 0xFFFF_FFFF) as u32).to_be_bytes();

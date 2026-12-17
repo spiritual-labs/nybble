@@ -1326,19 +1326,41 @@ fn p2_sweep_copy_paste_and_search_edge_cases() {
     assert!(nybble_core::parse_srecord("S7030000FC").is_err());
     assert!(nybble_core::parse_intel_hex(":02000001CAFE33").is_err());
 
-    // >4 GiB and 4 GiB-crossing Intel HEX & S-Record roundtrip cleanly without saturation/OOM
+    // >4 GiB and 4 GiB-crossing Intel HEX & S-Record copies yield one visible error line, not
+    // records silently relocated to address 0 (and never saturate or over-allocate)
     let cross_payload = vec![0xAAu8; 48];
-    let ihex_cross =
-        nybble_core::format_bytes_at(&cross_payload, CopyFormat::IntelHex, 0xFFFF_FFF0);
-    assert_eq!(
-        nybble_core::parse_intel_hex(&ihex_cross).unwrap(),
-        cross_payload
+    for (fmt, base) in [
+        (CopyFormat::IntelHex, 0xFFFF_FFF0),
+        (CopyFormat::IntelHex, 0x1_0000_0000),
+        (CopyFormat::IntelHex, u64::MAX - 7),
+        (CopyFormat::SRecord, 0xFFFF_FFF0),
+        (CopyFormat::SRecord, 0x1_0000_0000),
+        (CopyFormat::SRecord, u64::MAX - 7),
+    ] {
+        let text = nybble_core::format_bytes_at(&cross_payload, fmt, base);
+        assert_eq!(text.lines().count(), 1, "{fmt:?} at {base:#X}: {text}");
+        assert!(text.starts_with("ERROR: "), "{text}");
+        assert!(text.contains("limited to 32 bits"), "{text}");
+        assert!(
+            text.contains(&format!("48 byte(s) starting at {base:#X}")),
+            "{text}"
+        );
+        assert!(nybble_core::parse_smart_paste(&text).is_err(), "{text}");
+    }
+    // Data ending exactly at the last 32-bit address still encodes at its real address
+    let top_payload = vec![0xAAu8; 16];
+    let ihex_top = nybble_core::format_bytes_at(&top_payload, CopyFormat::IntelHex, 0xFFFF_FFF0);
+    assert!(
+        ihex_top.starts_with(":02000004FFFFFC\n:10FFF000"),
+        "{ihex_top}"
     );
-    let srec_max = nybble_core::format_bytes_at(&cross_payload, CopyFormat::SRecord, u64::MAX - 7);
     assert_eq!(
-        nybble_core::parse_srecord(&srec_max).unwrap(),
-        cross_payload
+        nybble_core::parse_intel_hex(&ihex_top).unwrap(),
+        top_payload
     );
+    let srec_top = nybble_core::format_bytes_at(&top_payload, CopyFormat::SRecord, 0xFFFF_FFF0);
+    assert!(srec_top.starts_with("S315FFFFFFF0"), "{srec_top}");
+    assert_eq!(nybble_core::parse_srecord(&srec_top).unwrap(), top_payload);
 
     // Single-digit 0xH hex tokens zero-pad rather than merging across tokens
     assert_eq!(
@@ -1754,6 +1776,52 @@ fn regex_streaming_search_crosses_chunk_boundary_forward_and_backward() {
             len: 11,
         })
     );
+}
+
+#[test]
+fn regex_group_nesting_is_capped_without_exhausting_a_small_stack() {
+    use nybble_core::regex::MAX_REGEX_NESTING;
+
+    let hostile = [
+        "(".repeat(10_000) + "a" + &")".repeat(10_000),
+        "(".repeat(10_000),
+        "(?:".repeat(10_000) + "a" + &")".repeat(10_000),
+        "(".repeat(MAX_REGEX_NESTING + 1) + "a" + &")".repeat(MAX_REGEX_NESTING + 1),
+    ];
+    // Deep or unbalanced groups must fail cleanly, even on a thread with a 256 KiB stack.
+    let rejected = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            hostile.map(|pattern| match CompiledRegex::compile(&pattern, true) {
+                Err(CoreError::InvalidRegexPattern(msg)) => msg.contains("nesting"),
+                _ => false,
+            })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(rejected, [true; 4]);
+
+    // Nesting up to the limit still works, and escaped or bracketed parentheses are not groups.
+    let at_limit = "(".repeat(MAX_REGEX_NESTING) + "a" + &")".repeat(MAX_REGEX_NESTING);
+    let re = CompiledRegex::compile(&at_limit, true).unwrap();
+    assert_eq!(re.find_in_slice(b"xxa"), Some((2, 1)));
+    let literal_parens = r"\(".repeat(200) + &"[(]".repeat(200) + r"[^)]";
+    assert!(CompiledRegex::compile(&literal_parens, true).is_ok());
+}
+
+#[test]
+fn regex_finds_bounded_match_hidden_behind_an_overlong_candidate() {
+    // `a.*b` from offset 0 only completes beyond the match-length cap, while the other branch
+    // has a valid bounded match starting at 100 that ends past 0 + MAX_REGEX_MATCH_BYTES.
+    let mut hay = vec![b'.'; 12_000];
+    hay[0] = b'a';
+    hay[100] = b'x';
+    hay[4150] = b'y';
+    hay[10_000] = b'b';
+    let re = CompiledRegex::compile("a.*b|x[^z]*y", true).unwrap();
+    assert_eq!(re.find_in_slice(&hay), Some((100, 4051)));
+    assert_eq!(re.find_all_in_slice(&hay, 8), vec![(100, 4051)]);
 }
 
 #[test]

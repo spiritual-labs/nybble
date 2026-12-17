@@ -1078,7 +1078,7 @@ pub fn patch_to_writer(
             MAX_PATCH_OUTPUT_BYTES
         ));
     }
-    let patch_bytes = std::fs::read(patch)
+    let patch_bytes = nybble_core::patch::read_patch_file(patch)
         .map_err(|e| format!("failed to read patch {}: {e}", patch.display()))?;
 
     let patch_fmt = if let Some(fmt_raw) = format {

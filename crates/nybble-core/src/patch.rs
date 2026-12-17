@@ -1,4 +1,6 @@
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,10 @@ pub const MAX_PATCH_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum literal payload bytes allowed when exporting a patch (64 MiB).
 pub const MAX_EXPORT_PATCH_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of change hunks held in memory when computing a diff for patch export,
+/// and accepted when parsing a Unified-Hex patch (2^20).
+pub const MAX_PATCH_HUNKS: usize = 1 << 20;
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const UNIFIED_HEX_MAX_DIFF_BYTES: u64 = 16 * 1024 * 1024;
@@ -173,31 +179,37 @@ pub fn crc32_source(source: &dyn ByteSource, cancel: &AtomicBool) -> Result<u32,
 }
 
 /// Computes the diff between `source` and `target` and encodes it as `format`.
+///
+/// Fails with [`CoreError::PatchError`] if the diff has more than [`MAX_PATCH_HUNKS`] hunks.
 pub fn export_patch(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
     format: PatchFormat,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, CoreError> {
+    export_patch_with_hunk_limit(source, target, format, MAX_PATCH_HUNKS, cancel)
+}
+
+fn export_patch_with_hunk_limit(
+    source: &dyn ByteSource,
+    target: &dyn ByteSource,
+    format: PatchFormat,
+    max_hunks: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, CoreError> {
     let mode = match format {
         PatchFormat::Ips => DiffMode::Aligned,
         PatchFormat::Bps | PatchFormat::UnifiedHex => DiffMode::Auto,
     };
-    let diff = diff_sources(
-        source,
-        target,
-        DiffOptions {
-            mode,
-            max_hunks: usize::MAX,
-            ..DiffOptions::default()
-        },
-        cancel,
-        |_| {},
-    )?;
-    export_patch_from_diff(source, target, &diff, format, cancel)
+    let diff = export_diff(source, target, mode, max_hunks, cancel)?;
+    encode_patch(source, target, &diff, format, max_hunks, cancel)
 }
 
 /// Encodes a precomputed `diff` between `source` and `target` into `format`.
+///
+/// If `diff` cannot be used as-is, the diff is recomputed; that fails with
+/// [`CoreError::PatchError`] if it has more than [`MAX_PATCH_HUNKS`] hunks. A Unified-Hex
+/// export also fails if `diff` itself has more hunks than that.
 pub fn export_patch_from_diff(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
@@ -205,11 +217,54 @@ pub fn export_patch_from_diff(
     format: PatchFormat,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, CoreError> {
+    encode_patch(source, target, diff, format, MAX_PATCH_HUNKS, cancel)
+}
+
+fn encode_patch(
+    source: &dyn ByteSource,
+    target: &dyn ByteSource,
+    diff: &DiffResult,
+    format: PatchFormat,
+    max_hunks: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, CoreError> {
     match format {
-        PatchFormat::Ips => export_ips(source, target, diff, cancel),
-        PatchFormat::Bps => export_bps(source, target, diff, cancel),
-        PatchFormat::UnifiedHex => export_unified_hex(source, target, diff, cancel),
+        PatchFormat::Ips => export_ips(source, target, diff, max_hunks, cancel),
+        PatchFormat::Bps => export_bps(source, target, diff, max_hunks, cancel),
+        PatchFormat::UnifiedHex => export_unified_hex(source, target, diff, max_hunks, cancel),
     }
+}
+
+/// Computes a diff for export, holding at most `max_hunks` hunks in memory. A truncated
+/// hunk list cannot describe the whole change, so it is reported as an error.
+fn export_diff(
+    source: &dyn ByteSource,
+    target: &dyn ByteSource,
+    mode: DiffMode,
+    max_hunks: usize,
+    cancel: &AtomicBool,
+) -> Result<DiffResult, CoreError> {
+    let diff = diff_sources(
+        source,
+        target,
+        DiffOptions {
+            mode,
+            max_hunks,
+            ..DiffOptions::default()
+        },
+        cancel,
+        |_| {},
+    )?;
+    if diff.truncated {
+        return Err(too_many_hunks_error(max_hunks));
+    }
+    Ok(diff)
+}
+
+fn too_many_hunks_error(max_hunks: usize) -> CoreError {
+    CoreError::PatchError(format!(
+        "diff has more than {max_hunks} changed regions; too fragmented to export as a patch"
+    ))
 }
 
 /// Applies `patch_bytes` formatted as `format` onto `source`, returning the patched bytes.
@@ -236,10 +291,40 @@ pub fn apply_patch_auto(
     Ok((fmt, out))
 }
 
+/// Reads a patch file of at most [`MAX_PATCH_OUTPUT_BYTES`] bytes.
+///
+/// The limit is enforced while reading, so pipes, FIFOs and character devices (whose
+/// metadata length is 0) are bounded as well. Larger input fails with
+/// [`std::io::ErrorKind::FileTooLarge`].
+pub fn read_patch_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_patch_file_with_limit(path, MAX_PATCH_OUTPUT_BYTES)
+}
+
+fn read_patch_file_with_limit(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("patch input exceeds {limit} byte limit"),
+        )
+    };
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 fn export_ips(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
     diff: &DiffResult,
+    max_hunks: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, CoreError> {
     let owned_diff;
@@ -250,17 +335,7 @@ fn export_ips(
     {
         diff
     } else {
-        owned_diff = diff_sources(
-            source,
-            target,
-            DiffOptions {
-                mode: DiffMode::Aligned,
-                max_hunks: usize::MAX,
-                ..DiffOptions::default()
-            },
-            cancel,
-            |_| {},
-        )?;
+        owned_diff = export_diff(source, target, DiffMode::Aligned, max_hunks, cancel)?;
         &owned_diff
     };
 
@@ -526,23 +601,14 @@ fn export_bps(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
     diff: &DiffResult,
+    max_hunks: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, CoreError> {
     let needs_recompute =
         diff.truncated || !diff_hunks_valid_for_bps(diff, source.len(), target.len());
     let owned_diff;
     let active_diff = if needs_recompute {
-        owned_diff = diff_sources(
-            source,
-            target,
-            DiffOptions {
-                mode: DiffMode::Auto,
-                max_hunks: usize::MAX,
-                ..DiffOptions::default()
-            },
-            cancel,
-            |_| {},
-        )?;
+        owned_diff = export_diff(source, target, DiffMode::Auto, max_hunks, cancel)?;
         &owned_diff
     } else {
         diff
@@ -822,23 +888,14 @@ fn export_unified_hex(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
     diff: &DiffResult,
+    max_hunks: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, CoreError> {
     let owned_diff;
     let active_diff = if diff.left_len == source.len() && diff.right_len == target.len() {
         diff
     } else {
-        owned_diff = diff_sources(
-            source,
-            target,
-            DiffOptions {
-                mode: DiffMode::Auto,
-                max_hunks: usize::MAX,
-                ..DiffOptions::default()
-            },
-            cancel,
-            |_| {},
-        )?;
+        owned_diff = export_diff(source, target, DiffMode::Auto, max_hunks, cancel)?;
         &owned_diff
     };
 
@@ -846,6 +903,10 @@ fn export_unified_hex(
         return Err(CoreError::PatchError(
             "diff hunk list was truncated; recompute full diff or export BPS".to_owned(),
         ));
+    }
+    // Keep exports within what `apply_unified_hex` accepts.
+    if active_diff.hunks.len() > max_hunks {
+        return Err(too_many_hunks_error(max_hunks));
     }
     if active_diff.differing_bytes > UNIFIED_HEX_MAX_DIFF_BYTES {
         return Err(CoreError::PatchError(format!(
@@ -940,6 +1001,14 @@ struct ParsedHexHunk {
 }
 
 fn apply_unified_hex(source: &dyn ByteSource, patch_bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
+    apply_unified_hex_with_hunk_limit(source, patch_bytes, MAX_PATCH_HUNKS)
+}
+
+fn apply_unified_hex_with_hunk_limit(
+    source: &dyn ByteSource,
+    patch_bytes: &[u8],
+    max_hunks: usize,
+) -> Result<Vec<u8>, CoreError> {
     let text = std::str::from_utf8(patch_bytes)
         .map_err(|_| CoreError::PatchError("unified-hex patch must be valid UTF-8".to_owned()))?;
 
@@ -995,6 +1064,12 @@ fn apply_unified_hex(source: &dyn ByteSource, patch_bytes: &[u8]) -> Result<Vec<
             if let Some(prev) = current.take() {
                 finalize_parsed_hunk(&prev)?;
                 hunks.push(prev);
+            }
+            if hunks.len() >= max_hunks {
+                return Err(CoreError::PatchError(format!(
+                    "unified-hex patch has more than {max_hunks} hunks (line {})",
+                    line_no + 1
+                )));
             }
             current = Some(parse_hunk_header(trimmed, line_no + 1)?);
             saw_header = true;
@@ -1246,4 +1321,167 @@ fn append_source_slice(
         rem -= n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SliceSource;
+
+    const FORMATS: [PatchFormat; 3] = [PatchFormat::Ips, PatchFormat::Bps, PatchFormat::UnifiedHex];
+
+    /// 1 KiB source and target that differ in one byte of every 32, giving 32 separate hunks
+    /// in both aligned and structural mode.
+    fn fragmented_pair() -> (Vec<u8>, Vec<u8>) {
+        let source: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let mut target = source.clone();
+        for i in (16..target.len()).step_by(32) {
+            target[i] ^= 0xFF;
+        }
+        (source, target)
+    }
+
+    fn full_diff(
+        source: &dyn ByteSource,
+        target: &dyn ByteSource,
+        format: PatchFormat,
+    ) -> DiffResult {
+        let mode = match format {
+            PatchFormat::Ips => DiffMode::Aligned,
+            PatchFormat::Bps | PatchFormat::UnifiedHex => DiffMode::Auto,
+        };
+        let options = DiffOptions {
+            mode,
+            max_hunks: usize::MAX,
+            ..DiffOptions::default()
+        };
+        diff_sources(source, target, options, &AtomicBool::new(false), |_| {}).unwrap()
+    }
+
+    fn assert_too_many_hunks(result: Result<Vec<u8>, CoreError>, format: PatchFormat) {
+        match result {
+            Err(CoreError::PatchError(msg)) => {
+                assert!(msg.contains("changed regions"), "{format:?}: {msg}");
+            }
+            other => panic!("{format:?}: expected a hunk-limit error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_fails_instead_of_collecting_more_hunks_than_the_limit() {
+        let cancel = AtomicBool::new(false);
+        let (source, target) = fragmented_pair();
+        let (source, target_src) = (SliceSource::from(source), SliceSource::from(target.clone()));
+        // Diff with impossible lengths, so every encoder has to recompute it.
+        let stale = DiffResult {
+            mode_used: DiffMode::Aligned,
+            left_len: 1,
+            right_len: 1,
+            hunks: Vec::new(),
+            differing_bytes: 0,
+            truncated: false,
+        };
+        for format in FORMATS {
+            let hunks = full_diff(&source, &target_src, format).hunks.len();
+            assert_eq!(hunks, 32, "{format:?}");
+
+            let limited =
+                export_patch_with_hunk_limit(&source, &target_src, format, hunks - 1, &cancel);
+            assert_too_many_hunks(limited, format);
+            let limited = encode_patch(&source, &target_src, &stale, format, hunks - 1, &cancel);
+            assert_too_many_hunks(limited, format);
+
+            // At the limit, both paths still produce a working patch.
+            let patch =
+                export_patch_with_hunk_limit(&source, &target_src, format, hunks, &cancel).unwrap();
+            assert_eq!(
+                apply_patch(&source, &patch, format).unwrap(),
+                target,
+                "{format:?}"
+            );
+            let patch = encode_patch(&source, &target_src, &stale, format, hunks, &cancel).unwrap();
+            assert_eq!(
+                apply_patch(&source, &patch, format).unwrap(),
+                target,
+                "{format:?}"
+            );
+        }
+
+        // A precomputed diff is not truncated by the recompute path, but a Unified-Hex export of
+        // it must still stay within the hunk count that the importer accepts.
+        let diff = full_diff(&source, &target_src, PatchFormat::UnifiedHex);
+        let hunks = diff.hunks.len();
+        let limited = encode_patch(
+            &source,
+            &target_src,
+            &diff,
+            PatchFormat::UnifiedHex,
+            hunks - 1,
+            &cancel,
+        );
+        assert_too_many_hunks(limited, PatchFormat::UnifiedHex);
+    }
+
+    #[test]
+    fn bps_export_of_a_truncation_needs_only_one_hunk() {
+        // Deleted bytes carry no payload, so a large truncation must stay exportable.
+        let cancel = AtomicBool::new(false);
+        let source: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let target = source[..100].to_vec();
+        let (source, target_src) = (SliceSource::from(source), SliceSource::from(target.clone()));
+        let patch =
+            export_patch_with_hunk_limit(&source, &target_src, PatchFormat::Bps, 1, &cancel)
+                .unwrap();
+        assert_eq!(
+            apply_patch(&source, &patch, PatchFormat::Bps).unwrap(),
+            target
+        );
+    }
+
+    #[test]
+    fn unified_hex_apply_rejects_more_hunks_than_the_limit() {
+        const LIMIT: usize = 64;
+        let source = SliceSource::from(vec![0u8; 4]);
+        let empty_hunk = "@@ -0x0,0 +0x0,0 @@\n";
+        let insert_hunk = "@@ -0x0,0 +0x0,1 @@\n+ 41\n";
+        for hunk in [empty_hunk, insert_hunk] {
+            let patch = hunk.repeat(LIMIT + 1);
+            match apply_unified_hex_with_hunk_limit(&source, patch.as_bytes(), LIMIT) {
+                Err(CoreError::PatchError(msg)) => {
+                    assert!(msg.contains("more than 64 hunks"), "{msg}");
+                }
+                other => panic!("expected a hunk-count error, got {other:?}"),
+            }
+        }
+
+        let patch = empty_hunk.repeat(LIMIT);
+        let out = apply_unified_hex_with_hunk_limit(&source, patch.as_bytes(), LIMIT).unwrap();
+        assert_eq!(out, vec![0u8; 4]);
+        let patch = insert_hunk.repeat(LIMIT);
+        let out = apply_unified_hex_with_hunk_limit(&source, patch.as_bytes(), LIMIT).unwrap();
+        let mut expected = vec![0x41u8; LIMIT];
+        expected.extend_from_slice(&[0u8; 4]);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn read_patch_file_enforces_the_limit_while_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.bps");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        assert_eq!(
+            read_patch_file_with_limit(&path, 64).unwrap(),
+            vec![7u8; 64]
+        );
+        let err = read_patch_file_with_limit(&path, 63).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+        assert!(err.to_string().contains("63 byte limit"), "{err}");
+
+        // Character devices and pipes report length 0, so only the bounded read stops them.
+        #[cfg(unix)]
+        {
+            let err = read_patch_file_with_limit(Path::new("/dev/zero"), 4096).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+        }
+    }
 }

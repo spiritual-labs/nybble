@@ -8,6 +8,8 @@ pub const MAX_REGEX_STATES: usize = 1024;
 pub const MAX_REGEX_REPEAT: usize = 64;
 /// Maximum byte length of a single regex match (also sets the streaming chunk overlap).
 pub const MAX_REGEX_MATCH_BYTES: usize = 4096;
+/// Maximum nesting depth of `(...)` groups, which bounds parser and compiler recursion.
+pub const MAX_REGEX_NESTING: usize = 128;
 
 /// 256-bit byte class predicate for `O(1)` ASCII/byte matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,8 @@ struct Parser<'a> {
     pos: usize,
     case_sensitive: bool,
     dot_matches_newline: bool,
+    /// Number of currently open `(` groups.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -85,6 +89,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             case_sensitive,
             dot_matches_newline: false,
+            depth: 0,
         }
     }
 
@@ -124,6 +129,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse(&mut self) -> Result<Ast, CoreError> {
+        check_group_nesting(self.src)?;
         self.parse_leading_flags()?;
         if self.pos >= self.src.len() {
             return Err(CoreError::InvalidRegexPattern(
@@ -304,6 +310,9 @@ impl<'a> Parser<'a> {
             ))),
             b'(' => {
                 let open_pos = self.pos;
+                if self.depth >= MAX_REGEX_NESTING {
+                    return Err(nesting_error(open_pos));
+                }
                 self.pos += 1;
                 if self.src[self.pos..].starts_with(b"?:") {
                     self.pos += 2;
@@ -317,7 +326,10 @@ impl<'a> Parser<'a> {
                         "empty group '()' at position {open_pos}"
                     )));
                 }
-                let inner = self.parse_alt()?;
+                self.depth += 1;
+                let inner = self.parse_alt();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.next_byte() != Some(b')') {
                     return Err(CoreError::InvalidRegexPattern(format!(
                         "unclosed '(' starting at position {open_pos}"
@@ -553,6 +565,52 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn nesting_error(pos: usize) -> CoreError {
+    CoreError::InvalidRegexPattern(format!(
+        "group nesting exceeds {MAX_REGEX_NESTING} levels at position {pos}"
+    ))
+}
+
+/// Rejects patterns nested deeper than [`MAX_REGEX_NESTING`] with a linear, non-recursive
+/// scan, so hostile input fails before reaching the recursive-descent parser (whose own
+/// depth counter remains the authoritative bound). Escaped bytes and `[...]` bodies are
+/// skipped exactly as the parser tokenizes them.
+fn check_group_nesting(src: &[u8]) -> Result<(), CoreError> {
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < src.len() {
+        match src[i] {
+            b'\\' => i += 1,
+            b'[' => {
+                i += 1;
+                if src.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                let mut first = true;
+                while i < src.len() {
+                    match src[i] {
+                        b']' if !first => break,
+                        b'\\' => i += 1,
+                        _ => {}
+                    }
+                    first = false;
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                if depth > MAX_REGEX_NESTING {
+                    return Err(nesting_error(i));
+                }
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn single_byte_of_class(cls: ByteClass) -> Option<u8> {
     let total_ones: u32 = cls.0.iter().map(|w| w.count_ones()).sum();
     if total_ones != 1 {
@@ -756,6 +814,28 @@ struct Thread {
 struct NfaScratch {
     visited_gen: Vec<u32>,
     gen_id: u32,
+    /// Reusable epsilon-closure stack, so following splits never allocates per step.
+    stack: Vec<usize>,
+}
+
+/// Outcome of [`CompiledRegex::pike_scan`].
+enum PikeScan {
+    Found(usize, usize),
+    NotFound,
+    /// A thread reached [`MAX_REGEX_MATCH_BYTES`] before any match was found.
+    AgedOut,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NFA_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one thread stepped over one input byte (test builds only).
+#[inline(always)]
+fn count_nfa_step() {
+    #[cfg(test)]
+    NFA_STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
 impl NfaScratch {
@@ -763,6 +843,7 @@ impl NfaScratch {
         Self {
             visited_gen: vec![0; num_states],
             gen_id: 0,
+            stack: Vec::with_capacity(16),
         }
     }
 
@@ -925,37 +1006,57 @@ impl CompiledRegex {
 
     /// PikeVM linear-time simulation starting scan at `scan_from`, bounding match length
     /// to [`MAX_REGEX_MATCH_BYTES`] without orphaning dominated shorter/younger matches.
+    ///
+    /// Threads die once they have consumed [`MAX_REGEX_MATCH_BYTES`] bytes, so each call
+    /// steps at most that many bytes past the start of the match it returns. Two threads that
+    /// reach the same state merge into the older (higher-priority) one; if that thread then
+    /// dies of age before any match is found, the younger starts it absorbed could still match
+    /// within their own budget. In that case the earliest end of any bounded match is located
+    /// first (merging into the youngest start instead), and the leftmost-first scan is rerun
+    /// from the earliest start that can reach it, where no thread can age out before that end.
     pub(crate) fn find_in_slice_from(
         &self,
         hay: &[u8],
         scan_from: usize,
     ) -> Option<(usize, usize)> {
-        let mut cur_scan = scan_from;
-        while cur_scan < hay.len() {
-            let (start, end) = self.find_in_slice_from_raw(hay, cur_scan)?;
-            let len = end.saturating_sub(start);
-            if len <= MAX_REGEX_MATCH_BYTES {
-                return Some((start, len));
-            }
-            let bounded_end = hay.len().min(start.saturating_add(MAX_REGEX_MATCH_BYTES));
-            if let Some((b_start, b_end)) = self.find_in_slice_from_raw(&hay[..bounded_end], start)
-            {
-                let b_len = b_end.saturating_sub(b_start);
-                if b_len <= MAX_REGEX_MATCH_BYTES {
-                    return Some((b_start, b_len));
+        let mut scratch = NfaScratch::new(self.insns.len());
+        let (start, end) = match self.pike_scan(hay, scan_from, true, &mut scratch) {
+            PikeScan::Found(start, end) => (start, end),
+            PikeScan::NotFound => return None,
+            PikeScan::AgedOut => {
+                let first_end = self.earliest_bounded_match_end(hay, scan_from, &mut scratch)?;
+                let rescan_from = scan_from.max(first_end.saturating_sub(MAX_REGEX_MATCH_BYTES));
+                match self.pike_scan(hay, rescan_from, false, &mut scratch) {
+                    PikeScan::Found(start, end) => (start, end),
+                    PikeScan::NotFound | PikeScan::AgedOut => return None,
                 }
             }
-            let min_next = end.saturating_sub(MAX_REGEX_MATCH_BYTES);
-            cur_scan = min_next.max(start.saturating_add(1));
-        }
-        None
+        };
+        Some((start, end - start))
     }
 
     fn find_in_slice_from_raw(&self, hay: &[u8], scan_from: usize) -> Option<(usize, usize)> {
-        if scan_from >= hay.len() {
-            return None;
-        }
         let mut scratch = NfaScratch::new(self.insns.len());
+        match self.pike_scan(hay, scan_from, false, &mut scratch) {
+            PikeScan::Found(start, end) => Some((start, end)),
+            PikeScan::NotFound | PikeScan::AgedOut => None,
+        }
+    }
+
+    /// Leftmost-first PikeVM from `scan_from` that drops any thread which has already
+    /// consumed [`MAX_REGEX_MATCH_BYTES`] bytes (exactly as `find_last_in_slice_cancel` does).
+    /// With `abort_on_unmatched_age`, returns [`PikeScan::AgedOut`] as soon as a thread is
+    /// dropped that way before any match has been recorded.
+    fn pike_scan(
+        &self,
+        hay: &[u8],
+        scan_from: usize,
+        abort_on_unmatched_age: bool,
+        scratch: &mut NfaScratch,
+    ) -> PikeScan {
+        if scan_from >= hay.len() {
+            return PikeScan::NotFound;
+        }
         let mut curr: Vec<Thread> = Vec::with_capacity(64);
         let mut next: Vec<Thread> = Vec::with_capacity(64);
         let mut best: Option<(usize, usize)> = None;
@@ -966,15 +1067,8 @@ impl CompiledRegex {
                 for t in &curr {
                     scratch.visited_gen[t.pc] = gen_id;
                 }
-                let _ = self.add_thread(
-                    &mut curr,
-                    self.start,
-                    pos,
-                    pos,
-                    gen_id,
-                    &mut scratch.visited_gen,
-                    &mut best,
-                );
+                let _ =
+                    self.add_thread(&mut curr, self.start, pos, pos, gen_id, scratch, &mut best);
             }
 
             if pos == hay.len() || curr.is_empty() {
@@ -989,17 +1083,16 @@ impl CompiledRegex {
             let gen_id = scratch.next_gen();
 
             for &t in &curr {
+                count_nfa_step();
+                if pos - t.start >= MAX_REGEX_MATCH_BYTES {
+                    if abort_on_unmatched_age && best.is_none() {
+                        return PikeScan::AgedOut;
+                    }
+                    continue;
+                }
                 if let Insn::Byte { cls, next: dst } = self.insns[t.pc]
                     && cls.contains(byte)
-                    && self.add_thread(
-                        &mut next,
-                        dst,
-                        t.start,
-                        pos + 1,
-                        gen_id,
-                        &mut scratch.visited_gen,
-                        &mut best,
-                    )
+                    && self.add_thread(&mut next, dst, t.start, pos + 1, gen_id, scratch, &mut best)
                 {
                     break;
                 }
@@ -1011,7 +1104,73 @@ impl CompiledRegex {
             }
         }
 
-        best
+        best.map_or(PikeScan::NotFound, |(start, end)| {
+            PikeScan::Found(start, end)
+        })
+    }
+
+    /// Returns the smallest end offset of any non-empty match of at most
+    /// [`MAX_REGEX_MATCH_BYTES`] bytes that starts at or after `scan_from`.
+    ///
+    /// Threads are kept youngest-first, so threads meeting in one state merge into the
+    /// youngest start, which has the most length budget left; aging can then never hide a
+    /// reachable match.
+    fn earliest_bounded_match_end(
+        &self,
+        hay: &[u8],
+        scan_from: usize,
+        scratch: &mut NfaScratch,
+    ) -> Option<usize> {
+        let mut curr: Vec<Thread> = Vec::with_capacity(64);
+        let mut next: Vec<Thread> = Vec::with_capacity(64);
+        let mut ignored = None;
+
+        for (pos, &byte) in hay.iter().enumerate().skip(scan_from) {
+            // A thread starting here is the youngest, so it claims its states first.
+            next.clear();
+            let gen_id = scratch.next_gen();
+            let _ = self.add_thread(
+                &mut next,
+                self.start,
+                pos,
+                pos,
+                gen_id,
+                scratch,
+                &mut ignored,
+            );
+            for &t in &curr {
+                if scratch.visited_gen[t.pc] != gen_id {
+                    scratch.visited_gen[t.pc] = gen_id;
+                    next.push(t);
+                }
+            }
+            std::mem::swap(&mut curr, &mut next);
+
+            next.clear();
+            let gen_id = scratch.next_gen();
+            for &t in &curr {
+                count_nfa_step();
+                if pos - t.start >= MAX_REGEX_MATCH_BYTES {
+                    continue;
+                }
+                if let Insn::Byte { cls, next: dst } = self.insns[t.pc]
+                    && cls.contains(byte)
+                    && self.add_thread(
+                        &mut next,
+                        dst,
+                        t.start,
+                        pos + 1,
+                        gen_id,
+                        scratch,
+                        &mut ignored,
+                    )
+                {
+                    return Some(pos + 1);
+                }
+            }
+            std::mem::swap(&mut curr, &mut next);
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1022,19 +1181,21 @@ impl CompiledRegex {
         start: usize,
         pos: usize,
         gen_id: u32,
-        visited_gen: &mut [u32],
+        scratch: &mut NfaScratch,
         best: &mut Option<(usize, usize)>,
     ) -> bool {
         if pc >= self.insns.len() {
             return false;
         }
-        // Small explicit stack avoids recursion depth issues on nested splits.
-        let mut stack = vec![pc];
+        // Explicit stack avoids recursion depth issues on nested splits.
+        let stack = &mut scratch.stack;
+        stack.clear();
+        stack.push(pc);
         while let Some(cur_pc) = stack.pop() {
-            if visited_gen[cur_pc] == gen_id {
+            if scratch.visited_gen[cur_pc] == gen_id {
                 continue;
             }
-            visited_gen[cur_pc] = gen_id;
+            scratch.visited_gen[cur_pc] = gen_id;
             match self.insns[cur_pc] {
                 Insn::Match => {
                     if pos > start {
@@ -1052,5 +1213,56 @@ impl CompiledRegex {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SearchQuery, SliceSource, search_all_matches};
+
+    /// Runs `f` and returns its result with the number of NFA thread steps it took.
+    fn count_steps<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        NFA_STEPS.with(|steps| steps.set(0));
+        let out = f();
+        (out, NFA_STEPS.with(|steps| steps.get()))
+    }
+
+    #[test]
+    fn greedy_loop_over_long_run_takes_linear_steps() {
+        let re = CompiledRegex::compile(r"\x00+", true).unwrap();
+        let mut steps_by_len = Vec::new();
+        for len in [256 * 1024, 512 * 1024] {
+            let hay = vec![0u8; len];
+            let (hits, steps) = count_steps(|| re.find_all_in_slice(&hay, usize::MAX));
+            assert_eq!(hits.len(), len / MAX_REGEX_MATCH_BYTES);
+            assert!(
+                hits.iter()
+                    .enumerate()
+                    .all(|(i, &m)| m == (i * MAX_REGEX_MATCH_BYTES, MAX_REGEX_MATCH_BYTES))
+            );
+            assert!(steps <= 2 * len as u64, "{steps} NFA steps for {len} bytes");
+            steps_by_len.push(steps);
+        }
+        // Doubling the input must roughly double the work, not quadruple it.
+        assert!(steps_by_len[1] <= 2 * steps_by_len[0] + 64);
+    }
+
+    #[test]
+    fn streaming_regex_search_over_padding_takes_linear_steps() {
+        // Crosses the 1 MiB search window so the streaming lookahead path is exercised.
+        let len = 1024 * 1024 + 8 * 1024;
+        let src = SliceSource::from(vec![0u8; len]);
+        let query = SearchQuery::Regex {
+            pattern: r"\x00+".to_owned(),
+            case_sensitive: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let (hits, steps) =
+            count_steps(|| search_all_matches(&src, &query, 0, usize::MAX, &cancel, |_| {}));
+        let hits = hits.unwrap();
+        assert_eq!(hits.len(), len / MAX_REGEX_MATCH_BYTES);
+        assert!(hits.iter().all(|m| m.len == MAX_REGEX_MATCH_BYTES));
+        assert!(steps <= 2 * len as u64, "{steps} NFA steps for {len} bytes");
     }
 }

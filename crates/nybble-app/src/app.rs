@@ -12321,7 +12321,7 @@ impl NybbleApp {
                 return Task::none();
             }
         }
-        let raw = match std::fs::read(path) {
+        let raw = match nybble_core::patch::read_patch_file(path) {
             Ok(b) => b,
             Err(e) => {
                 self.status_message = format!("Patch read failed: {e}");
