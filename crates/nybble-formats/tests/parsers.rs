@@ -2489,7 +2489,7 @@ fn ksy_file_import_rejects_files_over_the_size_limit() {
 /// The root `seq` holds `fan_out` fields of type `t1`, `t1`..`t4` each hold `fan_out` fields of the
 /// next type and `t5` holds `fan_out` `u1` fields: `fan_out^6` leaves in all.
 fn ksy_fan_out_document(fan_out: usize) -> String {
-    let mut ksy = String::from("meta:\n  id: fan_out\n  endian: le\nseq:\n");
+    let mut ksy = String::from("meta:\n  id: fan_out\n  endian: le\n  license: CC0-1.0\nseq:\n");
     for i in 0..fan_out {
         ksy.push_str(&format!("  - id: f{i}\n    type: t1\n"));
     }
@@ -2532,7 +2532,7 @@ fn ksy_importer_bounds_per_field_enum_copies() {
     // the cap on enum entries is covered by the unit tests in `ksy.rs`.
     let label = "x".repeat(512 * 1024);
     let ksy_with_fields = |fields: usize| {
-        let mut ksy = String::from("meta:\n  id: enum_amp\n  endian: le\nseq:\n");
+        let mut ksy = String::from("meta:\n  id: enum_amp\n  endian: le\n  license: MIT\nseq:\n");
         for i in 0..fields {
             ksy.push_str(&format!("  - id: f{i}\n    type: u1\n    enum: e\n"));
         }
@@ -2694,4 +2694,63 @@ fn pe_data_directories_stay_inside_the_optional_header() {
             assert!(dir.offset + dir.length <= opt_node.offset + opt_node.length);
         }
     }
+}
+
+#[test]
+fn ksy_importer_keeps_license_and_attribution_as_comments() {
+    // Regression: meta.license, meta.xref and copyright lines were dropped without a warning, so a
+    // converted schema lost the terms of the spec it came from.
+    let ksy = "# Copyright (c) 2019 Spec Author\n\
+               meta:\n  id: sample\n  title: Sample Format\n  license: GPL-3.0-or-later\n  endian: le\n\
+               \x20 xref:\n    wikidata: Q123\n    rfc: [1950, 1951]\n\
+               doc: |\n  A sample format.\n  Copyright (c) 2020 Example Author\n\
+               seq:\n  - id: a\n    type: u1\n";
+    let report = import_ksy_to_toml(ksy).unwrap();
+    for line in [
+        "# Source: Sample Format (id: sample)",
+        "# License: GPL-3.0-or-later",
+        "# Reference: wikidata: Q123",
+        "# Reference: rfc: 1950",
+        "# Reference: rfc: 1951",
+        "# Copyright (c) 2020 Example Author",
+        "# Copyright (c) 2019 Spec Author",
+    ] {
+        assert!(
+            report.toml.contains(line),
+            "missing {line:?} in:\n{}",
+            report.toml
+        );
+    }
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("meta.license `GPL-3.0-or-later` is not one of")),
+        "{:?}",
+        report.warnings
+    );
+
+    let spec = |license: &str| {
+        format!("meta:\n  id: lic\n  endian: le\n{license}seq:\n  - id: a\n    type: u1\n")
+    };
+    let license_warnings = |ksy: &str| {
+        import_ksy_to_toml(ksy)
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.starts_with("meta.license"))
+            .collect::<Vec<_>>()
+    };
+    assert!(license_warnings(&spec("  license: CC0-1.0\n")).is_empty());
+    assert!(license_warnings(&spec("  license: GPL-2.0-only OR MIT\n")).is_empty());
+    assert_eq!(
+        license_warnings(&spec("  license: MIT AND GPL-2.0-only\n")).len(),
+        1
+    );
+    let missing = license_warnings(&spec(""));
+    assert_eq!(missing.len(), 1);
+    assert!(
+        missing[0].starts_with("meta.license is missing"),
+        "{missing:?}"
+    );
 }

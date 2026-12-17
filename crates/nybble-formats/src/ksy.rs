@@ -15,6 +15,24 @@ const MAX_YAML_DEPTH: usize = 64;
 const MAX_KSY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Lower bound on the rendered size of one field (`{ name = "", kind = "u8" }`) besides its name.
 const MIN_RENDERED_FIELD_BYTES: usize = 24;
+/// Licenses a converted schema can be redistributed under as part of `MIT OR Apache-2.0` without
+/// further review. Any other `meta.license` (or a missing one) gets a warning.
+const COMPATIBLE_KSY_LICENSES: &[&str] = &[
+    "CC0-1.0",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+];
+/// Most provenance comment lines (source, license, references, copyright) copied into a schema.
+const MAX_PROVENANCE_LINES: usize = 32;
+/// Longest provenance comment line, in characters.
+const MAX_PROVENANCE_LINE_CHARS: usize = 200;
 
 /// Caps on what one conversion may produce. User types are expanded inline at every use and every
 /// enum-typed field renders its whole enum, so without them a few KiB of `.ksy` can describe a
@@ -67,7 +85,8 @@ pub struct KsyImportReport {
     pub toml: String,
     /// Number of top-level fields converted.
     pub field_count: usize,
-    /// Non-fatal conversion notes for dynamic `.ksy` features omitted or approximated.
+    /// Non-fatal conversion notes for dynamic `.ksy` features omitted or approximated, and for a
+    /// `meta.license` that is missing or not known to be compatible with `MIT OR Apache-2.0`.
     pub warnings: Vec<String>,
 }
 
@@ -130,6 +149,7 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
         .unwrap_or_else(|| humanize_ident(&id));
 
     let mut warnings = Vec::new();
+    let provenance = ksy_provenance(ksy_src, meta, &mut warnings);
     let endian = match meta.and_then(|m| match m {
         YamlValue::Map(entries) => map_get(entries, "endian"),
         _ => None,
@@ -240,6 +260,9 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
     let mut out = String::new();
     writeln!(out, "# Converted from Kaitai Struct (.ksy) specification")
         .expect("writing to String");
+    for line in &provenance {
+        writeln!(out, "# {}", sanitize_comment(line)).expect("writing to String");
+    }
     for w in &warnings {
         writeln!(out, "# NOTE: {}", sanitize_comment(w)).expect("writing to String");
     }
@@ -1970,9 +1993,129 @@ fn escape_toml(raw: &str) -> String {
     out
 }
 
+/// Collects where a `.ksy` spec came from and under which license, to keep as comments at the top
+/// of the converted schema: `meta.title`/`meta.id`, `meta.license`, `meta.xref` entries and
+/// copyright lines from `doc` text or YAML comments. Warns when `meta.license` is missing or not in
+/// [`COMPATIBLE_KSY_LICENSES`].
+fn ksy_provenance(
+    ksy_src: &str,
+    meta: Option<&YamlValue>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let meta_str = |key: &str| {
+        meta.and_then(|m| map_get_str(m, key))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let mut lines = Vec::new();
+    match (meta_str("title"), meta_str("id")) {
+        (Some(title), Some(id)) => lines.push(format!("Source: {title} (id: {id})")),
+        (Some(title), None) => lines.push(format!("Source: {title}")),
+        (None, Some(id)) => lines.push(format!("Source: {id}")),
+        (None, None) => {}
+    }
+    match meta_str("license") {
+        Some(license) => {
+            lines.push(format!("License: {license}"));
+            if !ksy_license_is_compatible(license) {
+                warnings.push(format!(
+                    "meta.license `{}` is not one of {}: check that its terms allow redistribution \
+                     under MIT OR Apache-2.0 before sharing or contributing this schema",
+                    truncate_chars(license, MAX_PROVENANCE_LINE_CHARS),
+                    COMPATIBLE_KSY_LICENSES.join(", ")
+                ));
+            }
+        }
+        None => warnings.push(
+            "meta.license is missing: check the upstream license before sharing or contributing \
+             this schema"
+                .to_owned(),
+        ),
+    }
+    if let Some(YamlValue::Map(meta_entries)) = meta
+        && let Some(YamlValue::Map(xrefs)) = map_get(meta_entries, "xref")
+    {
+        for (key, value) in xrefs {
+            let values = match value {
+                YamlValue::Seq(items) => items.iter().filter_map(yaml_scalar_text).collect(),
+                other => yaml_scalar_text(other).into_iter().collect::<Vec<_>>(),
+            };
+            for value in values {
+                lines.push(format!("Reference: {key}: {value}"));
+            }
+        }
+    }
+    // Copyright lines are usually in `doc` block scalars or YAML comments, which the YAML subset
+    // parser drops, so they are taken from the source text.
+    for raw in ksy_src.lines() {
+        let mut line = raw.trim();
+        line = line.strip_prefix('#').unwrap_or(line).trim_start();
+        for key in ["- doc:", "doc:"] {
+            if let Some(rest) = line.strip_prefix(key) {
+                line = rest;
+            }
+        }
+        let line = line.trim().trim_matches(['"', '\'']).trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("copyright") || lower.contains("(c) ") || line.contains('\u{a9}') {
+            lines.push(line.to_owned());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    lines.retain(|line| seen.insert(line.clone()));
+    lines.truncate(MAX_PROVENANCE_LINES);
+    lines
+        .into_iter()
+        .map(|line| truncate_chars(&line, MAX_PROVENANCE_LINE_CHARS))
+        .collect()
+}
+
+/// Whether an SPDX license expression has an alternative in [`COMPATIBLE_KSY_LICENSES`].
+/// Expressions that combine licenses with `AND` or add an exception with `WITH` always get a
+/// warning.
+fn ksy_license_is_compatible(expression: &str) -> bool {
+    let upper = expression.to_ascii_uppercase();
+    if upper.contains(" AND ") || upper.contains(" WITH ") {
+        return false;
+    }
+    expression
+        .split(['(', ')'])
+        .flat_map(|part| part.split(" OR ").flat_map(|p| p.split(" or ")))
+        .map(str::trim)
+        .any(|alternative| {
+            COMPATIBLE_KSY_LICENSES
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(alternative))
+        })
+}
+
+fn yaml_scalar_text(value: &YamlValue) -> Option<String> {
+    match value {
+        YamlValue::Str(text) | YamlValue::ByteStr { text, .. } => Some(text.trim().to_owned()),
+        YamlValue::Int(n) => Some(n.to_string()),
+        _ => None,
+    }
+    .filter(|text| !text.is_empty())
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 fn sanitize_comment(raw: &str) -> String {
     raw.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            // Control characters, and the invisible and bidirectional formatting characters that
+            // can make a comment read differently from what it contains.
+            let invisible = matches!(
+                c,
+                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            );
+            if c.is_control() || invisible { ' ' } else { c }
+        })
         .collect()
 }
 

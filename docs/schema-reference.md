@@ -1120,12 +1120,15 @@ To contribute a schema to the [`schemas/`](../schemas) folder, follow [Contribut
 
 `nybble import-ksy spec.ksy -o spec.toml` converts a [Kaitai Struct](https://kaitai.io/) specification into a schema; without `-o` it prints the schema. The conversion runs offline and does not execute anything from the `.ksy` file. Features without a declarative equivalent are left out or approximated, and each such change is printed as a `warning:` and kept as a `# NOTE:` comment at the top of the generated file. Always review the result.
 
+The converted file also keeps where the spec came from: its title and id, `meta/license`, the `meta/xref` references and any copyright lines become comments at the top. A missing `meta/license`, or one other than CC0-1.0, MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, 0BSD, ISC, Zlib or the Unlicense, gets a warning: check the spec's terms before you share the schema or contribute it to Nybble (see [CONTRIBUTING](../CONTRIBUTING.md)).
+
 ```yaml
 # sprite_pack.ksy
 meta:
   id: sprite_pack
   title: Sprite Pack
   file-extension: spk
+  license: CC0-1.0
   endian: le
 seq:
   - id: magic
@@ -1166,6 +1169,7 @@ OK sprite_pack.toml: Sprite Pack (id=sprite_pack, 1 magic(s), 6 root field(s))
 | Kaitai Struct | Nybble schema |
 | :--- | :--- |
 | `meta/id`, `meta/title` | `id` (lower case, other characters replaced by `_`), `name` |
+| `meta/license`, `meta/xref`, copyright lines | `# License:`, `# Reference:` and copyright comments at the top; a warning when the license is missing or not in the list above |
 | `meta/endian: le` or `be` | `endian`; when missing or computed, `"little"` with a note |
 | `meta/file-extension` | `extensions`, left out when magic rules were generated, because both would then have to match |
 | `contents` | a `[[magics]]` rule when the field's offset is fixed, and an `ascii` or `bytes` field with `color = "signature"` |

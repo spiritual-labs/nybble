@@ -53,7 +53,7 @@ On Unix/macOS, also confirm no GPU backend crept into the default dependency tre
 4. Add the file name to the `embed_schemas!` list in `crates/nybble-app/src/builtin_schemas.rs`, which compiles the schemas into `nybble` as built-in schemas. Keep the list in file-name order: a test checks that it names every `schemas/*.toml` file.
 5. Update `packaging/windows/nybble.wxs` if adding a new bundled schema to `schemas/` so Windows MSI builds include it.
 
-**Schemas based on someone else's spec:** if a schema is converted from, or based on, a third-party specification (for example a `.ksy` file from the Kaitai Struct format gallery), give the upstream URL and its license in the pull request, and keep both as comments at the top of the `.toml`. Add them by hand if `import-ksy` did not carry them over. Only specs under a license compatible with `MIT OR Apache-2.0` can be accepted, for example CC0-1.0, MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, or the Unlicense.
+**Schemas based on someone else's spec:** if a schema is converted from, or based on, a third-party specification (for example a `.ksy` file from the Kaitai Struct format gallery), give the upstream URL and its license in the pull request, and keep both as comments at the top of the `.toml`. `import-ksy` copies `meta.license`, `meta.xref` and copyright lines into such comments and warns when the license is missing or not one it knows to be compatible; add the upstream URL by hand. Only specs under a license compatible with `MIT OR Apache-2.0` can be accepted, for example CC0-1.0, MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, or the Unlicense.
 
 ## Fuzzing
 
