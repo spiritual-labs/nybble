@@ -557,9 +557,14 @@ fn validate_field(field: &FieldSpec, depth: usize) -> Result<(), SchemaError> {
 }
 
 /// Registry holding loaded declarative TOML format schemas.
+///
+/// Schemas registered with [`Self::register_fallback_toml`] form a fallback tier: matching
+/// tries every other schema first, by magic and then by extension, before any fallback.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaRegistry {
     schemas: Vec<Arc<SchemaSpec>>,
+    /// `schemas[..primary_len]` are the primary schemas; the rest are fallbacks.
+    primary_len: usize,
 }
 
 impl SchemaRegistry {
@@ -576,9 +581,10 @@ impl SchemaRegistry {
     /// Removes all loaded schemas from the registry.
     pub fn clear(&mut self) {
         self.schemas.clear();
+        self.primary_len = 0;
     }
 
-    /// Returns all registered schemas in match order.
+    /// Returns all registered schemas in match order (fallback schemas last).
     pub fn schemas(&self) -> &[Arc<SchemaSpec>] {
         &self.schemas
     }
@@ -589,6 +595,23 @@ impl SchemaRegistry {
         let spec = Arc::new(SchemaSpec::from_toml(toml_src)?);
         self.insert_spec(Arc::clone(&spec));
         Ok(spec)
+    }
+
+    /// Parses, validates, and registers a TOML schema string as a fallback, tried only after
+    /// every non-fallback schema. Returns `Ok(None)` without registering it when a schema with
+    /// the same `id` is already registered. A non-fallback schema registered later with the
+    /// same `id` replaces it.
+    pub fn register_fallback_toml(
+        &mut self,
+        toml_src: &str,
+    ) -> Result<Option<Arc<SchemaSpec>>, SchemaError> {
+        let spec = SchemaSpec::from_toml(toml_src)?;
+        if self.schemas.iter().any(|s| s.id == spec.id) {
+            return Ok(None);
+        }
+        let spec = Arc::new(spec);
+        self.schemas.push(Arc::clone(&spec));
+        Ok(Some(spec))
     }
 
     /// Loads and registers a `.toml` schema file.
@@ -666,21 +689,26 @@ impl SchemaRegistry {
     }
 
     /// Finds the highest-priority registered schema matching `source` (and optional `path`),
-    /// testing schemas with magic-byte rules before extension-only schemas.
+    /// testing schemas with magic-byte rules before extension-only schemas, and every
+    /// non-fallback schema before any fallback.
     pub fn find_matching_for_path(
         &self,
         source: &dyn ByteSource,
         path: Option<&Path>,
     ) -> Option<Arc<SchemaSpec>> {
-        self.schemas
-            .iter()
-            .find(|s| s.has_magic_rules() && s.matches_with_path(source, path))
-            .or_else(|| {
-                self.schemas.iter().find(|s| {
-                    !s.has_magic_rules() && !s.extensions.is_empty() && s.matches_extension(path)
+        self.tiers().into_iter().find_map(|schemas| {
+            schemas
+                .iter()
+                .find(|s| s.has_magic_rules() && s.matches_with_path(source, path))
+                .or_else(|| {
+                    schemas.iter().find(|s| {
+                        !s.has_magic_rules()
+                            && !s.extensions.is_empty()
+                            && s.matches_extension(path)
+                    })
                 })
-            })
-            .cloned()
+                .cloned()
+        })
     }
 
     /// Finds the highest-priority `override_builtin = true` schema matching `source` / `path`.
@@ -689,20 +717,22 @@ impl SchemaRegistry {
         source: &dyn ByteSource,
         path: Option<&Path>,
     ) -> Option<Arc<SchemaSpec>> {
-        self.schemas
-            .iter()
-            .find(|s| {
-                s.override_builtin && s.has_magic_rules() && s.matches_with_path(source, path)
-            })
-            .or_else(|| {
-                self.schemas.iter().find(|s| {
-                    s.override_builtin
-                        && !s.has_magic_rules()
-                        && !s.extensions.is_empty()
-                        && s.matches_extension(path)
+        self.tiers().into_iter().find_map(|schemas| {
+            schemas
+                .iter()
+                .find(|s| {
+                    s.override_builtin && s.has_magic_rules() && s.matches_with_path(source, path)
                 })
-            })
-            .cloned()
+                .or_else(|| {
+                    schemas.iter().find(|s| {
+                        s.override_builtin
+                            && !s.has_magic_rules()
+                            && !s.extensions.is_empty()
+                            && s.matches_extension(path)
+                    })
+                })
+                .cloned()
+        })
     }
 
     /// Finds the first registered schema whose magic rules match `source`.
@@ -710,11 +740,23 @@ impl SchemaRegistry {
         self.find_matching_for_path(source, None)
     }
 
+    /// The non-fallback schemas, then the fallback schemas, each in registration order.
+    fn tiers(&self) -> [&[Arc<SchemaSpec>]; 2] {
+        let (primary, fallback) = self.schemas.split_at(self.primary_len);
+        [primary, fallback]
+    }
+
     fn insert_spec(&mut self, spec: Arc<SchemaSpec>) {
-        if let Some(existing) = self.schemas.iter_mut().find(|s| s.id == spec.id) {
-            *existing = spec;
-        } else {
-            self.schemas.push(spec);
+        match self.schemas.iter().position(|s| s.id == spec.id) {
+            Some(idx) if idx < self.primary_len => self.schemas[idx] = spec,
+            existing => {
+                // A new schema, or one replacing a fallback, ends the non-fallback tier.
+                if let Some(idx) = existing {
+                    self.schemas.remove(idx);
+                }
+                self.schemas.insert(self.primary_len, spec);
+                self.primary_len += 1;
+            }
         }
     }
 }

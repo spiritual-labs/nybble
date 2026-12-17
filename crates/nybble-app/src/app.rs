@@ -35,6 +35,7 @@ use nybble_formats::{
     generate_starter_schema_toml, import_ksy_file, scan_integrity_issues_for_path,
 };
 
+use crate::builtin_schemas::{append_builtin_schemas, is_builtin};
 use crate::cli::{parse_offset, parse_u64_arg};
 use crate::config::{
     AppConfig, Bookmark, MemoryProfile, WorkspaceFile, WorkspaceTab, last_session_path,
@@ -406,7 +407,12 @@ impl std::fmt::Display for EditModeChoice {
 pub enum ParserChoice {
     Auto,
     Builtin(FormatKind),
-    Schema { id: String, name: String },
+    /// A loaded `.toml` schema; `builtin` marks one compiled into the binary.
+    Schema {
+        id: String,
+        name: String,
+        builtin: bool,
+    },
 }
 
 impl ParserChoice {
@@ -433,12 +439,13 @@ impl ParserChoice {
         Self::Builtin(FormatKind::Protobuf),
     ];
 
-    fn choices_with_schemas(registry: &SchemaRegistry) -> Vec<Self> {
+    fn choices_with_schemas(registry: &SchemaRegistry, builtins: &[Arc<SchemaSpec>]) -> Vec<Self> {
         let mut choices = Self::BUILTINS.to_vec();
         for spec in registry.schemas() {
             choices.push(Self::Schema {
                 id: spec.id.clone(),
                 name: spec.name.clone(),
+                builtin: is_builtin(builtins, spec),
             });
         }
         choices
@@ -450,6 +457,11 @@ impl std::fmt::Display for ParserChoice {
         match self {
             Self::Auto => f.write_str("Auto (Detect / Schema)"),
             Self::Builtin(fmt) => f.write_str(fmt.display_name()),
+            Self::Schema {
+                name,
+                builtin: true,
+                ..
+            } => write!(f, "Built-in schema: {name}"),
             Self::Schema { name, .. } => write!(f, "Schema: {name}"),
         }
     }
@@ -969,6 +981,8 @@ pub struct NybbleApp {
     parse_gen: u64,
     parse_pending: bool,
     schema_registry: SchemaRegistry,
+    /// Built-in schemas currently registered in `schema_registry` (see `is_builtin`).
+    builtin_schemas: Vec<Arc<SchemaSpec>>,
     explicit_schema: Option<Arc<SchemaSpec>>,
     explicit_schema_path: Option<PathBuf>,
     explicit_format: Option<FormatKind>,
@@ -1291,6 +1305,8 @@ impl NybbleApp {
                 }
             }
         }
+        // Built-ins go last: loaded schemas replace them by id and are matched first.
+        let builtin_schemas = append_builtin_schemas(&mut schema_registry);
 
         let mut app = Self {
             doc,
@@ -1300,6 +1316,7 @@ impl NybbleApp {
             parse_gen: 1,
             parse_pending: false,
             schema_registry,
+            builtin_schemas,
             explicit_schema,
             explicit_schema_path,
             explicit_format: cfg.format,
@@ -6506,7 +6523,7 @@ impl NybbleApp {
 
         card_col = card_col.push(menu_divider(mode)).push(
             row![
-                text("Schemas in this folder auto-detect on open (set override_builtin = true to override built-ins).")
+                text("Auto-detected on open. override_builtin = true runs before built-in parsers; a built-in schema's id replaces it.")
                     .size(10)
                     .color(theme::muted_text_color(mode)),
                 Space::new().width(Length::Fill),
@@ -9452,7 +9469,8 @@ impl NybbleApp {
             .map(|n| n.id)
             .collect();
         let active_node_id = self.parsed.deepest_node_at(self.cursor);
-        let parser_choices = ParserChoice::choices_with_schemas(&self.schema_registry);
+        let parser_choices =
+            ParserChoice::choices_with_schemas(&self.schema_registry, &self.builtin_schemas);
         let mut tree_header = column![
             row![
                 text("Structure").size(14),
@@ -9481,16 +9499,7 @@ impl NybbleApp {
             .align_y(Alignment::Center),
             pick_list(
                 parser_choices,
-                if let Some(spec) = &self.explicit_schema {
-                    Some(ParserChoice::Schema {
-                        id: spec.id.clone(),
-                        name: spec.name.clone(),
-                    })
-                } else if let Some(fmt) = self.explicit_format {
-                    Some(ParserChoice::Builtin(fmt))
-                } else {
-                    Some(ParserChoice::Auto)
-                },
+                Some(self.selected_parser_choice()),
                 Message::SelectParser,
             )
             .width(Length::Fill)
@@ -10571,24 +10580,55 @@ impl NybbleApp {
         self.parse_gen = self.parse_gen.saturating_add(1);
         self.parse_pending = true;
         let generation = self.parse_gen;
+        let parse = self.structure_parse_job();
+        Task::perform(
+            async move { (generation, parse()) },
+            |(generation, parsed)| Message::ParsedCompleted(generation, parsed),
+        )
+    }
+
+    /// Captures what the Structure parse of the active document needs. `spawn_parse_task`
+    /// runs the returned job in the background.
+    fn structure_parse_job(&self) -> impl FnOnce() -> ParsedDocument + Send + 'static {
         let snap = self.doc.snapshot();
         let doc_path = self.doc.path().map(Path::to_path_buf);
         let explicit_fmt = self.explicit_format;
         let explicit = self.explicit_schema.clone();
         let registry = self.schema_registry.clone();
-        Task::perform(
-            async move {
-                let parsed = parse_document_for_path(
-                    &snap,
-                    doc_path.as_deref(),
-                    explicit_fmt,
-                    explicit.as_deref(),
-                    &registry,
-                );
-                (generation, parsed)
-            },
-            |(generation, parsed)| Message::ParsedCompleted(generation, parsed),
-        )
+        let builtins = self.builtin_schemas.clone();
+        move || {
+            let mut parsed = parse_document_for_path(
+                &snap,
+                doc_path.as_deref(),
+                explicit_fmt,
+                explicit.as_deref(),
+                &registry,
+            );
+            mark_builtin_schema_label(
+                &mut parsed,
+                &snap,
+                doc_path.as_deref(),
+                explicit.as_ref(),
+                &registry,
+                &builtins,
+            );
+            parsed
+        }
+    }
+
+    /// The Structure panel's parser list entry for the active document.
+    fn selected_parser_choice(&self) -> ParserChoice {
+        if let Some(spec) = &self.explicit_schema {
+            ParserChoice::Schema {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                builtin: is_builtin(&self.builtin_schemas, spec),
+            }
+        } else if let Some(fmt) = self.explicit_format {
+            ParserChoice::Builtin(fmt)
+        } else {
+            ParserChoice::Auto
+        }
     }
 
     fn clear_integrity_checklist(&mut self) {
@@ -11046,15 +11086,37 @@ impl NybbleApp {
             }
             tab.needs_parse = true;
         }
+        // Built-ins go last: loaded schemas replace them by id and are matched first.
+        self.builtin_schemas = append_builtin_schemas(&mut self.schema_registry);
+        let builtin_total = self.builtin_schemas.len();
+        // A schema picked from the parser list (a built-in or `--schema` dir schema) has no
+        // file to reload: look it up again by id, so a schema that now has that id is used,
+        // and fall back to auto-detect if none does.
+        let registry = &self.schema_registry;
+        let refresh = |schema: &mut Option<Arc<SchemaSpec>>, path: &Option<PathBuf>| {
+            if path.is_none()
+                && let Some(spec) = schema.as_ref()
+            {
+                *schema = registry.find_by_id(&spec.id);
+            }
+        };
+        refresh(&mut self.explicit_schema, &self.explicit_schema_path);
+        for tab in self
+            .tabs_before
+            .iter_mut()
+            .chain(self.tabs_after.iter_mut())
+        {
+            refresh(&mut tab.explicit_schema, &tab.explicit_schema_path);
+        }
         self.refresh_installed_schema_catalog();
 
         self.status_message = if let Some(err) = first_error {
             format!(
-                "Reloaded {loaded_total} schema(s) ({error_total} error(s)): {}",
+                "Reloaded {loaded_total} schema(s) + {builtin_total} built-in ({error_total} error(s)): {}",
                 truncate_chars(&err, 96)
             )
         } else {
-            format!("Reloaded {loaded_total} schema(s)")
+            format!("Reloaded {loaded_total} schema(s) + {builtin_total} built-in")
         };
         self.spawn_parse_task()
     }
@@ -14898,6 +14960,32 @@ fn parse_document_for_path(
     }
 }
 
+/// Appends " · built-in schema" to the format label when one of `builtins` produced
+/// `parsed`, so the Structure header does not present a built-in match as a user schema.
+fn mark_builtin_schema_label(
+    parsed: &mut ParsedDocument,
+    source: &dyn ByteSource,
+    path: Option<&Path>,
+    explicit_schema: Option<&Arc<SchemaSpec>>,
+    registry: &SchemaRegistry,
+    builtins: &[Arc<SchemaSpec>],
+) {
+    if parsed.format != FormatKind::Custom {
+        return;
+    }
+    // Without an explicit schema, a custom parse came from the first override match or else
+    // the first auto-detect match (as in `ParsedDocument::parse_with_schemas_for_path`).
+    let used = match explicit_schema {
+        Some(spec) => Some(Arc::clone(spec)),
+        None => registry
+            .find_override_matching(source, path)
+            .or_else(|| registry.find_matching_for_path(source, path)),
+    };
+    if used.is_some_and(|spec| is_builtin(builtins, &spec)) {
+        parsed.format_label.push_str(" · built-in schema");
+    }
+}
+
 fn sanitize_schema_filename(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = true;
@@ -16729,6 +16817,140 @@ color = "signature"
         let _ = app.update(Message::ReloadSchemas);
         assert!(app.status_message.contains("1 error(s)"));
         assert!(app.status_message.contains("broken.toml"));
+    }
+
+    #[test]
+    fn builtin_schemas_parse_with_empty_config_and_are_labelled_as_built_in() {
+        use super::ParserChoice;
+
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mut qoi = b"qoif".to_vec();
+        qoi.extend_from_slice(&64u32.to_be_bytes());
+        qoi.extend_from_slice(&32u32.to_be_bytes());
+        qoi.extend_from_slice(&[4, 0, 0xFE, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let first = dir.path().join("first.qoi");
+        let second = dir.path().join("second.qoi");
+        std::fs::write(&first, &qoi).unwrap();
+        std::fs::write(&second, &qoi).unwrap();
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![first, second],
+            bytes_per_row: Some(16),
+            config_dir: Some(cfg_dir.clone()),
+            ..LaunchConfig::default()
+        });
+        // The Structure header label of the parse that `spawn_parse_task` runs.
+        let structure_label = |app: &NybbleApp| (app.structure_parse_job())().format_label;
+        let choices = |app: &NybbleApp| {
+            ParserChoice::choices_with_schemas(&app.schema_registry, &app.builtin_schemas)
+        };
+        assert_eq!(structure_label(&app), "QOI Image · built-in schema");
+        let qoi_choice = choices(&app)
+            .into_iter()
+            .find(|c| matches!(c, ParserChoice::Schema { id, .. } if id == "qoi"))
+            .unwrap();
+        assert_eq!(qoi_choice.to_string(), "Built-in schema: QOI Image");
+
+        // Choosing the built-in from the parser list keeps it marked as built-in. Do it in
+        // both tabs, so that the reload below finds it in the active and in a background tab.
+        for next_tab in [1, 0] {
+            let _ = app.update(Message::SelectParser(qoi_choice.clone()));
+            assert_eq!(structure_label(&app), "QOI Image · built-in schema");
+            assert_eq!(app.selected_parser_choice(), qoi_choice);
+            let _ = app.update(Message::SwitchTab(next_tab));
+        }
+
+        // A user schema with the same id replaces the built-in after a reload, including
+        // where the built-in had been chosen from the parser list.
+        let schemas_dir = user_schemas_dir(&cfg_dir);
+        std::fs::create_dir_all(&schemas_dir).unwrap();
+        let user_qoi = schemas_dir.join("qoi.toml");
+        std::fs::write(
+            &user_qoi,
+            "name = \"My QOI\"\nid = \"qoi\"\n[[magics]]\noffset = 0\nhex = \"71 6F 69 66\"\n[[fields]]\nname = \"Magic\"\nkind = \"u32\"\n",
+        )
+        .unwrap();
+        let _ = app.update(Message::ReloadSchemas);
+        let builtin_count = crate::builtin_schemas::BUILTIN_SCHEMAS.len() - 1;
+        assert!(
+            app.status_message
+                .contains(&format!("Reloaded 1 schema(s) + {builtin_count} built-in")),
+            "{}",
+            app.status_message
+        );
+        for next_tab in [1, 0] {
+            assert_eq!(structure_label(&app), "My QOI");
+            let selected = app.selected_parser_choice();
+            assert_eq!(selected.to_string(), "Schema: My QOI");
+            assert!(choices(&app).contains(&selected));
+            let _ = app.update(Message::SwitchTab(next_tab));
+        }
+        let labels: Vec<String> = choices(&app).iter().map(ToString::to_string).collect();
+        assert!(
+            labels.contains(&"Built-in schema: Windows Bitmap (BMP)".to_owned()),
+            "{labels:?}"
+        );
+        // User schemas are listed before the built-ins they rank above.
+        let user_pos = labels.iter().position(|l| l == "Schema: My QOI").unwrap();
+        let first_builtin = labels
+            .iter()
+            .position(|l| l.starts_with("Built-in schema:"))
+            .unwrap();
+        assert!(user_pos < first_builtin);
+
+        // Without the user schema the built-in comes back for the chosen parser.
+        std::fs::remove_file(&user_qoi).unwrap();
+        let _ = app.update(Message::ReloadSchemas);
+        assert_eq!(structure_label(&app), "QOI Image · built-in schema");
+        assert_eq!(app.selected_parser_choice(), qoi_choice);
+    }
+
+    #[test]
+    fn reload_falls_back_to_auto_detect_when_a_listed_schema_is_gone() {
+        use super::ParserChoice;
+
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let arg_dir = dir.path().join("arg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&arg_dir).unwrap();
+        let team = arg_dir.join("team.toml");
+        std::fs::write(
+            &team,
+            "name = \"Team QOI\"\nid = \"team-qoi\"\n[[magics]]\noffset = 0\nhex = \"71 6F 69 66\"\n[[fields]]\nname = \"Magic\"\nkind = \"u32\"\n",
+        )
+        .unwrap();
+        let qoi_path = dir.path().join("a.qoi");
+        let mut qoi = b"qoif".to_vec();
+        qoi.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        std::fs::write(&qoi_path, qoi).unwrap();
+
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![qoi_path],
+            schema: Some(arg_dir),
+            config_dir: Some(cfg_dir),
+            ..LaunchConfig::default()
+        });
+        // The --schema dir schema is matched before the built-in QOI schema.
+        assert_eq!((app.structure_parse_job())().format_label, "Team QOI");
+        let team_choice = ParserChoice::Schema {
+            id: "team-qoi".to_owned(),
+            name: "Team QOI".to_owned(),
+            builtin: false,
+        };
+        let _ = app.update(Message::SelectParser(team_choice.clone()));
+        assert_eq!(app.selected_parser_choice(), team_choice);
+
+        std::fs::remove_file(&team).unwrap();
+        let _ = app.update(Message::ReloadSchemas);
+        assert!(app.explicit_schema.is_none());
+        assert_eq!(app.selected_parser_choice(), ParserChoice::Auto);
+        assert_eq!(
+            (app.structure_parse_job())().format_label,
+            "QOI Image · built-in schema"
+        );
     }
 
     #[test]
@@ -18827,6 +19049,7 @@ kind = "u32"
         let _ = app.update(Message::SelectParser(super::ParserChoice::Schema {
             id: "png-ov".to_owned(),
             name: "PngOverride".to_owned(),
+            builtin: false,
         }));
         assert_eq!(
             app.explicit_schema.as_ref().map(|s| s.id.as_str()),

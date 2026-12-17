@@ -18,6 +18,7 @@ use nybble_formats::{
     StructureNode, export_layout, import_ksy_file,
 };
 
+use crate::builtin_schemas::{append_builtin_schemas, is_builtin};
 use crate::cli::parse_u64_arg;
 use crate::config::{default_config_dir, user_schemas_dir};
 
@@ -42,6 +43,13 @@ fn open_cli_source(path: &Path) -> Result<Document, String> {
     }
 }
 
+/// User schema directory for a real CLI run: `<config dir>/schemas`, where the config dir
+/// honours `NYBBLE_CONFIG_DIR`. Only the `run_*` entry points read it; the public
+/// `*_to_writer*` functions never do, so tests do not depend on the real config dir.
+fn cli_user_schemas_dir() -> Option<PathBuf> {
+    default_config_dir().map(|dir| user_schemas_dir(&dir))
+}
+
 pub fn run_inspect(
     file: &Path,
     json: bool,
@@ -50,8 +58,18 @@ pub fn run_inspect(
     depth: usize,
     export: Option<&str>,
 ) -> Result<(), String> {
+    let user_schemas = cli_user_schemas_dir();
     let mut out = std::io::stdout().lock();
-    inspect_to_writer_with_export(file, json, schema, format, depth, export, &mut out)
+    inspect_with_user_schemas(
+        file,
+        json,
+        schema,
+        format,
+        depth,
+        export,
+        user_schemas.as_deref(),
+        &mut out,
+    )
 }
 
 #[cfg(test)]
@@ -66,6 +84,9 @@ pub fn inspect_to_writer(
     inspect_to_writer_with_export(file, json, schema, format, depth, None, out)
 }
 
+/// `nybble inspect` without a user schema dir: auto-detection uses the built-in schemas and,
+/// with `schema` set to a directory, the schemas in it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn inspect_to_writer_with_export(
     file: &Path,
     json: bool,
@@ -73,6 +94,22 @@ pub fn inspect_to_writer_with_export(
     format: Option<&str>,
     depth: usize,
     export: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    inspect_with_user_schemas(file, json, schema, format, depth, export, None, out)
+}
+
+/// [`inspect_to_writer_with_export`] that also auto-detects with the schemas in
+/// `user_schema_dir` when `schema` is `None` (see [`parse_with_schema_resolution`]).
+#[allow(clippy::too_many_arguments)]
+fn inspect_with_user_schemas(
+    file: &Path,
+    json: bool,
+    schema: Option<&Path>,
+    format: Option<&str>,
+    depth: usize,
+    export: Option<&str>,
+    user_schema_dir: Option<&Path>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     if format.is_some() && schema.is_some() {
@@ -93,7 +130,7 @@ pub fn inspect_to_writer_with_export(
     let doc = open_cli_source(file)?;
     let limits = ParseLimits::default();
 
-    let (parsed, active_schema): (ParsedDocument, Option<Arc<SchemaSpec>>) =
+    let (parsed, matched_schema): (ParsedDocument, Option<MatchedSchema>) =
         if let Some(fmt_str) = format {
             let fmt = FormatKind::from_cli_name(fmt_str).ok_or_else(|| {
                 format!(
@@ -106,7 +143,7 @@ pub fn inspect_to_writer_with_export(
             p.expand_to_depth(&doc, depth.min(8), 8192);
             (p, None)
         } else {
-            parse_with_schema_resolution(&doc, schema, limits, depth.min(8), 8192)?
+            parse_with_schema_resolution(&doc, schema, user_schema_dir, limits, depth.min(8), 8192)?
         };
 
     if let Some(exp_fmt) = export_fmt {
@@ -117,7 +154,8 @@ pub fn inspect_to_writer_with_export(
                 .and_then(|s| s.to_str())
                 .map_or_else(|| file.to_string_lossy().into_owned(), str::to_owned)
         };
-        let rendered = export_layout(&parsed, active_schema.as_deref(), &source_name, exp_fmt);
+        let active_schema = matched_schema.as_ref().map(|m| m.spec.as_ref());
+        let rendered = export_layout(&parsed, active_schema, &source_name, exp_fmt);
         out.write_all(rendered.as_bytes())
             .map_err(|e| format!("stdout write error: {e}"))?;
         if !rendered.ends_with('\n') {
@@ -128,7 +166,7 @@ pub fn inspect_to_writer_with_export(
     }
 
     if json {
-        write_inspect_json(file, doc.len(), &parsed, out)
+        write_inspect_json(file, doc.len(), &parsed, matched_schema.as_ref(), out)
             .map_err(|e| format!("stdout write error: {e}"))?;
     } else {
         writeln!(
@@ -141,6 +179,19 @@ pub fn inspect_to_writer_with_export(
             parsed.total_loaded_nodes()
         )
         .map_err(|e| format!("stdout write error: {e}"))?;
+        // Say which schema auto-detection picked and where it came from, so a built-in match
+        // is never mistaken for a user schema. `--schema FILE` names its schema already.
+        if let Some(m) = &matched_schema
+            && m.origin != SchemaOrigin::SchemaFile
+        {
+            writeln!(
+                out,
+                "Schema: {} ({})",
+                m.spec.id.escape_debug(),
+                m.origin.label()
+            )
+            .map_err(|e| format!("stdout write error: {e}"))?;
+        }
         if parsed.roots.is_empty() {
             writeln!(out, "  (no structured headers recognized)")
                 .map_err(|e| format!("stdout write error: {e}"))?;
@@ -178,17 +229,28 @@ fn write_inspect_json(
     file: &Path,
     size: u64,
     parsed: &ParsedDocument,
+    schema: Option<&MatchedSchema>,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     let file_str = file.to_string_lossy();
     write!(
         out,
-        "{{\"file\":{},\"size\":{size},\"format\":{},\"format_id\":{},\"total_nodes\":{},\"nodes\":[",
+        "{{\"file\":{},\"size\":{size},\"format\":{},\"format_id\":{},\"total_nodes\":{},",
         json_quote(&file_str),
         json_quote(&parsed.format_label),
         json_quote(parsed.format.cli_name()),
         parsed.total_loaded_nodes()
     )?;
+    match schema {
+        Some(m) => write!(
+            out,
+            "\"schema\":{{\"id\":{},\"source\":{}}},",
+            json_quote(&m.spec.id),
+            json_quote(m.origin.label())
+        )?,
+        None => out.write_all(b"\"schema\":null,")?,
+    }
+    out.write_all(b"\"nodes\":[")?;
     for (idx, node) in parsed.roots.iter().enumerate() {
         if idx > 0 {
             out.write_all(b",")?;
@@ -237,35 +299,96 @@ fn parse_registry_for_doc(
     (parsed, matched)
 }
 
+/// Where the declarative schema behind a CLI parse came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaOrigin {
+    /// Compiled into the binary from the workspace `schemas/` directory.
+    BuiltIn,
+    /// The user schema directory (`<config dir>/schemas`).
+    User,
+    /// A schema in the `--schema` directory.
+    SchemaDir,
+    /// The `--schema` file, applied without auto-detection.
+    SchemaFile,
+}
+
+impl SchemaOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "built-in",
+            Self::User => "user",
+            Self::SchemaDir | Self::SchemaFile => "--schema",
+        }
+    }
+}
+
+/// The declarative schema a CLI parse used, and where it came from.
+struct MatchedSchema {
+    spec: Arc<SchemaSpec>,
+    origin: SchemaOrigin,
+}
+
+/// Adds the built-in schemas to `reg` as fallbacks below the schemas already in it (which
+/// came from `loaded`), parses `doc`, and reports which schema matched and where it came from.
+fn parse_registry_with_builtins(
+    doc: &Document,
+    limits: ParseLimits,
+    mut reg: SchemaRegistry,
+    loaded: SchemaOrigin,
+) -> (ParsedDocument, Option<MatchedSchema>) {
+    let builtins = append_builtin_schemas(&mut reg);
+    let (parsed, matched) = parse_registry_for_doc(doc, limits, &reg);
+    let matched = matched.map(|spec| {
+        let origin = if is_builtin(&builtins, &spec) {
+            SchemaOrigin::BuiltIn
+        } else {
+            loaded
+        };
+        MatchedSchema { spec, origin }
+    });
+    (parsed, matched)
+}
+
+/// Parses `doc` with the schema sources the CLI uses, highest precedence first:
+///
+/// - `--schema FILE`: only that schema, applied to the whole file.
+/// - `--schema DIR`: the schemas in DIR, then the built-in schemas. The user schema dir is
+///   not read, so scripted runs do not depend on the machine's config.
+/// - no `--schema`: the schemas in `user_schema_dir`, then the built-in schemas.
+///
+/// A built-in schema is skipped when a loaded schema has the same `id`, and auto-detection
+/// tries every loaded schema, by magic and then by extension, before any built-in (see
+/// [`crate::builtin_schemas`]).
 fn parse_with_schema_resolution(
     doc: &Document,
     schema: Option<&Path>,
+    user_schema_dir: Option<&Path>,
     limits: ParseLimits,
     depth: usize,
     max_nodes: usize,
-) -> Result<(ParsedDocument, Option<Arc<SchemaSpec>>), String> {
+) -> Result<(ParsedDocument, Option<MatchedSchema>), String> {
     let (mut parsed, matched) = if let Some(schema_path) = schema {
         let mut reg = SchemaRegistry::new();
         if schema_path.is_dir() {
             reg.load_dir(schema_path)
                 .map_err(|e| format!("failed to load schema dir {}: {e}", schema_path.display()))?;
-            parse_registry_for_doc(doc, limits, &reg)
+            parse_registry_with_builtins(doc, limits, reg, SchemaOrigin::SchemaDir)
         } else {
             let spec = reg
                 .load_file(schema_path)
                 .map_err(|e| format!("failed to load schema {}: {e}", schema_path.display()))?;
             let p = ParsedDocument::parse_with_schema(doc, limits, &spec);
-            (p, Some(spec))
+            let origin = SchemaOrigin::SchemaFile;
+            (p, Some(MatchedSchema { spec, origin }))
         }
     } else {
         let mut reg = SchemaRegistry::new();
-        if let Some(cfg_dir) = default_config_dir() {
-            let udir = user_schemas_dir(&cfg_dir);
-            if udir.is_dir() {
-                let _ = reg.load_dir_lenient(&udir);
-            }
+        if let Some(udir) = user_schema_dir
+            && udir.is_dir()
+        {
+            let _ = reg.load_dir_lenient(udir);
         }
-        parse_registry_for_doc(doc, limits, &reg)
+        parse_registry_with_builtins(doc, limits, reg, SchemaOrigin::User)
     };
     parsed.expand_to_depth(doc, depth, max_nodes);
     Ok((parsed, matched))
@@ -274,11 +397,13 @@ fn parse_with_schema_resolution(
 fn parse_document_with_optional_schema(
     doc: &Document,
     schema: Option<&Path>,
+    user_schema_dir: Option<&Path>,
     limits: ParseLimits,
     depth: usize,
     max_nodes: usize,
 ) -> Result<ParsedDocument, String> {
-    parse_with_schema_resolution(doc, schema, limits, depth, max_nodes).map(|(p, _)| p)
+    parse_with_schema_resolution(doc, schema, user_schema_dir, limits, depth, max_nodes)
+        .map(|(p, _)| p)
 }
 
 /// Headless CLI diff gating & analysis options.
@@ -314,8 +439,19 @@ pub fn run_diff(
     json: bool,
     opts: DiffCliOptions,
 ) -> Result<(), String> {
+    let user_schemas = cli_user_schemas_dir();
     let mut out = std::io::stdout().lock();
-    diff_to_writer_with_options(left, right, mode, export, format, json, opts, &mut out)
+    diff_with_user_schemas(
+        left,
+        right,
+        mode,
+        export,
+        format,
+        json,
+        opts,
+        user_schemas.as_deref(),
+        &mut out,
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -340,6 +476,9 @@ pub fn diff_to_writer(
     )
 }
 
+/// `nybble diff` without a user schema dir: section attribution uses `opts.schema`, or else
+/// the built-in schemas.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn diff_to_writer_with_options(
     left: &Path,
@@ -349,6 +488,23 @@ pub fn diff_to_writer_with_options(
     format: Option<&str>,
     json: bool,
     opts: DiffCliOptions,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    diff_with_user_schemas(left, right, mode, export, format, json, opts, None, out)
+}
+
+/// [`diff_to_writer_with_options`] that also attributes sections with the schemas in
+/// `user_schema_dir` when `opts.schema` is `None` (see [`parse_with_schema_resolution`]).
+#[allow(clippy::too_many_arguments)]
+fn diff_with_user_schemas(
+    left: &Path,
+    right: &Path,
+    mode: &str,
+    export: Option<&Path>,
+    format: Option<&str>,
+    json: bool,
+    opts: DiffCliOptions,
+    user_schema_dir: Option<&Path>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     if json && opts.markdown {
@@ -409,6 +565,7 @@ pub fn diff_to_writer_with_options(
         Some(extract_attributed_sections(
             &left_doc,
             opts.schema.as_deref(),
+            user_schema_dir,
         )?)
     } else {
         None
@@ -420,9 +577,17 @@ pub fn diff_to_writer_with_options(
 
     let string_diff = if opts.diff_strings {
         let right_sections = if let Some(schema_path) = opts.schema.as_deref() {
-            Some(extract_attributed_sections(&right_doc, Some(schema_path))?)
+            Some(extract_attributed_sections(
+                &right_doc,
+                Some(schema_path),
+                user_schema_dir,
+            )?)
         } else if use_sections {
-            Some(extract_attributed_sections(&right_doc, None)?)
+            Some(extract_attributed_sections(
+                &right_doc,
+                None,
+                user_schema_dir,
+            )?)
         } else {
             None
         };
@@ -783,8 +948,16 @@ fn winning_section_at(
 fn extract_attributed_sections(
     doc: &Document,
     schema: Option<&Path>,
+    user_schema_dir: Option<&Path>,
 ) -> Result<Vec<SectionSpanEntry>, String> {
-    let parsed = parse_document_with_optional_schema(doc, schema, ParseLimits::default(), 4, 2048)?;
+    let parsed = parse_document_with_optional_schema(
+        doc,
+        schema,
+        user_schema_dir,
+        ParseLimits::default(),
+        4,
+        2048,
+    )?;
     let mut sections: Vec<SectionSpanEntry> = Vec::new();
     for root in &parsed.roots {
         collect_attributed_sections(root, "", None, &mut sections);
@@ -2748,6 +2921,219 @@ len = 16
         let qoi_c_str = String::from_utf8(qoi_c).unwrap();
         assert!(qoi_c_str.contains("} QoiHeader;"));
         assert!(!qoi_c_str.contains("NybbleLayout"));
+    }
+
+    #[test]
+    fn cli_user_schemas_come_only_from_the_dir_passed_in() {
+        use super::inspect_with_user_schemas;
+        let dir = tempfile::tempdir().unwrap();
+        // An installed user schema that takes over PNG files (override_builtin).
+        let user_dir = dir.path().join("schemas");
+        std::fs::create_dir(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("my_png.toml"),
+            "name = \"My PNG\"\nid = \"my-png\"\noverride_builtin = true\n[[magics]]\noffset = 0\nhex = \"89 50 4E 47\"\n[[fields]]\nname = \"Sig\"\nkind = \"u32\"\n",
+        )
+        .unwrap();
+        let png_path = dir.path().join("demo.png");
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&png_path, &png).unwrap();
+
+        let inspect = |user_schema_dir: Option<&std::path::Path>| {
+            let mut buf = Vec::new();
+            inspect_with_user_schemas(
+                &png_path,
+                false,
+                None,
+                None,
+                1,
+                None,
+                user_schema_dir,
+                &mut buf,
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        // Without a user schema dir nothing from any config dir is read.
+        assert!(inspect(None).contains("Format: PNG (png)"));
+        let with_user = inspect(Some(&user_dir));
+        assert!(with_user.contains("Format: My PNG (custom)"));
+        assert!(with_user.contains("Schema: my-png (user)"));
+    }
+
+    #[test]
+    fn cli_builtin_schemas_parse_by_default_and_rank_below_loaded_schemas() {
+        use super::inspect_with_user_schemas;
+        let dir = tempfile::tempdir().unwrap();
+        let qoi_path = dir.path().join("sample.qoi");
+        let mut qoi = b"qoif".to_vec();
+        qoi.extend_from_slice(&64u32.to_be_bytes());
+        qoi.extend_from_slice(&32u32.to_be_bytes());
+        qoi.extend_from_slice(&[4, 0, 0xFE, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 1]);
+        std::fs::write(&qoi_path, &qoi).unwrap();
+        let png_path = dir.path().join("plain.png");
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&png_path, &png).unwrap();
+
+        let run = |file: &std::path::Path,
+                   json: bool,
+                   schema: Option<&std::path::Path>,
+                   user_schema_dir: Option<&std::path::Path>| {
+            let mut buf = Vec::new();
+            inspect_with_user_schemas(file, json, schema, None, 1, None, user_schema_dir, &mut buf)
+                .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+
+        // No user schemas at all: the embedded QOI schema parses the file and says so.
+        let text = run(&qoi_path, false, None, None);
+        assert!(text.contains("Format: QOI Image (custom)"), "{text}");
+        assert!(text.contains("Schema: qoi (built-in)"), "{text}");
+        assert!(text.contains("Width: 64"), "{text}");
+        let json = run(&qoi_path, true, None, None);
+        assert!(
+            json.contains("\"schema\":{\"id\":\"qoi\",\"source\":\"built-in\"}"),
+            "{json}"
+        );
+
+        // Files with a built-in Rust parser are unaffected.
+        let png_text = run(&png_path, false, None, None);
+        assert!(png_text.contains("Format: PNG (png)"), "{png_text}");
+        assert!(!png_text.contains("Schema:"), "{png_text}");
+        assert!(run(&png_path, true, None, None).contains("\"schema\":null"));
+
+        // A user schema with the built-in's id replaces it.
+        let user_dir = dir.path().join("user");
+        std::fs::create_dir(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("qoi.toml"),
+            "name = \"My QOI\"\nid = \"qoi\"\n[[magics]]\noffset = 0\nhex = \"71 6F 69 66\"\n[[fields]]\nname = \"Magic\"\nkind = \"u32\"\n",
+        )
+        .unwrap();
+        let text = run(&qoi_path, false, None, Some(&user_dir));
+        assert!(text.contains("Format: My QOI (custom)"), "{text}");
+        assert!(text.contains("Schema: qoi (user)"), "{text}");
+
+        // A --schema dir schema with another id that matches the same file wins over the
+        // built-in, and the user schema dir is not read.
+        let arg_dir = dir.path().join("arg");
+        std::fs::create_dir(&arg_dir).unwrap();
+        std::fs::write(
+            arg_dir.join("q.toml"),
+            "name = \"Team QOI\"\nid = \"team-qoi\"\n[[magics]]\noffset = 0\nhex = \"71 6F 69 66\"\n[[fields]]\nname = \"Magic\"\nkind = \"u32\"\n",
+        )
+        .unwrap();
+        let text = run(&qoi_path, false, Some(&arg_dir), Some(&user_dir));
+        assert!(text.contains("Format: Team QOI (custom)"), "{text}");
+        assert!(text.contains("Schema: team-qoi (--schema)"), "{text}");
+
+        // Built-ins still back up a --schema dir that has nothing for the file.
+        let empty_arg_dir = dir.path().join("empty");
+        std::fs::create_dir(&empty_arg_dir).unwrap();
+        let text = run(&qoi_path, false, Some(&empty_arg_dir), Some(&user_dir));
+        assert!(text.contains("Schema: qoi (built-in)"), "{text}");
+
+        // `--schema FILE` names its schema, so the text output adds no Schema line; JSON
+        // still says where the schema came from.
+        let schema_file = user_dir.join("qoi.toml");
+        let text = run(&qoi_path, false, Some(&schema_file), None);
+        assert!(text.contains("Format: My QOI (custom)"), "{text}");
+        assert!(!text.contains("Schema:"), "{text}");
+        let json = run(&qoi_path, true, Some(&schema_file), None);
+        assert!(
+            json.contains("\"schema\":{\"id\":\"qoi\",\"source\":\"--schema\"}"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn cli_extension_only_user_schemas_win_over_builtin_magic_schemas() {
+        use super::{DiffCliOptions, diff_with_user_schemas, inspect_with_user_schemas};
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("schemas");
+        std::fs::create_dir(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("my_ico.toml"),
+            "name = \"My Icon Layout\"\nid = \"my-icon\"\nextensions = [\"ico\"]\n[[fields]]\nname = \"Word\"\nkind = \"u16\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("save.toml"),
+            "name = \"My Game Save\"\nid = \"game-save\"\nextensions = [\"sav\"]\n[[fields]]\nname = \"Level\"\nkind = \"u16\"\n",
+        )
+        .unwrap();
+        // Matches the built-in ICO magic (00 00 01 00).
+        let ico_path = dir.path().join("app.ico");
+        std::fs::write(&ico_path, [0, 0, 1, 0, 1, 0, 16, 16, 0, 0]).unwrap();
+        // Matches the built-in MBR magic (55 AA at 510).
+        let mut sector = vec![0u8; 512];
+        sector[0] = 7;
+        sector[510] = 0x55;
+        sector[511] = 0xAA;
+        let sav_path = dir.path().join("slot1.sav");
+        std::fs::write(&sav_path, &sector).unwrap();
+        let img_path = dir.path().join("disk.img");
+        std::fs::write(&img_path, &sector).unwrap();
+
+        let inspect = |file: &std::path::Path| {
+            let mut buf = Vec::new();
+            inspect_with_user_schemas(file, false, None, None, 1, None, Some(&user_dir), &mut buf)
+                .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let text = inspect(&ico_path);
+        assert!(text.contains("Format: My Icon Layout (custom)"), "{text}");
+        assert!(text.contains("Schema: my-icon (user)"), "{text}");
+        let text = inspect(&sav_path);
+        assert!(text.contains("Format: My Game Save (custom)"), "{text}");
+        assert!(text.contains("Schema: game-save (user)"), "{text}");
+        // Without a user schema for the extension, the built-in still applies.
+        let text = inspect(&img_path);
+        assert!(text.contains("Schema: mbr (built-in)"), "{text}");
+
+        // Diff section attribution resolves schemas the same way.
+        let sav_v2 = dir.path().join("slot2.sav");
+        let mut sector_v2 = sector.clone();
+        sector_v2[0] = 9;
+        std::fs::write(&sav_v2, &sector_v2).unwrap();
+        let diff = |user_schema_dir: Option<&std::path::Path>| {
+            let mut buf = Vec::new();
+            let opts = DiffCliOptions {
+                attribute_sections: true,
+                ..DiffCliOptions::default()
+            };
+            diff_with_user_schemas(
+                &sav_path,
+                &sav_v2,
+                "aligned",
+                None,
+                None,
+                true,
+                opts,
+                user_schema_dir,
+                &mut buf,
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let with_user = diff(Some(&user_dir));
+        assert!(
+            with_user.contains("\"section_deltas\":{\"Level\":1}"),
+            "{with_user}"
+        );
+        let builtin_only = diff(None);
+        assert!(
+            builtin_only.contains("\"section_deltas\":{\"BootstrapCode\":1}"),
+            "{builtin_only}"
+        );
     }
 
     #[test]

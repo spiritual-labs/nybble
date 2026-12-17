@@ -4,6 +4,7 @@
 
 mod app;
 mod benchmark;
+mod builtin_schemas;
 mod cli;
 mod cli_cmd;
 mod config;
@@ -289,13 +290,7 @@ fn main() -> ExitCode {
     .title(NybbleApp::title)
     .theme(NybbleApp::theme)
     .subscription(NybbleApp::subscription)
-    .window(iced::window::Settings {
-        size: iced::Size::new(1280.0, 820.0),
-        min_size: Some(iced::Size::new(800.0, 520.0)),
-        icon: app_window_icon(),
-        exit_on_close_request: false,
-        ..iced::window::Settings::default()
-    })
+    .window(main_window_settings())
     .run();
 
     match result {
@@ -304,6 +299,27 @@ fn main() -> ExitCode {
             eprintln!("GUI error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Linux window application id: the X11 `WM_CLASS` and the Wayland `app_id`. It must match
+/// the desktop entry's file name and `StartupWMClass` so that desktops associate the window
+/// with the installed launcher and icon.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_APP_ID: &str = "io.github.spiritual_labs.Nybble";
+
+fn main_window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1280.0, 820.0),
+        min_size: Some(iced::Size::new(800.0, 520.0)),
+        icon: app_window_icon(),
+        exit_on_close_request: false,
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: LINUX_APP_ID.to_owned(),
+            ..Default::default()
+        },
+        ..iced::window::Settings::default()
     }
 }
 
@@ -362,5 +378,28 @@ mod tests {
         assert_eq!(px(10, 10), [0x88, 0xC0, 0xD0, 0xFF]);
         assert_eq!(px(20, 20), [0xEB, 0xCB, 0x8B, 0xFF]);
         assert!(app_window_icon().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_window_sets_the_linux_app_id() {
+        let settings = main_window_settings();
+        assert_eq!(settings.platform_specific.application_id, LINUX_APP_ID);
+    }
+
+    #[test]
+    fn desktop_entry_matches_the_linux_app_id() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/linux")
+            .join(format!("{LINUX_APP_ID}.desktop"));
+        let entry = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let value = |key: &str| {
+            entry
+                .lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        };
+        assert_eq!(value("StartupWMClass"), Some(LINUX_APP_ID));
+        assert_eq!(value("Icon"), Some(LINUX_APP_ID));
     }
 }

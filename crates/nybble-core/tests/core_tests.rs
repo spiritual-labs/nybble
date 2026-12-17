@@ -169,8 +169,28 @@ fn atomic_save_and_save_as_preserve_contents_and_clear_dirty() {
     assert_eq!(std::fs::read(&copy_path).unwrap(), b"01ABCD6789XYZ");
 }
 
+/// Returns `true`, after saying why, if `test` must skip its check that creates a 10 GiB file.
+///
+/// `create_sparse_file` only calls `set_len`, which does not make a sparse file on NTFS, so on
+/// Windows each such test writes about 10 GiB to the temp dir and runs for minutes. There
+/// they run only with `NYBBLE_BIG_FILE_TESTS=1` (as in CI); other platforms always run them.
+fn skip_big_file_test(test: &str) -> bool {
+    let requested = std::env::var_os("NYBBLE_BIG_FILE_TESTS").is_some_and(|v| v == "1");
+    if cfg!(windows) && !requested {
+        eprintln!(
+            "{test}: skipping the 10 GiB file check on Windows, where it writes about 10 GiB \
+             to the temp dir (NTFS files are not sparse); set NYBBLE_BIG_FILE_TESTS=1 to run it"
+        );
+        return true;
+    }
+    false
+}
+
 #[test]
 fn ten_gib_sparse_file_opens_under_50ms_and_supports_inplace_patch() {
+    if skip_big_file_test("ten_gib_sparse_file_opens_under_50ms_and_supports_inplace_patch") {
+        return;
+    }
     const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
     const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -1569,6 +1589,9 @@ fn document_slice_window_is_zero_copy_isolated_and_recursive() {
     assert_eq!(grandchild.read_vec(0, 5).unwrap(), b"USTOM");
 
     // 10 GiB sparse file slice near 5 GiB works without copying gigabytes
+    if skip_big_file_test("document_slice_window_is_zero_copy_isolated_and_recursive") {
+        return;
+    }
     const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
     const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
     let dir = tempfile::tempdir().unwrap();
