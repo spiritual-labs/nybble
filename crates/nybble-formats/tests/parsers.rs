@@ -2777,3 +2777,138 @@ fn ksy_importer_keeps_license_and_attribution_as_comments() {
         "{missing:?}"
     );
 }
+
+#[test]
+fn ksy_importer_escapes_invisible_and_bidi_characters_in_its_output() {
+    // Regression: TOML strings escaped only control characters, comments blanked only some
+    // formatting characters and notes quoted ids as they were, so `import-ksy` printed raw bidi
+    // overrides, U+2028/U+2029 and other invisible characters that make text read differently
+    // from what it contains.
+    let hidden: String = ['\u{061C}', '\u{2028}', '\u{2029}', '\u{FEFF}']
+        .into_iter()
+        .chain('\u{200B}'..='\u{200F}')
+        .chain('\u{202A}'..='\u{202E}')
+        .chain('\u{2060}'..='\u{2064}')
+        .chain('\u{2066}'..='\u{2069}')
+        .collect();
+    assert_eq!(hidden.chars().count(), 23);
+    let title = format!("Title {hidden} end");
+    let field = format!("f{hidden}1");
+    let bit = format!("b{hidden}2");
+    let inner = format!("i{hidden}3");
+    let labels = [format!("zero{hidden}"), format!("one{hidden}")];
+    let ksy = format!(
+        "meta:\n  id: \"id{hidden}x\"\n  title: \"{title}\"\n  license: \"Custom{hidden}License\"\n\
+         \x20 endian: le\n  xref:\n    spec: \"r{hidden}r\"\n\
+         doc: \"Copyright (c) {hidden} Author\"\n\
+         seq:\n\
+         \x20 - id: \"{field}\"\n    type: u1\n    enum: e\n    if: x > 0\n\
+         \x20 - id: \"{bit}\"\n    type: b4\n    enum: e\n\
+         \x20 - id: low\n    type: b4\n\
+         \x20 - id: sub\n    type: inner\n\
+         \x20 - id: ext\n    type: \"t{hidden}t\"\n    size: 2\n\
+         types:\n  inner:\n    seq:\n      - id: \"{inner}\"\n        type: u1\n        enum: e\n\
+         enums:\n  e:\n    0: \"{}\"\n    1: \"{}\"\n",
+        labels[0], labels[1]
+    );
+    let report = import_ksy_to_toml(&ksy).unwrap();
+
+    let raw = |text: &str| -> String {
+        text.chars()
+            .filter(|&c| hidden.contains(c) || (c.is_control() && c != '\n'))
+            .collect()
+    };
+    assert_eq!(raw(&report.toml), "", "{}", report.toml);
+    for warning in &report.warnings {
+        assert_eq!(raw(warning), "", "{warning}");
+    }
+    // Comments keep the text with the characters blanked, and notes show them as escapes.
+    let blanked = " ".repeat(23);
+    assert!(
+        report
+            .toml
+            .contains(&format!("\n# License: Custom{blanked}License\n")),
+        "{}",
+        report.toml
+    );
+    let escaped: String = field
+        .chars()
+        .map(|c| {
+            if hidden.contains(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(&format!("field '{escaped}': conditional `if`"))),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("meta.license `Custom\\u{61c}\\u{2028}")),
+        "{:?}",
+        report.warnings
+    );
+
+    // TOML escapes leave the parsed names and labels unchanged.
+    let spec = SchemaSpec::from_toml(&report.toml).unwrap();
+    assert_eq!(report.name, title);
+    assert_eq!(spec.name, title);
+    let label_map = |values: &std::collections::HashMap<String, String>| {
+        let mut entries: Vec<(String, String)> =
+            values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entries.sort();
+        entries
+    };
+    let expected_labels = vec![
+        ("0".to_owned(), labels[0].clone()),
+        ("1".to_owned(), labels[1].clone()),
+    ];
+    assert_eq!(spec.fields[0].name, field);
+    assert_eq!(label_map(&spec.fields[0].enum_values), expected_labels);
+    assert_eq!(spec.fields[1].name, format!("{bit}_bits"));
+    assert_eq!(spec.fields[1].bits[0].name, bit);
+    assert_eq!(
+        label_map(&spec.fields[1].bits[0].enum_values),
+        expected_labels
+    );
+    assert_eq!(spec.fields[2].fields[0].name, inner);
+    assert_eq!(
+        label_map(&spec.fields[2].fields[0].enum_values),
+        expected_labels
+    );
+}
+
+#[test]
+fn ksy_importer_limits_user_type_expansion_to_64_mib_of_yaml() {
+    // `import_ksy_to_toml` documents this limit: expanding user types, which are inlined at every
+    // use, may re-read at most 64 MiB of YAML. Each use of `big` re-reads its `seq`, which weighs
+    // 65,536: 19 for the keys and short values plus the 65,517-byte doc.
+    let ksy_with_uses = |uses: usize| {
+        let mut ksy = String::from("meta:\n  id: work\n  endian: le\n  license: MIT\nseq:\n");
+        for i in 0..uses {
+            ksy.push_str(&format!("  - id: f{i}\n    type: big\n"));
+        }
+        ksy.push_str(&format!(
+            "types:\n  big:\n    seq:\n      - id: v\n        type: u1\n        doc: {}\n",
+            "d".repeat(65_517)
+        ));
+        ksy
+    };
+    let report = import_ksy_to_toml(&ksy_with_uses(1024)).unwrap();
+    assert_eq!(report.field_count, 1024);
+    let res = import_ksy_to_toml(&ksy_with_uses(1025));
+    assert!(
+        matches!(&res, Err(KsyError::TooLarge(msg))
+            if msg.contains("re-read more than 67108864 bytes of YAML")),
+        "{res:?}"
+    );
+}

@@ -717,3 +717,65 @@ fn document_read_only_clone_isolates_snapshot_with_unsaved_edits() {
     assert_eq!(cloned.read_vec(0, 4).unwrap(), b"AXYD");
     assert!(cloned.overwrite(0, b"Q").is_err());
 }
+
+#[test]
+fn ips_apply_limits_the_total_bytes_its_records_write() {
+    // Records at offset 0: an 8-byte RLE record writes up to 65,535 bytes.
+    fn rle(patch: &mut Vec<u8>, len: u16) {
+        patch.extend_from_slice(&[0, 0, 0, 0, 0]);
+        patch.extend_from_slice(&len.to_be_bytes());
+        patch.push(0xAA);
+    }
+    fn data(patch: &mut Vec<u8>, len: u16) {
+        patch.extend_from_slice(&[0, 0, 0]);
+        patch.extend_from_slice(&len.to_be_bytes());
+        patch.extend(std::iter::repeat_n(0x55, usize::from(len)));
+    }
+    const WRITE_LIMIT: u64 = 4 * MAX_PATCH_OUTPUT_BYTES;
+    let full_rle_records = WRITE_LIMIT / 65_535;
+    let rest = (WRITE_LIMIT % 65_535) as u16;
+    assert_eq!((full_rle_records, rest), (16_384, 16_384));
+    let mut at_limit = b"PATCH".to_vec();
+    for _ in 0..full_rle_records {
+        rle(&mut at_limit, 65_535);
+    }
+    let source = SliceSource::from(vec![0u8; 4]);
+
+    // Records that write exactly the limit in total still apply.
+    let mut patch = at_limit.clone();
+    data(&mut patch, rest);
+    patch.extend_from_slice(b"EOF");
+    let out = apply_patch(&source, &patch, PatchFormat::Ips).unwrap();
+    assert_eq!(out.len(), 65_535);
+    assert!(out[..usize::from(rest)].iter().all(|&b| b == 0x55));
+    assert!(out[usize::from(rest)..].iter().all(|&b| b == 0xAA));
+
+    // One byte more, from a data record or from an RLE record, is refused.
+    let mut data_over = at_limit.clone();
+    data(&mut data_over, rest + 1);
+    data_over.extend_from_slice(b"EOF");
+    let mut rle_over = patch[..patch.len() - 3].to_vec();
+    rle(&mut rle_over, 1);
+    rle_over.extend_from_slice(b"EOF");
+    // The shape of the costly patch: nothing but full-length RLE records at one offset.
+    let mut rle_only = at_limit;
+    for _ in 0..4 {
+        rle(&mut rle_only, 65_535);
+    }
+    rle_only.extend_from_slice(b"EOF");
+    for patch in [data_over, rle_over, rle_only] {
+        let err = apply_patch(&source, &patch, PatchFormat::Ips)
+            .map(|out| out.len())
+            .unwrap_err();
+        let CoreError::PatchError(msg) = &err else {
+            panic!("unexpected error: {err}");
+        };
+        assert_eq!(
+            msg,
+            &format!(
+                "IPS records write more than {WRITE_LIMIT} bytes in total; \
+                 the patch rewrites the same bytes too many times"
+            )
+        );
+    }
+}

@@ -862,19 +862,43 @@ fn csv_escape(raw: &str) -> String {
     }
 }
 
+/// Characters that make a spreadsheet read a cell starting with them as a formula.
+const CSV_FORMULA_STARTS: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+
+/// Whether a cell starting with `text` could be read as a formula, also by a spreadsheet that
+/// trims leading spaces.
+fn starts_like_formula(text: &str) -> bool {
+    text.starts_with(CSV_FORMULA_STARTS) || text.trim_start().starts_with(CSV_FORMULA_STARTS)
+}
+
 /// CSV cell holding text taken from file data or a schema (path, name, summary, `var:` field
 /// references). `inspect --export csv` prints the CSV to the terminal, so control characters,
 /// bidi controls and line/paragraph separators first become visible `\u{..}` escapes, as in
 /// generated comments. Spreadsheets evaluate a cell starting with `=`, `+`, `-`, `@`, TAB or CR
 /// as a formula even when it is quoted, so such cells then get a leading `'` before the usual
-/// RFC 4180 quoting. TAB and CR are escaped by then, but stay in the guard so it holds on its own.
+/// RFC 4180 quoting, also when spaces come first. TAB and CR are escaped by then, but stay in the
+/// guard so it holds on its own.
+///
+/// Spreadsheets in many locales split CSV on `;`, which this format leaves unquoted, so a `;` in
+/// the text starts a new cell there. A `'` is inserted after a `;` when the text after it starts
+/// like a formula, possibly after spaces, or with a `"` that some spreadsheets would read as the
+/// start of a quoted cell.
 fn csv_text_cell(raw: &str) -> String {
     let text = escape_comment_text(raw);
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        csv_escape(&format!("'{text}"))
-    } else {
-        csv_escape(&text)
+    let mut guarded = String::with_capacity(text.len() + 1);
+    if starts_like_formula(&text) {
+        guarded.push('\'');
     }
+    for (i, ch) in text.char_indices() {
+        guarded.push(ch);
+        if ch == ';' {
+            let rest = &text[i + 1..];
+            if starts_like_formula(rest) || rest.trim_start().starts_with('"') {
+                guarded.push('\'');
+            }
+        }
+    }
+    csv_escape(&guarded)
 }
 
 fn to_snake_ident(raw: &str) -> String {
@@ -1253,6 +1277,84 @@ kind = "u32"
         );
         assert!(schema_csv.contains("\n'-1,u16,little-endian,sequential,2,\n"));
         assert!(schema_csv.contains("\nPlain,u32,little-endian,sequential,4,\n"));
+    }
+
+    #[test]
+    fn csv_export_neutralizes_formulas_after_semicolons_and_leading_spaces() {
+        // Excel in locales whose list separator is `;` (de-DE, fr-FR, ...) and LibreOffice with
+        // Semicolon ticked split these rows at every `;`, so a `;` in a text cell starts a new
+        // cell; LibreOffice can also trim the spaces in front of a cell.
+        let names = [
+            "x;=1+1;y",
+            "p;=10*10;q.txt",
+            "d;=cmd|' /C calc'!A0;e",
+            "s; +2;t",
+            "u;\u{a0}-3",
+            "v;@SUM(1)",
+            "w;\"=4+4\"",
+            " =5+5",
+            "\u{3000}@x",
+            "ok;plain; text",
+        ];
+        let mut ids = IdGen::new(1);
+        let roots = names
+            .iter()
+            .zip(0u64..)
+            .map(|(name, offset)| leaf(&mut ids, name, name, offset, 1))
+            .collect();
+        let csv = export_parsed_layout(&parsed_with(roots), "f.bin", LayoutExportFormat::Csv);
+        assert!(!csv.contains(";="), "{csv}");
+        for line in csv.lines() {
+            for cell in line.split(';') {
+                let start = cell.trim_start_matches(|c: char| c.is_whitespace() || c == '"');
+                assert!(
+                    !start.starts_with(['=', '+', '-', '@']),
+                    "{cell:?} in {line:?}"
+                );
+            }
+        }
+        let rows: Vec<&str> = csv.lines().collect();
+        assert_eq!(rows.len(), names.len() + 1, "{csv}");
+        assert_eq!(
+            rows[1],
+            "0,x;'=1+1;y,x;'=1+1;y,0x0,0,0x1,1,header,x;'=1+1;y"
+        );
+        assert_eq!(
+            rows[3],
+            "0,d;'=cmd|' /C calc'!A0;e,d;'=cmd|' /C calc'!A0;e,0x2,2,0x3,1,header,\
+             d;'=cmd|' /C calc'!A0;e"
+        );
+        assert_eq!(rows[4], "0,s;' +2;t,s;' +2;t,0x3,3,0x4,1,header,s;' +2;t");
+        assert_eq!(
+            rows[7],
+            "0,\"w;'\"\"=4+4\"\"\",\"w;'\"\"=4+4\"\"\",0x6,6,0x7,1,header,\"w;'\"\"=4+4\"\"\""
+        );
+        assert_eq!(rows[8], "0,' =5+5,' =5+5,0x7,7,0x8,1,header,' =5+5");
+        // Text whose `;` cannot start a formula is left alone.
+        assert_eq!(
+            rows[10],
+            "0,ok;plain; text,ok;plain; text,0x9,9,0xA,1,header,ok;plain; text"
+        );
+
+        // Schema paths take the same path, and the `; ` that joins details is left alone.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "S"
+id = "s"
+[[fields]]
+name = "x;=1+1;y"
+kind = "u8"
+bits = [{ name = "a", offset = 0, width = 1 }]
+enum_values = { "0" = "zero" }
+"#,
+        )
+        .unwrap();
+        let schema_csv = export_schema(&spec, LayoutExportFormat::Csv);
+        assert_eq!(
+            schema_csv.lines().nth(1),
+            Some("x;'=1+1;y,u8,little-endian,sequential,1,1 bitfield(s); 1 enum value(s)"),
+            "{schema_csv}"
+        );
     }
 
     /// Entry name from the audit's `ansi.zip`: printed raw, it erases its own line, forges a

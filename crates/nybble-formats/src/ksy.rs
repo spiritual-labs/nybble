@@ -33,6 +33,8 @@ const COMPATIBLE_KSY_LICENSES: &[&str] = &[
 const MAX_PROVENANCE_LINES: usize = 32;
 /// Longest provenance comment line, in characters.
 const MAX_PROVENANCE_LINE_CHARS: usize = 200;
+/// Most fields named in the warning about enum labels left out by the enum-entry cap.
+const MAX_NAMED_ENUM_OMISSIONS: usize = 5;
 
 /// Caps on what one conversion may produce. User types are expanded inline at every use and every
 /// enum-typed field renders its whole enum, so without them a few KiB of `.ksy` can describe a
@@ -41,7 +43,9 @@ const MAX_PROVENANCE_LINE_CHARS: usize = 200;
 struct KsyLimits {
     /// Fields in the converted schema, bitfield members included.
     max_fields: usize,
-    /// Enum entries rendered into fields; the enums of later fields are omitted with a warning.
+    /// Enum entries rendered into fields, in total. A field whose enum would take the total over
+    /// this is rendered without labels, with a warning; a later field with a smaller enum may
+    /// still keep its labels.
     max_enum_entries: usize,
     /// Size of the rendered TOML. At most the schema loader's file size cap, so that every
     /// imported schema can be loaded again.
@@ -87,6 +91,8 @@ pub struct KsyImportReport {
     pub field_count: usize,
     /// Non-fatal conversion notes for dynamic `.ksy` features omitted or approximated, and for a
     /// `meta.license` that is missing or not known to be compatible with `MIT OR Apache-2.0`.
+    /// Control, zero-width and bidirectional formatting characters in text quoted from the
+    /// `.ksy` file are written as `\u{..}` escapes.
     pub warnings: Vec<String>,
 }
 
@@ -121,12 +127,48 @@ pub fn import_ksy_file(path: impl AsRef<Path>) -> Result<KsyImportReport, KsyErr
 /// Converts a Kaitai Struct (`.ksy`) YAML specification string into a validated Nybble `.toml` schema.
 ///
 /// Fails with [`KsyError::TooLarge`] if the converted schema would have more than 16,384 fields or
-/// 4 MiB of TOML. Enum labels beyond 65,536 entries in total are omitted with a warning.
+/// 4 MiB of TOML, or if expanding user types, which are inlined at every use, would re-read more
+/// than 64 MiB of YAML. A field whose enum labels would take the total past 65,536 entries is
+/// converted without them, and a warning names the first few such fields.
 pub fn import_ksy_to_toml(ksy_src: &str) -> Result<KsyImportReport, KsyError> {
     import_ksy_with_limits(ksy_src, KSY_LIMITS)
 }
 
 fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportReport, KsyError> {
+    let converted = convert_ksy(ksy_src, limits)?;
+    let toml = render_toml(&converted);
+    if toml.len() > limits.max_output_bytes {
+        return Err(output_too_large(limits.max_output_bytes));
+    }
+    SchemaSpec::from_toml(&toml)?;
+
+    Ok(KsyImportReport {
+        id: converted.id,
+        name: converted.name,
+        toml,
+        field_count: converted.fields.len(),
+        warnings: converted.warnings,
+    })
+}
+
+/// A `.ksy` spec converted to the parts of a schema, before they are rendered as TOML.
+#[derive(Debug)]
+struct ConvertedKsy {
+    id: String,
+    name: String,
+    endian: &'static str,
+    extensions: Vec<String>,
+    magics: Vec<(u64, Vec<u8>)>,
+    fields: Vec<TomlField>,
+    /// Source, license and attribution lines, kept as comments.
+    provenance: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Converts a `.ksy` spec to the parts of a schema. Fields, notes and enum labels are charged to
+/// `limits.max_output_bytes` as they are produced, so a schema too large to render fails here,
+/// before any of it is rendered.
+fn convert_ksy(ksy_src: &str, limits: KsyLimits) -> Result<ConvertedKsy, KsyError> {
     let root = parse_yaml(ksy_src)?;
     let YamlValue::Map(root_entries) = &root else {
         return Err(KsyError::YamlParse(
@@ -221,6 +263,7 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
         fields_emitted: 0,
         enum_entries_emitted: 0,
         enums_omitted: 0,
+        named_enum_omissions: Vec::new(),
         output_bytes: 0,
         expansion_work: 0,
     };
@@ -243,13 +286,20 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
         &mut active_types,
     )?;
     let enums_omitted = ctx.enums_omitted;
+    let named_enum_omissions = std::mem::take(&mut ctx.named_enum_omissions);
 
     if enums_omitted > 0 {
-        warnings.push(format!(
-            "omitted enum labels from {enums_omitted} field(s): the converted schema would \
-             exceed {} enum entries",
-            limits.max_enum_entries
-        ));
+        let mut note = format!(
+            "omitted enum labels from {enums_omitted} field(s) whose enum would take the \
+             converted schema over {} enum entries: {}",
+            limits.max_enum_entries,
+            named_enum_omissions.join(", ")
+        );
+        let unnamed = enums_omitted - named_enum_omissions.len();
+        if unnamed > 0 {
+            write!(note, " and {unnamed} more").expect("writing to String");
+        }
+        warnings.push(note);
     }
     if fields.is_empty() && magics.is_empty() {
         warnings.push("no convertible `seq` fields found; emitted minimal schema".to_owned());
@@ -263,21 +313,37 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
         ));
         extensions.clear();
     }
+    // `warn` has escaped the notes made during conversion; this covers the others.
+    let warnings = warnings.into_iter().map(escape_note).collect();
 
+    Ok(ConvertedKsy {
+        id,
+        name,
+        endian,
+        extensions,
+        magics,
+        fields,
+        provenance,
+        warnings,
+    })
+}
+
+fn render_toml(schema: &ConvertedKsy) -> String {
     let mut out = String::new();
     writeln!(out, "# Converted from Kaitai Struct (.ksy) specification")
         .expect("writing to String");
-    for line in &provenance {
+    for line in &schema.provenance {
         writeln!(out, "# {}", sanitize_comment(line)).expect("writing to String");
     }
-    for w in &warnings {
+    for w in &schema.warnings {
         writeln!(out, "# NOTE: {}", sanitize_comment(w)).expect("writing to String");
     }
-    writeln!(out, "name = \"{}\"", escape_toml(&name)).expect("writing to String");
-    writeln!(out, "id = \"{}\"", escape_toml(&id)).expect("writing to String");
-    writeln!(out, "endian = \"{endian}\"").expect("writing to String");
-    if !extensions.is_empty() {
-        let joined: Vec<String> = extensions
+    writeln!(out, "name = \"{}\"", escape_toml(&schema.name)).expect("writing to String");
+    writeln!(out, "id = \"{}\"", escape_toml(&schema.id)).expect("writing to String");
+    writeln!(out, "endian = \"{}\"", schema.endian).expect("writing to String");
+    if !schema.extensions.is_empty() {
+        let joined: Vec<String> = schema
+            .extensions
             .iter()
             .map(|e| format!("\"{}\"", escape_toml(e)))
             .collect();
@@ -285,7 +351,7 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
     }
     writeln!(out).expect("writing to String");
 
-    for (offset, bytes) in &magics {
+    for (offset, bytes) in &schema.magics {
         let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
         writeln!(out, "[[magics]]").expect("writing to String");
         writeln!(out, "offset = {offset}").expect("writing to String");
@@ -293,22 +359,10 @@ fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportR
         writeln!(out).expect("writing to String");
     }
 
-    for field in &fields {
+    for field in &schema.fields {
         write_toml_top_field(&mut out, field);
     }
-
-    if out.len() > limits.max_output_bytes {
-        return Err(output_too_large(limits.max_output_bytes));
-    }
-    SchemaSpec::from_toml(&out)?;
-
-    Ok(KsyImportReport {
-        id,
-        name,
-        toml: out,
-        field_count: fields.len(),
-        warnings,
-    })
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -1204,6 +1258,8 @@ struct ConvertCtx<'a> {
     enum_entries_emitted: usize,
     /// Fields whose enum labels were dropped by the enum-entry budget.
     enums_omitted: usize,
+    /// `field 'x' (enum 'y')` for the first [`MAX_NAMED_ENUM_OMISSIONS`] of them.
+    named_enum_omissions: Vec<String>,
     /// Lower bound on the size of the TOML rendered so far.
     output_bytes: usize,
     expansion_work: usize,
@@ -1213,6 +1269,7 @@ impl ConvertCtx<'_> {
     /// Records a conversion note. Notes are rendered into the TOML as comments, so they count
     /// toward the output budget.
     fn warn(&mut self, note: String) -> Result<(), KsyError> {
+        let note = escape_note(note);
         self.charge_output(note.len())?;
         self.warnings.push(note);
         Ok(())
@@ -1251,18 +1308,27 @@ impl ConvertCtx<'_> {
         Ok(())
     }
 
-    /// Returns the enum labels a field may render: `labels`, or none once the enum-entry budget
-    /// is spent.
+    /// Returns the enum labels `field` may render: all of `field_enum`'s labels, or none if they
+    /// would take the total over the enum-entry budget. Labels that fit are kept, so a later
+    /// field with a smaller enum can still get its labels.
     fn attach_enum(
         &mut self,
-        labels: Rc<BTreeMap<i128, String>>,
+        field: &str,
+        field_enum: FieldEnum,
     ) -> Result<Rc<BTreeMap<i128, String>>, KsyError> {
+        let labels = field_enum.labels;
         if labels.is_empty() {
             return Ok(labels);
         }
         let entries = self.enum_entries_emitted.saturating_add(labels.len());
         if entries > self.limits.max_enum_entries {
             self.enums_omitted += 1;
+            if self.named_enum_omissions.len() < MAX_NAMED_ENUM_OMISSIONS {
+                // Quoted in a note, which is rendered as a comment.
+                let named = escape_note(format!("field '{field}' (enum '{}')", field_enum.name));
+                self.charge_output(named.len() + 2)?;
+                self.named_enum_omissions.push(named);
+            }
             return Ok(Rc::default());
         }
         self.enum_entries_emitted = entries;
@@ -1286,7 +1352,7 @@ fn output_too_large(max_bytes: usize) -> KsyError {
 struct BitRunItem {
     name: String,
     width: u8,
-    enum_values: Rc<BTreeMap<i128, String>>,
+    field_enum: FieldEnum,
 }
 
 fn convert_seq_items(
@@ -1353,11 +1419,11 @@ fn convert_seq_items(
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("bit_{}", bit_run.len()));
-                let b_enum = resolve_enum_map(ctx, scope_enums, next_entries);
+                let field_enum = resolve_field_enum(ctx, scope_enums, next_entries);
                 bit_run.push(BitRunItem {
                     name: b_name,
                     width: w,
-                    enum_values: b_enum,
+                    field_enum,
                 });
                 total_bits += usize::from(w);
                 idx += 1;
@@ -1389,6 +1455,7 @@ fn convert_seq_items(
                 let mut cursor_be = total_bits as u8;
                 for item in bit_run {
                     ctx.charge_field(&item.name)?;
+                    let enum_values = ctx.attach_enum(&item.name, item.field_enum)?;
                     let offset = if run_le {
                         let o = cursor_le;
                         cursor_le += item.width;
@@ -1401,7 +1468,7 @@ fn convert_seq_items(
                         name: item.name,
                         offset,
                         width: item.width,
-                        enum_values: ctx.attach_enum(item.enum_values)?,
+                        enum_values,
                     });
                 }
                 static_offset =
@@ -1525,7 +1592,7 @@ fn convert_single_item(
     }
 
     let type_str = type_val.and_then(YamlValue::as_scalar_string);
-    let enum_values = resolve_enum_map(ctx, scope_enums, entries);
+    let field_enum = resolve_field_enum(ctx, scope_enums, entries);
 
     match type_str.as_deref().map(str::trim) {
         None | Some("") => {
@@ -1537,7 +1604,7 @@ fn convert_single_item(
             let (kind, endian_override) = map_scalar_type(ty).expect("mapped scalar");
             let mut f = TomlField::new(raw_id, kind);
             f.endian = endian_override;
-            f.enum_values = ctx.attach_enum(enum_values)?;
+            f.enum_values = ctx.attach_enum(raw_id, field_enum)?;
             Ok(Some(f))
         }
         Some("str") => {
@@ -1740,20 +1807,31 @@ fn map_scalar_type(ty: &str) -> Option<(&'static str, Option<&'static str>)> {
     }
 }
 
-fn resolve_enum_map(
+/// The enum a field names with `enum:`. `labels` is empty if it names none or an unknown one.
+#[derive(Debug, Default)]
+struct FieldEnum {
+    name: String,
+    labels: Rc<BTreeMap<i128, String>>,
+}
+
+fn resolve_field_enum(
     ctx: &ConvertCtx<'_>,
     scope_enums: &HashMap<String, KsyEnum>,
     entries: &[(String, YamlValue)],
-) -> Rc<BTreeMap<i128, String>> {
+) -> FieldEnum {
     let Some(enum_name) = map_get(entries, "enum").and_then(YamlValue::as_scalar_string) else {
-        return Rc::default();
+        return FieldEnum::default();
     };
     let key = enum_name.trim();
-    scope_enums
+    let labels = scope_enums
         .get(key)
         .or_else(|| ctx.root_enums.get(key))
         .map(|e| Rc::clone(&e.variants))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    FieldEnum {
+        name: key.to_owned(),
+        labels,
+    }
 }
 
 fn parse_contents_bytes(val: &YamlValue) -> Option<(Vec<u8>, bool)> {
@@ -1992,6 +2070,25 @@ fn normalize_ext(raw: &str) -> Option<String> {
     }
 }
 
+/// Characters that can make text read differently from what it contains: control characters, the
+/// Arabic letter mark, zero-width and bidirectional formatting characters, the line and paragraph
+/// separators, the invisible operators U+2060-U+2064 and the byte order mark. All are in the BMP.
+fn is_unsafe_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Escapes `raw` for a TOML basic string. [`is_unsafe_text_char`] characters are written as
+/// `\uXXXX`, so the generated schema shows them instead of hiding or reordering text; the parsed
+/// value is unchanged.
 fn escape_toml(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -2001,10 +2098,28 @@ fn escape_toml(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
+            c if is_unsafe_text_char(c) => {
                 let _ = write!(out, "\\u{:04X}", c as u32);
             }
             c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Writes the [`is_unsafe_text_char`] characters of a conversion note as visible `\u{..}`
+/// escapes. Notes quote ids and other text from the `.ksy` file, and they are printed by
+/// `import-ksy` and shown in the GUI as well as kept as comments.
+fn escape_note(note: String) -> String {
+    if !note.chars().any(is_unsafe_text_char) {
+        return note;
+    }
+    let mut out = String::with_capacity(note.len() + 16);
+    for ch in note.chars() {
+        if is_unsafe_text_char(ch) {
+            let _ = write!(out, "{}", ch.escape_unicode());
+        } else {
+            out.push(ch);
         }
     }
     out
@@ -2122,17 +2237,12 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// Text for a TOML comment: [`is_unsafe_text_char`] characters become spaces. TOML does not allow
+/// control characters in comments, and the others can make a comment read differently from what
+/// it contains.
 fn sanitize_comment(raw: &str) -> String {
     raw.chars()
-        .map(|c| {
-            // Control characters, and the invisible and bidirectional formatting characters that
-            // can make a comment read differently from what it contains.
-            let invisible = matches!(
-                c,
-                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-            );
-            if c.is_control() || invisible { ' ' } else { c }
-        })
+        .map(|c| if is_unsafe_text_char(c) { ' ' } else { c })
         .collect()
 }
 
@@ -2204,7 +2314,7 @@ mod tests {
         assert!(!all.warnings.iter().any(|w| w.contains("enum labels")));
 
         // Room for two copies of the 3-entry enum: `a` and `b` keep their labels, the bitfield
-        // members `c` and `d` and the field `z` lose theirs, and one warning says so.
+        // members `c` and `d` and the field `z` lose theirs, and one warning names them.
         let tight = KsyLimits {
             max_enum_entries: 8,
             ..KSY_LIMITS
@@ -2216,9 +2326,99 @@ mod tests {
             .iter()
             .filter(|w| w.contains("enum labels"))
             .collect();
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("from 3 field(s)") && notes[0].contains("8 enum entries"));
+        assert_eq!(
+            notes,
+            [
+                "omitted enum labels from 3 field(s) whose enum would take the converted schema \
+                 over 8 enum entries: field 'c' (enum 'e'), field 'd' (enum 'e'), field 'z' \
+                 (enum 'e')"
+            ]
+        );
         SchemaSpec::from_toml(&report.toml).unwrap();
+    }
+
+    /// The name of each top-level field of the converted schema, with the number of enum labels
+    /// it kept.
+    fn enum_label_counts(report: &KsyImportReport) -> Vec<(String, usize)> {
+        SchemaSpec::from_toml(&report.toml)
+            .unwrap()
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), f.enum_values.len()))
+            .collect()
+    }
+
+    #[test]
+    fn enum_labels_that_still_fit_are_kept_and_the_warning_names_the_rest() {
+        // `big` takes 8 of the 10 entries, so the 5 of `mid` no longer fit but the 2 of `small`
+        // still do.
+        let mut ksy = String::from("meta:\n  id: first_fit\n  endian: le\nseq:\n");
+        for (field, enum_name) in [("big", "a"), ("mid", "b"), ("small", "c")] {
+            write!(
+                ksy,
+                "  - id: {field}\n    type: u1\n    enum: {enum_name}\n"
+            )
+            .unwrap();
+        }
+        ksy.push_str("enums:\n");
+        for (enum_name, entries) in [("a", 8), ("b", 5), ("c", 2)] {
+            writeln!(ksy, "  {enum_name}:").unwrap();
+            for i in 0..entries {
+                writeln!(ksy, "    {i}: {enum_name}{i}").unwrap();
+            }
+        }
+        let limits = KsyLimits {
+            max_enum_entries: 10,
+            ..KSY_LIMITS
+        };
+        let report = import_ksy_with_limits(&ksy, limits).unwrap();
+        assert_eq!(
+            enum_label_counts(&report),
+            [
+                ("big".to_owned(), 8),
+                ("mid".to_owned(), 0),
+                ("small".to_owned(), 2)
+            ]
+        );
+        assert!(
+            report.warnings.contains(
+                &"omitted enum labels from 1 field(s) whose enum would take the converted \
+                  schema over 10 enum entries: field 'mid' (enum 'b')"
+                    .to_owned()
+            ),
+            "{:?}",
+            report.warnings
+        );
+
+        // Only the first few fields are named, with their ids escaped like in other notes.
+        let mut many = String::from("meta:\n  id: many\n  endian: le\nseq:\n");
+        for i in 0..8 {
+            write!(
+                many,
+                "  - id: \"f{i}\u{202E}\"\n    type: u1\n    enum: e\n"
+            )
+            .unwrap();
+        }
+        many.push_str("enums:\n  e:\n    0: zero\n    1: one\n    2: two\n");
+        let limits = KsyLimits {
+            max_enum_entries: 3,
+            ..KSY_LIMITS
+        };
+        let report = import_ksy_with_limits(&many, limits).unwrap();
+        let counts: Vec<usize> = enum_label_counts(&report)
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(counts, [3, 0, 0, 0, 0, 0, 0, 0]);
+        let named: Vec<String> = (1..=5)
+            .map(|i| format!("field 'f{i}\\u{{202e}}' (enum 'e')"))
+            .collect();
+        let expected = format!(
+            "omitted enum labels from 7 field(s) whose enum would take the converted schema \
+             over 3 enum entries: {} and 2 more",
+            named.join(", ")
+        );
+        assert!(report.warnings.contains(&expected), "{:?}", report.warnings);
     }
 
     #[test]
@@ -2259,6 +2459,62 @@ mod tests {
         }
         assert!(import_ksy_with_limits(&escaped, KSY_LIMITS).is_ok());
         assert!(too_large_msg(import_ksy_with_limits(&escaped, limits)).contains("4096 bytes"));
+    }
+
+    #[test]
+    fn conversion_stops_at_the_output_budget_before_rendering() {
+        // The rendered TOML is measured again at the end, but by then all of it is in memory.
+        // Each input here would render to more than 8 times the budget, so conversion itself
+        // has to stop it: through the charges for enum labels, for notes and for field names.
+        let limits = KsyLimits {
+            max_output_bytes: 16 * 1024,
+            ..KSY_LIMITS
+        };
+        let unlimited = KsyLimits {
+            max_output_bytes: usize::MAX,
+            ..KSY_LIMITS
+        };
+
+        // 16 fields sharing an enum of 16 labels of 1,000 bytes.
+        let mut labels = String::from("meta:\n  id: labels\n  endian: le\nseq:\n");
+        for i in 0..16 {
+            write!(labels, "  - id: f{i}\n    type: u1\n    enum: e\n").unwrap();
+        }
+        labels.push_str("enums:\n  e:\n");
+        for i in 0..16 {
+            writeln!(labels, "    {i}: l{i:02}{}", "x".repeat(997)).unwrap();
+        }
+
+        // A fan-out of items that only produce notes: 16 uses of `t1`, which holds 16 uses of
+        // `n`, which holds 16 items that are each noted twice and then skipped.
+        let mut notes = String::from("meta:\n  id: notes\n  endian: le\nseq:\n");
+        for i in 0..16 {
+            write!(notes, "  - id: f{i}\n    type: t1\n").unwrap();
+        }
+        notes.push_str("types:\n  t1:\n    seq:\n");
+        for i in 0..16 {
+            write!(notes, "      - id: g{i}\n        type: n\n").unwrap();
+        }
+        notes.push_str("  n:\n    seq:\n");
+        for _ in 0..16 {
+            notes.push_str("      - id: a\n        if: x\n        contents: []\n");
+        }
+
+        // 1,024 fields with 255-byte names.
+        let mut names = String::from("meta:\n  id: names\n  endian: le\nseq:\n");
+        for i in 0..1024 {
+            write!(names, "  - id: f{i:04}{}\n    type: u1\n", "n".repeat(250)).unwrap();
+        }
+
+        for (what, ksy) in [("labels", labels), ("notes", notes), ("names", names)] {
+            let rendered = render_toml(&convert_ksy(&ksy, unlimited).unwrap()).len();
+            assert!(
+                rendered > 8 * limits.max_output_bytes,
+                "{what}: {rendered} bytes"
+            );
+            let msg = too_large_msg(convert_ksy(&ksy, limits));
+            assert!(msg.contains("16384 bytes of TOML"), "{what}: {msg}");
+        }
     }
 
     #[test]

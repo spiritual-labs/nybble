@@ -180,7 +180,9 @@ pub fn crc32_source(source: &dyn ByteSource, cancel: &AtomicBool) -> Result<u32,
 
 /// Computes the diff between `source` and `target` and encodes it as `format`.
 ///
-/// Fails with [`CoreError::PatchError`] if the diff has more than [`MAX_PATCH_HUNKS`] hunks.
+/// Fails with [`CoreError::PatchError`] if the diff has more than [`MAX_PATCH_HUNKS`] hunks, or
+/// if a Unified-Hex patch would be longer than [`MAX_PATCH_OUTPUT_BYTES`], the most any patch
+/// import reads.
 pub fn export_patch(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
@@ -209,7 +211,8 @@ fn export_patch_with_hunk_limit(
 ///
 /// If `diff` cannot be used as-is, the diff is recomputed; that fails with
 /// [`CoreError::PatchError`] if it has more than [`MAX_PATCH_HUNKS`] hunks. A Unified-Hex
-/// export also fails if `diff` itself has more hunks than that.
+/// export also fails if `diff` itself has more hunks than that, or if the patch would be longer
+/// than [`MAX_PATCH_OUTPUT_BYTES`].
 pub fn export_patch_from_diff(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
@@ -231,7 +234,14 @@ fn encode_patch(
     match format {
         PatchFormat::Ips => export_ips(source, target, diff, max_hunks, cancel),
         PatchFormat::Bps => export_bps(source, target, diff, max_hunks, cancel),
-        PatchFormat::UnifiedHex => export_unified_hex(source, target, diff, max_hunks, cancel),
+        PatchFormat::UnifiedHex => export_unified_hex(
+            source,
+            target,
+            diff,
+            max_hunks,
+            MAX_PATCH_OUTPUT_BYTES,
+            cancel,
+        ),
     }
 }
 
@@ -411,6 +421,26 @@ fn export_ips(
     Ok(out)
 }
 
+/// Most bytes the records of one IPS patch may write in total (1 GiB).
+///
+/// IPS offsets are 24-bit, so records only reach the first 16 MiB + 64 KiB of the output, and
+/// writing more than this means they rewrite the same bytes over and over. An 8-byte RLE
+/// record writes up to 65,535 bytes, so without a cap a patch that is mostly RLE records at
+/// one offset costs time far out of proportion to its size.
+const MAX_IPS_WRITTEN_BYTES: u64 = 4 * MAX_PATCH_OUTPUT_BYTES;
+
+/// Adds `len` bytes to the running total that IPS records have written.
+fn count_ips_write(written: &mut u64, len: usize) -> Result<(), CoreError> {
+    *written += len as u64;
+    if *written > MAX_IPS_WRITTEN_BYTES {
+        return Err(CoreError::PatchError(format!(
+            "IPS records write more than {MAX_IPS_WRITTEN_BYTES} bytes in total; \
+             the patch rewrites the same bytes too many times"
+        )));
+    }
+    Ok(())
+}
+
 fn apply_ips(source: &dyn ByteSource, patch_bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
     if !patch_bytes.starts_with(b"PATCH") {
         return Err(CoreError::PatchError(
@@ -426,6 +456,7 @@ fn apply_ips(source: &dyn ByteSource, patch_bytes: &[u8]) -> Result<Vec<u8>, Cor
 
     let mut output = read_source_into_vec(source)?;
     let mut pos = 5usize;
+    let mut written = 0u64;
 
     loop {
         if pos + 3 > patch_bytes.len() {
@@ -490,6 +521,7 @@ fn apply_ips(source: &dyn ByteSource, patch_bytes: &[u8]) -> Result<Vec<u8>, Cor
                     "patched output exceeds size limit".to_owned(),
                 ));
             }
+            count_ips_write(&mut written, rle_len)?;
             if output.len() < end {
                 output.resize(end, 0);
             }
@@ -508,6 +540,7 @@ fn apply_ips(source: &dyn ByteSource, patch_bytes: &[u8]) -> Result<Vec<u8>, Cor
                     "patched output exceeds size limit".to_owned(),
                 ));
             }
+            count_ips_write(&mut written, size)?;
             if output.len() < end {
                 output.resize(end, 0);
             }
@@ -884,11 +917,14 @@ fn bps_decode_signed(raw: u64) -> i128 {
     if (raw & 1) != 0 { -mag } else { mag }
 }
 
+/// Writes `diff` as Unified-Hex text of at most `max_output_bytes` bytes, the size every
+/// importer accepts ([`MAX_PATCH_OUTPUT_BYTES`] outside tests).
 fn export_unified_hex(
     source: &dyn ByteSource,
     target: &dyn ByteSource,
     diff: &DiffResult,
     max_hunks: usize,
+    max_output_bytes: u64,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, CoreError> {
     let owned_diff;
@@ -942,11 +978,38 @@ fn export_unified_hex(
             "@@ -0x{:08X},{} +0x{:08X},{} @@",
             hunk.left_offset, hunk.left_len, hunk.right_offset, hunk.right_len
         );
-        write_unified_hex_lines(&mut out, '-', source, hunk.left_offset, hunk.left_len)?;
-        write_unified_hex_lines(&mut out, '+', target, hunk.right_offset, hunk.right_len)?;
+        check_unified_hex_size(&out, max_output_bytes)?;
+        write_unified_hex_lines(
+            &mut out,
+            '-',
+            source,
+            hunk.left_offset,
+            hunk.left_len,
+            max_output_bytes,
+        )?;
+        write_unified_hex_lines(
+            &mut out,
+            '+',
+            target,
+            hunk.right_offset,
+            hunk.right_len,
+            max_output_bytes,
+        )?;
     }
+    check_unified_hex_size(&out, max_output_bytes)?;
 
     Ok(out.into_bytes())
+}
+
+/// Fails once the Unified-Hex text written so far is longer than `max_output_bytes`, the size a
+/// patch can have to be imported again.
+fn check_unified_hex_size(out: &str, max_output_bytes: u64) -> Result<(), CoreError> {
+    if out.len() as u64 > max_output_bytes {
+        return Err(CoreError::PatchError(format!(
+            "unified-hex patch would exceed the {max_output_bytes} byte import limit (use BPS)"
+        )));
+    }
+    Ok(())
 }
 
 fn write_unified_hex_lines(
@@ -955,6 +1018,7 @@ fn write_unified_hex_lines(
     source: &dyn ByteSource,
     offset: u64,
     len: u64,
+    max_output_bytes: u64,
 ) -> Result<(), CoreError> {
     if len == 0 {
         return Ok(());
@@ -987,6 +1051,7 @@ fn write_unified_hex_lines(
             });
         }
         out.push('\n');
+        check_unified_hex_size(out, max_output_bytes)?;
     }
     Ok(())
 }
@@ -1420,6 +1485,48 @@ mod tests {
             &cancel,
         );
         assert_too_many_hunks(limited, PatchFormat::UnifiedHex);
+    }
+
+    #[test]
+    fn unified_hex_export_stays_within_the_import_size_limit() {
+        // Regression: the exporter capped hunks and changed bytes but not the text it wrote, so a
+        // diff with many short hunks gave a .hexpatch over MAX_PATCH_OUTPUT_BYTES, which no
+        // importer accepts. Lower limits stand in for the real one here.
+        let cancel = AtomicBool::new(false);
+        let (source, target) = fragmented_pair();
+        let (source, target_src) = (SliceSource::from(source), SliceSource::from(target.clone()));
+        let diff = full_diff(&source, &target_src, PatchFormat::UnifiedHex);
+        let export = |max_output_bytes| {
+            export_unified_hex(
+                &source,
+                &target_src,
+                &diff,
+                MAX_PATCH_HUNKS,
+                max_output_bytes,
+                &cancel,
+            )
+        };
+        let full = export(u64::MAX).unwrap();
+        let size = full.len() as u64;
+
+        // A patch of exactly the limit is written in full and still applies.
+        assert_eq!(export(size).unwrap(), full);
+        assert_eq!(
+            apply_patch(&source, &full, PatchFormat::UnifiedHex).unwrap(),
+            target
+        );
+
+        // A lower limit fails with a hint to use BPS, whether the header, a hunk header or a hex
+        // line goes over it.
+        for limit in [size - 1, size / 2, 40, 0] {
+            match export(limit) {
+                Err(CoreError::PatchError(msg)) => assert!(
+                    msg.contains(&format!("the {limit} byte import limit (use BPS)")),
+                    "{msg}"
+                ),
+                other => panic!("limit {limit}: expected a size error, got {other:?}"),
+            }
+        }
     }
 
     #[test]
