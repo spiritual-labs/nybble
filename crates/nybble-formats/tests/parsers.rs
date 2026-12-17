@@ -2456,6 +2456,66 @@ fn ksy_importer_rejects_deeply_nested_yaml_without_overflowing_the_stack() {
 }
 
 #[test]
+fn ksy_importer_ignores_a_leading_byte_order_mark() {
+    // Saved with a UTF-8 byte order mark, a spec keeps its `meta` section, so it stays big-endian
+    // and gets no warnings about a missing byte order or license.
+    let ksy = "meta:\n  id: be_spec\n  title: Big Endian Spec\n  license: MIT\n  endian: be\n\
+               seq:\n  - id: magic\n    contents: [0xCA, 0xFE]\n  - id: size\n    type: u4\n";
+    let plain = import_ksy_to_toml(ksy).unwrap();
+    assert_eq!(plain.id, "be_spec");
+    assert!(
+        plain.toml.contains("\nendian = \"big\"\n"),
+        "{}",
+        plain.toml
+    );
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+    assert_eq!(
+        import_ksy_to_toml(&format!("\u{FEFF}{ksy}")).unwrap(),
+        plain
+    );
+
+    let path = std::env::temp_dir().join(format!("nybble-ksy-bom-{}.ksy", std::process::id()));
+    std::fs::write(&path, [b"\xEF\xBB\xBF", ksy.as_bytes()].concat()).unwrap();
+    let from_file = import_ksy_file(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(from_file.unwrap(), plain);
+}
+
+#[test]
+fn ksy_parse_errors_quote_at_most_100_characters_of_the_input() {
+    let yaml_error = |ksy: &str| match import_ksy_to_toml(ksy) {
+        Err(KsyError::YamlParse(msg)) => msg,
+        other => panic!("expected a YAML parse error, got {other:?}"),
+    };
+    let not_a_mapping = |line: &str| yaml_error(&format!("meta:\n  id: x\n{line}\nseq: []\n"));
+    let bad_flow_entry =
+        |entry: &str| yaml_error(&format!("meta:\n  id: x\n  title: {{{entry}}}\n"));
+
+    // Up to 100 characters are quoted as they are.
+    let hundred = "x".repeat(100);
+    assert_eq!(
+        not_a_mapping(&hundred),
+        format!("line 3: expected 'key: value' mapping entry, found '{hundred}'")
+    );
+    assert_eq!(
+        bad_flow_entry(&hundred),
+        format!("line 3: invalid flow mapping entry '{hundred}'")
+    );
+
+    // A 1 MiB line or entry is cut after 100 characters, here of two bytes each.
+    let long = "\u{e9}".repeat(1 << 19);
+    let quoted = format!("{}...", "\u{e9}".repeat(100));
+    assert_eq!(
+        not_a_mapping(&long),
+        format!("line 3: expected 'key: value' mapping entry, found '{quoted}'")
+    );
+    assert_eq!(
+        bad_flow_entry(&long),
+        format!("line 3: invalid flow mapping entry '{quoted}'")
+    );
+}
+
+#[test]
 fn ksy_file_import_rejects_files_over_the_size_limit() {
     // Regression: import_ksy_file read the whole file into memory with no size cap, and FIFOs or
     // character devices (metadata length 0) could stream until memory ran out.

@@ -5,6 +5,7 @@ use nybble_core::InspectorField;
 
 use crate::parser::{ColorTag, ParsedDocument, StructureNode};
 use crate::schema::{ChecksumAlgo, FieldKind, FieldSpec, SchemaEndian, SchemaSpec};
+use crate::text::is_unsafe_text_char;
 
 const MAX_STRUCT_SPAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CSV_NODES: usize = 16_384;
@@ -828,29 +829,21 @@ fn sanitize_line_comment(text: &str) -> String {
     escape_comment_text(text)
 }
 
-/// Rewrites control characters (C0, DEL, C1), Unicode bidi controls and the line/paragraph
-/// separators as visible `\u{..}` escapes, so file-derived text can neither end a generated
-/// comment early nor visually reorder the surrounding code (Trojan Source, CVE-2021-42574).
-/// CSV text cells use it too, so CSV printed to a terminal cannot carry escape sequences or
-/// forge lines.
+/// Rewrites the [`is_unsafe_text_char`] characters (controls, and the invisible and bidirectional
+/// formatting characters) as visible `\u{..}` escapes, so file-derived text can neither end a
+/// generated comment early nor hide or visually reorder the surrounding code (Trojan Source,
+/// CVE-2021-42574). CSV text cells use it too, so CSV printed to a terminal cannot carry escape
+/// sequences or forge lines.
 fn escape_comment_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if is_unsafe_comment_char(ch) {
+        if is_unsafe_text_char(ch) {
             let _ = write!(out, "{}", ch.escape_unicode());
         } else {
             out.push(ch);
         }
     }
     out
-}
-
-fn is_unsafe_comment_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
 }
 
 fn csv_escape(raw: &str) -> String {
@@ -872,12 +865,12 @@ fn starts_like_formula(text: &str) -> bool {
 }
 
 /// CSV cell holding text taken from file data or a schema (path, name, summary, `var:` field
-/// references). `inspect --export csv` prints the CSV to the terminal, so control characters,
-/// bidi controls and line/paragraph separators first become visible `\u{..}` escapes, as in
-/// generated comments. Spreadsheets evaluate a cell starting with `=`, `+`, `-`, `@`, TAB or CR
-/// as a formula even when it is quoted, so such cells then get a leading `'` before the usual
-/// RFC 4180 quoting, also when spaces come first. TAB and CR are escaped by then, but stay in the
-/// guard so it holds on its own.
+/// references). `inspect --export csv` prints the CSV to the terminal, so the
+/// [`is_unsafe_text_char`] characters first become visible `\u{..}` escapes, as in generated
+/// comments. Spreadsheets evaluate a cell starting with `=`, `+`, `-`, `@`, TAB or CR as a
+/// formula even when it is quoted, so such cells then get a leading `'` before the usual RFC 4180
+/// quoting, also when spaces come first. TAB and CR are escaped by then, but stay in the guard so
+/// it holds on its own.
 ///
 /// Spreadsheets in many locales split CSV on `;`, which this format leaves unquoted, so a `;` in
 /// the text starts a new cell there. A `'` is inserted after a `;` when the text after it starts
@@ -1357,8 +1350,8 @@ enum_values = { "0" = "zero" }
         );
     }
 
-    /// Entry name from the audit's `ansi.zip`: printed raw, it erases its own line, forges a
-    /// "VERIFIED" tree line and retitles the terminal.
+    /// A ZIP entry name that, printed raw, erases its own line, forges a "VERIFIED" tree line and
+    /// retitles the terminal.
     const ANSI_ENTRY: &str =
         "readme.txt\u{1b}[2K\r- [0x0..0x0 (0 B)] VERIFIED: signature OK\u{1b}]0;title-set\u{7}";
     const ANSI_ENTRY_ESCAPED: &str = "readme.txt\\u{1b}[2K\\u{d}- [0x0..0x0 (0 B)] VERIFIED: signature OK\\u{1b}]0;title-set\\u{7}";
@@ -1396,7 +1389,7 @@ enum_values = { "0" = "zero" }
         ]);
         let csv = export_parsed_layout(&parsed, "f.bin", LayoutExportFormat::Csv);
         assert!(
-            !csv.chars().any(|c| c != '\n' && is_unsafe_comment_char(c)),
+            !csv.chars().any(|c| c != '\n' && is_unsafe_text_char(c)),
             "{csv:?}"
         );
         let rows: Vec<&str> = csv.lines().collect();
@@ -1452,7 +1445,7 @@ switch_on = "tag\u2066"
         assert!(
             !schema_csv
                 .chars()
-                .any(|c| c != '\n' && is_unsafe_comment_char(c)),
+                .any(|c| c != '\n' && is_unsafe_text_char(c)),
             "{schema_csv:?}"
         );
         assert_eq!(
@@ -1467,6 +1460,54 @@ switch_on = "tag\u2066"
                 "Sw[case=1].x,u8,little-endian,sequential,1,",
             ]
         );
+    }
+
+    #[test]
+    fn csv_cells_and_comments_escape_zero_width_and_invisible_chars() {
+        // A zero-width space, a word joiner and a zero-width no-break space (byte order mark) do
+        // not show, so text with them reads as if they were not there.
+        let hidden = "a\u{200B}b\u{2060}c\u{FEFF}d";
+        let shown = "a\\u{200b}b\\u{2060}c\\u{feff}d";
+        let mut ids = IdGen::new(1);
+        let parsed = parsed_with(vec![leaf(&mut ids, hidden, hidden, 0, 2)]);
+        let csv = export_parsed_layout(&parsed, "f.bin", LayoutExportFormat::Csv);
+        assert_eq!(
+            csv.lines().nth(1),
+            Some(format!("0,{shown},{shown},0x0,0,0x2,2,header,{shown}").as_str()),
+            "{csv}"
+        );
+        for format in [LayoutExportFormat::CStruct, LayoutExportFormat::RustStruct] {
+            let out = export_parsed_layout(&parsed, hidden, format);
+            assert!(
+                !out.chars().any(|c| c != '\n' && is_unsafe_text_char(c)),
+                "{format:?}: {out:?}"
+            );
+            // The file name in the header comment and the summary in the field's comment.
+            assert_eq!(out.matches(shown).count(), 2, "{format:?}: {out}");
+        }
+
+        let spec = SchemaSpec::from_toml(
+            "name = \"a\\u200Bb\\u2060c\\uFEFFd\"\nid = \"s\"\n[[fields]]\n\
+             name = \"a\\u200Bb\\u2060c\\uFEFFd\"\nkind = \"u8\"\n",
+        )
+        .unwrap();
+        let schema_csv = export_schema(&spec, LayoutExportFormat::Csv);
+        assert_eq!(
+            schema_csv.lines().nth(1),
+            Some(format!("{shown},u8,little-endian,sequential,1,").as_str()),
+            "{schema_csv}"
+        );
+        for format in [LayoutExportFormat::CStruct, LayoutExportFormat::RustStruct] {
+            let out = export_schema(&spec, format);
+            assert!(
+                !out.chars().any(|c| c != '\n' && is_unsafe_text_char(c)),
+                "{format:?}: {out:?}"
+            );
+            assert!(
+                out.contains(&format!("TOML schema \"{shown}\" (s, ")),
+                "{format:?}: {out}"
+            );
+        }
     }
 
     #[test]
@@ -1494,7 +1535,7 @@ switch_on = "tag\u2066"
             assert!(!out.contains('\r'), "{format:?}: {out}");
             for line in out.lines() {
                 assert!(
-                    !line.chars().any(is_unsafe_comment_char),
+                    !line.chars().any(is_unsafe_text_char),
                     "{format:?}: raw control or bidi character in {line:?}"
                 );
             }
@@ -1524,7 +1565,7 @@ bits = [{ name = "a\u202Eb", offset = 0, width = 1 }, { name = "c\nd", offset = 
             let out = export_schema(&spec, format);
             for line in out.lines() {
                 assert!(
-                    !line.chars().any(is_unsafe_comment_char),
+                    !line.chars().any(is_unsafe_text_char),
                     "{format:?}: raw control or bidi character in {line:?}"
                 );
             }

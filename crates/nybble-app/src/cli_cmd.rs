@@ -16,7 +16,7 @@ use nybble_core::{
 };
 use nybble_formats::{
     FormatKind, LayoutExportFormat, ParseLimits, ParsedDocument, SchemaRegistry, SchemaSpec,
-    StructureNode, export_layout, import_ksy_file,
+    StructureNode, export_layout, import_ksy_file, is_unsafe_text_char,
 };
 
 use crate::builtin_schemas::{append_builtin_schemas, is_builtin};
@@ -2280,31 +2280,23 @@ fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Makes file-derived text (node names and summaries, schema names, paths) safe for text-mode
-/// CLI output: control characters (C0, DEL, C1), Unicode bidi controls and the line/paragraph
-/// separators become visible `\u{..}` escapes, so crafted input cannot send terminal escape
-/// sequences, forge extra output lines or reorder what is displayed. JSON output keeps the exact
-/// text through [`json_quote`].
+/// CLI output: the [`is_unsafe_text_char`] characters (controls, and the invisible and
+/// bidirectional formatting characters) become visible `\u{..}` escapes, so crafted input cannot
+/// send terminal escape sequences, forge extra output lines, or hide or reorder what is displayed.
+/// JSON output keeps the exact text through [`json_quote`].
 fn display_escape(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(is_unsafe_display_char) {
+    if !text.chars().any(is_unsafe_text_char) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for ch in text.chars() {
-        if is_unsafe_display_char(ch) {
+        if is_unsafe_text_char(ch) {
             let _ = write!(out, "{}", ch.escape_unicode());
         } else {
             out.push(ch);
         }
     }
     Cow::Owned(out)
-}
-
-fn is_unsafe_display_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
 }
 
 /// `text` as a Markdown code span. The fence is one backtick longer than the longest run of
@@ -2346,10 +2338,11 @@ pub(crate) fn display_escape_multiline(text: &str) -> String {
         .join("\n    ")
 }
 
-/// JSON string literal for `s`. Besides the C0 controls JSON requires escaping, DEL, the C1
-/// controls, the bidi controls and U+2028/U+2029 are written as `\uXXXX` (all in the BMP), so
-/// `--json` output printed to a terminal cannot carry escape sequences or reorder text. The
-/// decoded value is unchanged.
+/// JSON string literal for `s`. Besides the C0 controls JSON requires escaping, the other
+/// [`is_unsafe_text_char`] characters (DEL, the C1 controls, and the invisible and bidirectional
+/// formatting characters, all in the BMP) are written as `\uXXXX`, so `--json` output printed to a
+/// terminal cannot carry escape sequences, or hide or reorder text. The decoded value is
+/// unchanged.
 fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -2362,7 +2355,7 @@ fn json_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if is_unsafe_display_char(c) => {
+            c if is_unsafe_text_char(c) => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -2399,17 +2392,24 @@ mod tests {
             ),
             "\"\\u007f\\u0085\\u009b\\u009f\\u061c\\u200e\\u200f\\u202a\\u202e\\u2066\\u2069\\u2028\\u2029\""
         );
-        let benign = "caf\u{e9} \u{6f22}\u{5b57} \u{1f980} \u{a0}\u{a1}\u{200b}\u{2070}/<>";
+        // So are the zero-width space, non-joiner and joiner, the word joiner, the invisible
+        // operators and the zero-width no-break space (byte order mark).
+        assert_eq!(
+            json_quote("a\u{200b}\u{200c}\u{200d}b\u{2060}\u{2064}c\u{feff}d"),
+            "\"a\\u200b\\u200c\\u200db\\u2060\\u2064c\\ufeffd\""
+        );
+        let benign = "caf\u{e9} \u{6f22}\u{5b57} \u{1f980} \u{a0}\u{a1}\u{2070}/<>";
         assert_eq!(json_quote(benign), format!("\"{benign}\""));
         for s in [
             HOSTILE_NAME,
             benign,
             "\u{0}\u{1f}\u{7f}\u{80}\u{9f}\u{a0}",
+            "\u{feff}x\u{200b}\u{2060}",
             "",
         ] {
             let quoted = json_quote(s);
             assert!(
-                !quoted.chars().any(super::is_unsafe_display_char),
+                !quoted.chars().any(super::is_unsafe_text_char),
                 "{quoted:?}"
             );
             assert_eq!(json_unquote(&quoted), (s.to_owned(), ""));
@@ -3784,7 +3784,7 @@ len = 16
         assert!(!text.contains('\r'), "raw CR in {text:?}");
         for line in text.lines() {
             assert!(
-                !line.chars().any(super::is_unsafe_display_char),
+                !line.chars().any(super::is_unsafe_text_char),
                 "raw control or bidi character in {line:?}"
             );
         }
@@ -3811,7 +3811,7 @@ len = 16
     }
 
     #[test]
-    fn display_escape_maps_controls_bidi_and_separators_only() {
+    fn display_escape_maps_controls_and_invisible_or_bidi_formatting_only() {
         use super::{display_escape, display_escape_multiline, display_path};
         use std::borrow::Cow;
         use std::path::Path;
@@ -3827,6 +3827,11 @@ len = 16
                 "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{2028}\u{2029}"
             ),
             "\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{2028}\\u{2029}"
+        );
+        // Zero-width and invisible characters, which hide in the text as shown.
+        assert_eq!(
+            display_escape("a\u{200b}\u{200c}\u{200d}b\u{2060}\u{2064}c\u{feff}d"),
+            "a\\u{200b}\\u{200c}\\u{200d}b\\u{2060}\\u{2064}c\\u{feff}d"
         );
         assert_eq!(
             display_path(Path::new("dir/a\u{1b}]0;x\u{7}.bin")),

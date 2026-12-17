@@ -10,6 +10,7 @@ use crate::schema::{
     MAX_EXTENSION_BYTES, MAX_EXTENSIONS, MAX_LABEL_BYTES, MAX_SCHEMA_ID_BYTES,
     MAX_SCHEMA_NAME_BYTES, SchemaError, SchemaSpec,
 };
+use crate::text::is_unsafe_text_char;
 
 const MAX_KSY_DEPTH: usize = 6;
 /// Deepest YAML nesting (block indentation plus `[`/`{` flow levels) the YAML subset parser accepts.
@@ -36,8 +37,11 @@ const COMPATIBLE_KSY_LICENSES: &[&str] = &[
 const MAX_PROVENANCE_LINES: usize = 32;
 /// Longest provenance comment line, in characters.
 const MAX_PROVENANCE_LINE_CHARS: usize = 200;
-/// Most fields named in the warning about enum labels left out by the enum-entry cap.
+/// Most different fields (name and enum) named in the warning about enum labels left out by the
+/// enum-entry cap.
 const MAX_NAMED_ENUM_OMISSIONS: usize = 5;
+/// Most characters of a line or value of the `.ksy` file that a parse error quotes.
+const MAX_ERROR_QUOTE_CHARS: usize = 100;
 
 /// Caps on what one conversion may produce. User types are expanded inline at every use and every
 /// enum-typed field renders its whole enum, so without them a few KiB of `.ksy` can describe a
@@ -70,7 +74,8 @@ pub enum KsyError {
     /// Underlying filesystem error.
     #[error("Kaitai schema I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// YAML syntax or structure error in the `.ksy` input.
+    /// YAML syntax or structure error in the `.ksy` input. It quotes at most 100 characters of
+    /// the offending line or value.
     #[error("Kaitai YAML parse error: {0}")]
     YamlParse(String),
     /// Generated TOML failed Nybble schema validation.
@@ -94,8 +99,9 @@ pub struct KsyImportReport {
     pub field_count: usize,
     /// Non-fatal conversion notes for dynamic `.ksy` features omitted or approximated, and for a
     /// `meta.license` that is missing or not known to be compatible with `MIT OR Apache-2.0`.
-    /// Control, zero-width and bidirectional formatting characters in text quoted from the
-    /// `.ksy` file are written as `\u{..}` escapes.
+    /// The [`is_unsafe_text_char`] characters (controls, and zero-width, invisible and
+    /// bidirectional formatting characters) in text quoted from the `.ksy` file are written as
+    /// `\u{..}` escapes.
     pub warnings: Vec<String>,
 }
 
@@ -128,6 +134,7 @@ pub fn import_ksy_file(path: impl AsRef<Path>) -> Result<KsyImportReport, KsyErr
 }
 
 /// Converts a Kaitai Struct (`.ksy`) YAML specification string into a validated Nybble `.toml` schema.
+/// A byte order mark at the start of `ksy_src` is ignored.
 ///
 /// Fails with [`KsyError::TooLarge`] if the converted schema would have more than 16,384 fields or
 /// 4 MiB of TOML, or if expanding user types, which are inlined at every use, would re-read more
@@ -169,9 +176,13 @@ struct ConvertedKsy {
 }
 
 /// Converts a `.ksy` spec to the parts of a schema. Fields, notes and enum labels are charged to
-/// `limits.max_output_bytes` as they are produced, so a schema too large to render fails here,
-/// before any of it is rendered.
+/// `limits.max_output_bytes` as they are produced, so a schema far too large to render fails here,
+/// before any of it is rendered. The charges are only a lower bound on the rendered size (escapes,
+/// for one, take more room than the characters they stand for), so [`import_ksy_with_limits`]
+/// checks the size of the rendered TOML again.
 fn convert_ksy(ksy_src: &str, limits: KsyLimits) -> Result<ConvertedKsy, KsyError> {
+    // A byte order mark is not part of the YAML: left in, it would start the first key.
+    let ksy_src = ksy_src.strip_prefix('\u{FEFF}').unwrap_or(ksy_src);
     let root = parse_yaml(ksy_src)?;
     let YamlValue::Map(root_entries) = &root else {
         return Err(KsyError::YamlParse(
@@ -322,13 +333,17 @@ fn convert_ksy(ksy_src: &str, limits: KsyLimits) -> Result<ConvertedKsy, KsyErro
     let named_enum_omissions = std::mem::take(&mut ctx.named_enum_omissions);
 
     if enums_omitted > 0 {
+        let named: Vec<String> = named_enum_omissions
+            .iter()
+            .map(EnumOmission::describe)
+            .collect();
         let mut note = format!(
             "omitted enum labels from {enums_omitted} field(s) whose enum would take the \
              converted schema over {} enum entries: {}",
             limits.max_enum_entries,
-            named_enum_omissions.join(", ")
+            named.join(", ")
         );
-        let unnamed = enums_omitted - named_enum_omissions.len();
+        let unnamed = enums_omitted - named_enum_omissions.iter().map(|o| o.count).sum::<usize>();
         if unnamed > 0 {
             write!(note, " and {unnamed} more").expect("writing to String");
         }
@@ -722,7 +737,8 @@ fn parse_yaml_map(
         let Some((k, v_str)) = split_yaml_key_val(&line.text) else {
             return Err(KsyError::YamlParse(format!(
                 "line {}: expected 'key: value' mapping entry, found '{}'",
-                line.line_no, line.text
+                line.line_no,
+                truncate_chars(&line.text, MAX_ERROR_QUOTE_CHARS)
             )));
         };
         let key = unquote_yaml_key(k);
@@ -826,7 +842,8 @@ fn parse_inline_yaml_value(raw: &str, line_no: usize, depth: usize) -> Result<Ya
         for item in items {
             let (k, v) = split_yaml_key_val(item).ok_or_else(|| {
                 KsyError::YamlParse(format!(
-                    "line {line_no}: invalid flow mapping entry '{item}'"
+                    "line {line_no}: invalid flow mapping entry '{}'",
+                    truncate_chars(item, MAX_ERROR_QUOTE_CHARS)
                 ))
             })?;
             entries.push((
@@ -1291,8 +1308,9 @@ struct ConvertCtx<'a> {
     enum_entries_emitted: usize,
     /// Fields whose enum labels were dropped by the enum-entry budget.
     enums_omitted: usize,
-    /// `field 'x' (enum 'y')` for the first [`MAX_NAMED_ENUM_OMISSIONS`] of them.
-    named_enum_omissions: Vec<String>,
+    /// The first [`MAX_NAMED_ENUM_OMISSIONS`] different names and enums among them, each with the
+    /// number of those fields that have it.
+    named_enum_omissions: Vec<EnumOmission>,
     /// Lower bound on the size of the TOML rendered so far.
     output_bytes: usize,
     expansion_work: usize,
@@ -1356,11 +1374,22 @@ impl ConvertCtx<'_> {
         let entries = self.enum_entries_emitted.saturating_add(labels.len());
         if entries > self.limits.max_enum_entries {
             self.enums_omitted += 1;
-            if self.named_enum_omissions.len() < MAX_NAMED_ENUM_OMISSIONS {
+            // Every use of a user type repeats its fields, so the same name and enum come again.
+            if let Some(same) = self
+                .named_enum_omissions
+                .iter_mut()
+                .find(|o| o.field == field && o.enum_name == field_enum.name)
+            {
+                same.count += 1;
+            } else if self.named_enum_omissions.len() < MAX_NAMED_ENUM_OMISSIONS {
+                let omission = EnumOmission {
+                    field: field.to_owned(),
+                    enum_name: field_enum.name,
+                    count: 1,
+                };
                 // Quoted in a note, which is rendered as a comment.
-                let named = escape_note(format!("field '{field}' (enum '{}')", field_enum.name));
-                self.charge_output(named.len() + 2)?;
-                self.named_enum_omissions.push(named);
+                self.charge_output(escape_note(omission.describe()).len() + 2)?;
+                self.named_enum_omissions.push(omission);
             }
             return Ok(Rc::default());
         }
@@ -1373,6 +1402,26 @@ impl ConvertCtx<'_> {
                 .fold(0, usize::saturating_add),
         )?;
         Ok(labels)
+    }
+}
+
+/// Fields of one name and enum that the enum-entry budget left without labels.
+struct EnumOmission {
+    field: String,
+    enum_name: String,
+    /// How many fields of the converted schema these are.
+    count: usize,
+}
+
+impl EnumOmission {
+    /// `field 'x' (enum 'y')`, followed by ` x2` and so on for more than one field.
+    fn describe(&self) -> String {
+        let named = format!("field '{}' (enum '{}')", self.field, self.enum_name);
+        if self.count > 1 {
+            format!("{named} x{}", self.count)
+        } else {
+            named
+        }
     }
 }
 
@@ -2103,22 +2152,6 @@ fn normalize_ext(raw: &str) -> Option<String> {
     }
 }
 
-/// Characters that can make text read differently from what it contains: control characters, the
-/// Arabic letter mark, zero-width and bidirectional formatting characters, the line and paragraph
-/// separators, the invisible operators U+2060-U+2064 and the byte order mark. All are in the BMP.
-fn is_unsafe_text_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
 /// Escapes `raw` for a TOML basic string. [`is_unsafe_text_char`] characters are written as
 /// `\uXXXX`, so the generated schema shows them instead of hiding or reordering text; the parsed
 /// value is unchanged.
@@ -2263,6 +2296,7 @@ fn yaml_scalar_text(value: &YamlValue) -> Option<String> {
     .filter(|text| !text.is_empty())
 }
 
+/// The first `max` characters of `text`, followed by `...` if it has more.
 fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
@@ -2455,6 +2489,46 @@ mod tests {
     }
 
     #[test]
+    fn enum_label_warning_names_the_fields_of_reused_types_once() {
+        // Only `a` keeps the labels of `e`. `rec` is used three times, so its field `kind` is in
+        // the converted schema three times: the warning names it once, with that count, which
+        // keeps growing after the list of named fields is full (`g` is not named).
+        let mut ksy = String::from(
+            "meta:\n  id: reuse\n  endian: le\nseq:\n\
+             \x20 - id: a\n    type: u1\n    enum: e\n\
+             \x20 - id: r1\n    type: rec\n",
+        );
+        for field in ["b", "c", "d", "f", "g"] {
+            write!(ksy, "  - id: {field}\n    type: u1\n    enum: e\n").unwrap();
+        }
+        ksy.push_str(
+            "  - id: r2\n    type: rec\n\
+             \x20 - id: r3\n    type: rec\n\
+             types:\n  rec:\n    seq:\n      - id: kind\n        type: u1\n        enum: e\n\
+             enums:\n  e:\n    0: zero\n    1: one\n    2: two\n",
+        );
+        let limits = KsyLimits {
+            max_enum_entries: 3,
+            ..KSY_LIMITS
+        };
+        let report = import_ksy_with_limits(&ksy, limits).unwrap();
+        let notes: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("enum labels"))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "omitted enum labels from 8 field(s) whose enum would take the converted schema \
+                 over 3 enum entries: field 'kind' (enum 'e') x3, field 'b' (enum 'e'), field \
+                 'c' (enum 'e'), field 'd' (enum 'e'), field 'f' (enum 'e') and 1 more"
+            ]
+        );
+        SchemaSpec::from_toml(&report.toml).unwrap();
+    }
+
+    #[test]
     fn output_budget_counts_names_notes_enums_and_the_rendered_toml() {
         let limits = KsyLimits {
             max_output_bytes: 4096,
@@ -2533,9 +2607,11 @@ mod tests {
             notes.push_str("      - id: a\n        if: x\n        contents: []\n");
         }
 
-        // 1,024 fields with 255-byte names.
+        // 500 fields with 255-byte names. The fixed charge of each field stays under the budget
+        // for all of them, so only the charge for the length of their names can stop them.
+        assert!(500 * MIN_RENDERED_FIELD_BYTES < limits.max_output_bytes);
         let mut names = String::from("meta:\n  id: names\n  endian: le\nseq:\n");
-        for i in 0..1024 {
+        for i in 0..500 {
             write!(names, "  - id: f{i:04}{}\n    type: u1\n", "n".repeat(250)).unwrap();
         }
 

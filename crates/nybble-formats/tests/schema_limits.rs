@@ -178,8 +178,9 @@ fn short_toml_errors_read_as_toml_renders_them() {
         "name = \"x\"\nid = \"x\"\nfoo = = 1\n",
         "name = \"x\"\nid = \"x\"\nname = \"z\"\n",
         "name = \"x\"\nid = \"x\"\r\nendian = \"middle\"\r\n",
-        "name = \"\u{e9}t\u{e9}\"\nid = \"x\"\nendian = 1 \u{e9}\n",
+        "name = \"\u{e9}t\u{e9}\"\nid = \"x\"\nendian = \"\u{e9}\" 1\n",
         "name = \"x\"\nid = \"unterminated",
+        "name = \"x\"\nid = \"x\"\nmore = \"\"\"\n",
         "name = \"x\"\nid = \"x\"\n[[fields]]\nname = \"A\"\nkind = \"u9\"\n",
         "name = \"x\"\nid = \"x\"\n[[fields]]\nkind = \"u8\"\n",
         "name = \"x\"\nid = \"x\"\n[[fields]]\nname = \"A\"\nkind = \"u8\"\n\
@@ -233,6 +234,108 @@ fn toml_errors_quote_at_most_200_characters_of_a_long_line() {
         let caret = lines[3].find('^').unwrap();
         assert_eq!(lines[3][caret..].trim_end_matches('^'), "");
         assert_eq!(&lines[2][caret..=caret], "x", "{err}");
+    }
+}
+
+/// A parse error on line 3 that quotes `quote` and has `highlight` carets from `column` (counted
+/// from 1).
+fn line_3_error(column: usize, quote: &str, highlight: usize, message: &str) -> String {
+    format!(
+        "schema TOML parse error: TOML parse error at line 3, column {column}\n  |\n3 | {quote}\n\
+         \x20 |{}{}\n{message}\n",
+        " ".repeat(column),
+        "^".repeat(highlight)
+    )
+}
+
+#[test]
+fn toml_errors_at_multibyte_characters_count_columns_in_characters() {
+    // `toml` gives the column in bytes for an error at a multibyte character, and the highlight
+    // in bytes, so its caret lands past the character and its highlight runs on. Both count
+    // characters here.
+    let unexpected = "unexpected key or value, expected newline, `#`";
+    let cases = [
+        (
+            "pad = \"\u{e9}\u{e9}\" \u{e9} = 1",
+            line_3_error(12, "pad = \"\u{e9}\u{e9}\" \u{e9} = 1", 1, unexpected),
+        ),
+        (
+            "pad = \"\u{1F600}\" \u{1F600} = 1",
+            line_3_error(11, "pad = \"\u{1F600}\" \u{1F600} = 1", 1, unexpected),
+        ),
+        (
+            "endian = 1 \u{e9}",
+            line_3_error(
+                10,
+                "endian = 1 \u{e9}",
+                3,
+                "string values must be quoted, expected literal string",
+            ),
+        ),
+        (
+            "\u{e9}\u{1F600} = 1",
+            line_3_error(
+                1,
+                "\u{e9}\u{1F600} = 1",
+                2,
+                "invalid unquoted key, expected letters, numbers, `-`, `_`",
+            ),
+        ),
+    ];
+    for (line, expected) in cases {
+        let src = format!("name = \"\u{e9}t\u{e9}\"\nid = \"x\"\n{line}\n");
+        assert_eq!(from_toml_error(&src), expected, "{src:?}");
+    }
+}
+
+#[test]
+fn toml_errors_at_multibyte_characters_of_a_long_line_point_at_them() {
+    // A 2-byte and a 4-byte character at the error, with 65,536 more of them before or after it
+    // on the same line. Counting the column in bytes would put the caret tens of thousands of
+    // characters past the quoted part of the line.
+    for ch in ['\u{e9}', '\u{1F600}'] {
+        let run: String = std::iter::repeat_n(ch, 1 << 16).collect();
+        let list = vec![format!("\"{ch}\""); 1 << 14].join(", ");
+        // The error near the end of a line, in its middle, and at its start.
+        let cases = [
+            (format!("pad = \"{run}\" "), " = 1".to_owned(), "...", ""),
+            (
+                format!("pad = [{list}, "),
+                format!(", {list}]"),
+                "...",
+                "...",
+            ),
+            (String::new(), format!(" = \"{run}\""), "", "..."),
+        ];
+        for (prefix, suffix, before, after) in cases {
+            let src = format!("name = \"x\"\nid = \"x\"\n{prefix}{ch}{suffix}\n");
+            let err = from_toml_error(&src);
+            assert!(err.len() < 1536, "{} bytes", err.len());
+            let lines: Vec<&str> = err.lines().collect();
+            assert_eq!(lines.len(), 5, "{err}");
+            let column = prefix.chars().count() + 1;
+            assert!(
+                lines[0].ends_with(&format!(" at line 3, column {column}")),
+                "{}",
+                lines[0]
+            );
+            assert_eq!(err.lines().last(), toml_error(&src).lines().last());
+
+            let quote = lines[2].strip_prefix("3 | ").unwrap();
+            assert_eq!(quote.chars().count(), before.len() + 200 + after.len());
+            assert!(
+                quote.starts_with(before) && quote.ends_with(after),
+                "{quote}"
+            );
+            // The caret line ends at most one past the quote, and its caret is under `ch`.
+            assert!(
+                lines[3].chars().count() <= lines[2].chars().count() + 1,
+                "{err}"
+            );
+            let caret = lines[3].chars().position(|c| c == '^').unwrap();
+            assert_eq!(lines[2].chars().nth(caret), Some(ch), "{err}");
+            assert!(lines[3].chars().skip(caret).all(|c| c == '^'), "{err}");
+        }
     }
 }
 

@@ -708,68 +708,78 @@ fn compile_magic(rule: &mut MagicRule) -> Result<(), SchemaError> {
 /// Most characters of the offending line a TOML parse error quotes, and of each end of its message.
 const MAX_ERROR_QUOTE_CHARS: usize = 200;
 
-/// Renders `err`, found in `src`, as `toml` does, except that it quotes at most
-/// [`MAX_ERROR_QUOTE_CHARS`] characters of the offending line, around the error, and of each end
-/// of a longer message, marking what it leaves out with `...`. However long the line or a value
-/// the message names, the text stays short, and keeps the line and column of the error.
+/// Renders `err`, found in `src`, as `toml` does, except that:
+/// - it quotes at most [`MAX_ERROR_QUOTE_CHARS`] characters of the offending line, around the
+///   error, and of each end of a longer message, marking what it leaves out with `...`;
+/// - it counts the column and the highlight in characters, where `toml` counts bytes for an error
+///   at a multibyte character and for a highlight over one.
+///
+/// However long the line or a value the message names, the text stays short, keeps the line and
+/// column of the error, and its caret points at the character the error is at.
 fn toml_error_text(src: &str, err: &toml::de::Error) -> String {
     const MAX: usize = MAX_ERROR_QUOTE_CHARS;
     let Some(span) = err.span() else {
         return cut_middle(&err.to_string(), MAX);
     };
-    let (line, column) = toml_position(src.as_bytes(), span.start);
+    let (line, column) = toml_position(src, span.start);
     let line_num = line + 1;
     let content = src.split('\n').nth(line).unwrap_or("");
-    // Like `toml`, which allows the highlight to go one past the line.
-    let mut highlight = span
-        .end
-        .saturating_sub(span.start)
-        .min(content.len().saturating_sub(column));
     let chars = content.chars().count();
-    let (quoted, caret) = if chars <= MAX {
-        (content.to_owned(), column)
+    // The whole line, or `MAX` of its characters around the error.
+    let first = if chars <= MAX {
+        0
     } else {
-        let start = column.saturating_sub(MAX / 2).min(chars - MAX);
-        let end = start + MAX;
-        let mut quoted = if start > 0 {
-            "...".to_owned()
-        } else {
-            String::new()
-        };
-        quoted.extend(content.chars().skip(start).take(MAX));
-        if end < chars {
-            quoted.push_str("...");
-        }
-        highlight = highlight.min(end.saturating_sub(column));
-        (quoted, column - start + if start > 0 { 3 } else { 0 })
+        column.saturating_sub(MAX / 2).min(chars - MAX)
     };
+    let shown = chars.min(MAX);
+    let mut quoted = String::new();
+    if first > 0 {
+        quoted.push_str("...");
+    }
+    let lead = quoted.len();
+    quoted.extend(content.chars().skip(first).take(shown));
+    if first + shown < chars {
+        quoted.push_str("...");
+    }
+    // The caret goes at most one past the quoted characters, or two for an error at the end of
+    // input after a final newline, which `toml` places one past that newline.
+    let caret = column.saturating_sub(first).min(shown + 1);
+    // Like `toml`, which allows the highlight to go one past the line.
+    let from = src.floor_char_boundary(span.start);
+    let to = src.floor_char_boundary(span.end).max(from);
+    let highlight = src[from..to]
+        .chars()
+        .take(shown.saturating_sub(caret))
+        .count();
     let gutter = " ".repeat(line_num.to_string().len() + 1);
     format!(
         "TOML parse error at line {line_num}, column {}\n{gutter}|\n{line_num} | {quoted}\n\
          {gutter}|{}{}\n{}\n",
         column + 1,
-        " ".repeat(caret + 1),
+        " ".repeat(lead + caret + 1),
         "^".repeat(highlight.max(1)),
         cut_middle(err.message(), MAX)
     )
 }
 
-/// The line and column (both counted from 0, the column in characters) of byte `index` of
-/// `input`, worked out as `toml` does for its errors.
-fn toml_position(input: &[u8], index: usize) -> (usize, usize) {
-    if input.is_empty() {
+/// The line and column (both counted from 0, the column in characters) of byte `index` of `src`,
+/// worked out as `toml` does for its errors, except that `toml` gives the column in bytes when
+/// `index` is at a multibyte character.
+fn toml_position(src: &str, index: usize) -> (usize, usize) {
+    if src.is_empty() {
         return (0, index);
     }
-    let safe_index = index.min(input.len() - 1);
+    let safe_index = index.min(src.len() - 1);
     let column_offset = index - safe_index;
-    let line_start = input[..safe_index]
+    let bytes = src.as_bytes();
+    let line_start = bytes[..safe_index]
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |nl| nl + 1);
-    let line = input[..line_start].iter().filter(|&&b| b == b'\n').count();
-    let column = std::str::from_utf8(&input[line_start..=safe_index])
-        .map(|s| s.chars().count() - 1)
-        .unwrap_or(safe_index - line_start);
+    let line = bytes[..line_start].iter().filter(|&&b| b == b'\n').count();
+    let column = src[line_start..src.floor_char_boundary(safe_index)]
+        .chars()
+        .count();
     (line, column + column_offset)
 }
 
@@ -3200,7 +3210,7 @@ cases = { "1" = [ { name = "a", kind = "u8" } ], "0x01" = [ { name = "b", kind =
         assert_eq!(op.enum_label(2), None);
     }
 
-    /// The verifier's `tbl.toml`: a record table whose entries checksum `[Off, Off + Len)`.
+    /// A record table whose entries checksum `[Off, Off + Len)`.
     const TABLE_SCHEMA: &str = r#"
 name = "Table With CRCs"
 id = "tblcrc"
@@ -3333,8 +3343,8 @@ item_fields = [
 
     #[test]
     fn expand_to_depth_shares_one_verify_budget_across_expansions() {
-        // The reviewer's grp.toml, scaled down: three groups of two entries that each checksum the
-        // same 1 KiB, with a verify budget that covers three entries in all.
+        // Three groups of two entries that each checksum the same 1 KiB, with a verify budget that
+        // covers three entries in all.
         let spec = SchemaSpec::from_toml(
             r#"
 name = "Groups With CRC Tables"
@@ -3398,7 +3408,7 @@ item_fields = [
 
     #[test]
     fn expand_to_depth_shares_one_measure_pool_across_expansions() {
-        // The reviewer's ptrtbl.toml, scaled down: four chunks point at one record of three tags.
+        // Four chunks point at one record of three tags.
         let spec = SchemaSpec::from_toml(
             r#"
 name = "PtrTables"
@@ -3608,7 +3618,8 @@ kind = "u8"
 
     #[test]
     fn arrays_too_long_to_measure_claim_the_rest_of_the_file() {
-        // The verifier's `varw.toml` plus a field anchored at an absolute offset.
+        // A positional field after an array of variable-width records, plus a field anchored at
+        // an absolute offset.
         let spec = SchemaSpec::from_toml(
             r#"
 name = "VarWidth"
@@ -3701,7 +3712,7 @@ offset = 4
 
     #[test]
     fn arrays_whose_items_jump_backwards_claim_the_rest_of_the_file() {
-        // The reviewer's backoff.toml: each record ends by reading a header byte at offset 0.
+        // Each record ends by reading a header byte at offset 0.
         let schema = |hdr: &str| {
             SchemaSpec::from_toml(&format!(
                 r#"
@@ -3898,10 +3909,9 @@ item_fields = [
 
     #[test]
     fn variable_lookups_in_nested_scopes_probe_few_layers() {
-        // The reviewer's click3 layout, scaled down. Three nested scopes each set 31 variables,
-        // each followed by an array, so each scope freezes a layer per variable. The innermost
-        // array's items read a variable that is never set, so each of those lookups probes every
-        // layer down the chain.
+        // Three nested scopes each set 31 variables, each followed by an array, so each scope
+        // freezes a layer per variable. The innermost array's items read a variable that is never
+        // set, so each of those lookups probes every layer down the chain.
         let pairs = |level: usize| -> Vec<String> {
             (0..31)
                 .flat_map(|i| {

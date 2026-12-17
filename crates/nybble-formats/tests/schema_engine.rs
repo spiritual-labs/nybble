@@ -50,7 +50,7 @@ fn oversized_schema_files_are_rejected_before_parsing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The verifier's `varw.toml`: a positional field after an array of variable-width records.
+/// A positional field after an array of variable-width records.
 const VARW_SCHEMA: &str = r#"
 name = "VarWidth"
 id = "varw"
@@ -101,12 +101,12 @@ fn fields_after_variable_width_arrays_decode_at_the_array_end() {
 
 #[test]
 fn arrays_past_the_measure_budget_say_so_and_claim_the_rest_of_the_file() {
-    // The reviewer's tlv.toml: measuring takes two field evaluations per record, and one parse
+    // Length-prefixed records: measuring takes two field evaluations per record, and one parse
     // may spend 16,384 of them.
     let spec = SchemaSpec::from_toml(
         r#"
-name = "TLV"
-id = "tlv"
+name = "Length-prefixed records"
+id = "length_prefixed"
 endian = "little"
 [[fields]]
 name = "Count"
@@ -271,7 +271,7 @@ fn self_covering_verify_ranges_are_rejected() {
         );
     };
 
-    // The verifier's case: the range 0..8 contains the checksum at offset 4.
+    // The range 0..8 contains the checksum at offset 4.
     rejected(
         r#"
 [[fields]]
@@ -377,7 +377,7 @@ verify = { algo = "crc32", start_from = "Off", len_from = "Len" }
     }
 }
 
-/// The verifier's arr-verify schema: a checksum in each array item and one after the array.
+/// A checksum in each array item and one after the array.
 const ARRAY_CRC_SCHEMA: &str = r#"
 name = "ArrCrc"
 id = "arrcrc"
@@ -904,8 +904,8 @@ fn node(name: &str, offset: u64, length: u64, summary: &str) -> (String, u64, u6
 
 #[test]
 fn backward_jumps_inside_restore_cursor_fields_keep_the_array_extent() {
-    // The reviewer's peekstruct.toml: each record peeks at the file header from inside a struct
-    // that puts the cursor back, so the records still follow each other.
+    // Each record peeks at the file header from inside a struct that puts the cursor back, so the
+    // records still follow each other.
     let records = |peek: &str| {
         format!(
             r#"
@@ -989,9 +989,8 @@ format = "hex"
         ]
     );
 
-    // The reviewer's ptrcs.toml: each entry reads a block table in place at offset 1 and leaves
-    // it again. The table's own items jump backwards, so its extent is unknown, but that does not
-    // move the entries.
+    // Each entry reads a block table in place at offset 1 and leaves it again. The table's own
+    // items jump backwards, so its extent is unknown, but that does not move the entries.
     let ptrcs = r#"
 name = "PtrCString"
 id = "ptrcs"
@@ -1039,10 +1038,10 @@ format = "hex"
 
 #[test]
 fn restore_cursor_arrays_leave_the_measure_pool_to_later_arrays() {
-    // The reviewer's peektable.toml: `Index` puts the cursor back after itself, and each of its
-    // 8,000 items peeks at the file header. Walking them all takes more field evaluations than
-    // one parse may spend measuring, which used to leave none for `Recs`, so the trailer after it
-    // was left out. Where `Index` ends only changes its own span.
+    // `Index` puts the cursor back after itself, and each of its 8,000 items peeks at the file
+    // header. Walking them all takes more field evaluations than one parse may spend measuring,
+    // which used to leave none for `Recs`, so the trailer after it was left out. Where `Index`
+    // ends only changes its own span.
     let peek_table = r#"
 name = "PeekTable"
 id = "peektable"
@@ -1132,10 +1131,10 @@ format = "hex"
 
 #[test]
 fn arrays_in_restore_cursor_structs_leave_the_measure_pool_to_later_arrays() {
-    // The reviewer's wrap.toml: `Index` has no restore_cursor of its own, but sits in a struct or
-    // switch that puts the cursor back, so where it ends only changes what is shown inside it.
-    // Walking its 9,000 items takes more field evaluations than one parse may spend measuring,
-    // which used to leave none for `Recs`, so the trailer after it was left out.
+    // `Index` has no restore_cursor of its own, but sits in a struct or switch that puts the
+    // cursor back, so where it ends only changes what is shown inside it. Walking its 9,000 items
+    // takes more field evaluations than one parse may spend measuring, which used to leave none
+    // for `Recs`, so the trailer after it was left out.
     let wrap = |kind: &str, fields: &str| {
         format!(
             r#"
@@ -1218,10 +1217,9 @@ format = "hex"
 
 #[test]
 fn bitfields_draw_on_a_node_budget_of_their_own() {
-    // The reviewer's bits64.toml, scaled down: 1,024 records of one u64 with 64 labelled
-    // bitfields. Bitfield nodes did not count against anything, so expanding the array built
-    // 1,024 x 66 nodes (and with four such fields per record and 1 KiB labels, one click built
-    // 267,265 nodes and 583 MiB).
+    // 1,024 records of one u64 with 64 labelled bitfields. Bitfield nodes did not count against
+    // anything, so expanding the array built 1,024 x 66 nodes (and with four such fields per
+    // record and 1 KiB labels, one click built 267,265 nodes and 583 MiB).
     let bits: Vec<String> = (0..64)
         .map(|i| {
             format!(
@@ -1271,8 +1269,8 @@ item_fields = [ {{ name = "v", kind = "u64", bits = [ {} ] }} ]
         ("b1 [1]", "set (1)")
     );
 
-    // The reviewer's regmap.toml: 301 registers of 16 bitfields each in one flat struct. Counting
-    // bitfields as field evaluations left out the last 60 registers; all of them are shown.
+    // 301 registers of 16 bitfields each in one flat struct. Counting bitfields as field
+    // evaluations left out the last 60 registers; all of them are shown.
     let bits: Vec<String> = (0..16)
         .map(|i| format!("{{ name = \"b{i}\", offset = {}, width = 2 }}", 2 * i))
         .collect();

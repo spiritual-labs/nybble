@@ -40,6 +40,7 @@ pub mod schema;
 pub mod sniffer;
 pub mod sqlite;
 pub mod tar;
+pub mod text;
 pub mod wasm;
 pub mod wav;
 pub mod webp;
@@ -56,3 +57,4 @@ pub use schema::{
     SchemaEndian, SchemaError, SchemaRegistry, SchemaSpec, generate_starter_schema_toml,
 };
 pub use sniffer::{FormatKind, sniff, sniff_header};
+pub use text::is_unsafe_text_char;

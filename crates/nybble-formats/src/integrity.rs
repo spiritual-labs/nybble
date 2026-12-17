@@ -730,9 +730,8 @@ item_fields = {records}
 
     #[test]
     fn each_array_expansion_in_a_scan_gets_its_own_field_evaluations() {
-        // The reviewer's steps.toml: array A's one item spends more than an expansion's field
-        // evaluations on fields that are never placed (their offset variable is unset), then
-        // array B holds a stale checksum.
+        // Array A's one item spends more than an expansion's field evaluations on fields that are
+        // never placed (their offset variable is unset), then array B holds a stale checksum.
         let dead = vec![r#"{ name = "d", kind = "u8", offset_from = "nope" }"#; 4100];
         let spec = SchemaSpec::from_toml(&format!(
             r#"

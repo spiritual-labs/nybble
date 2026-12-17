@@ -70,7 +70,7 @@ fn scan(bytes: &[u8]) -> Vec<IntegrityIssue> {
 
 #[test]
 fn riff_size_followed_by_trailing_data_is_not_flagged() {
-    // The verifier's case: RIFF size 40 is right for the chunks; a 128-byte ID3v1 tag follows.
+    // RIFF size 40 is right for the chunks; a 128-byte ID3v1 tag follows.
     let mut wav = pcm_wav(4);
     assert_eq!(wav.len(), 48);
     wav.extend_from_slice(&id3v1_tag());
