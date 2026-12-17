@@ -67,9 +67,8 @@ git push origin vX.Y.Z
 The tag push runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 1. The usual checks run first: tests and lints on Linux, macOS and Windows, the MSRV check, packaging
-   validation (which runs the version check against the tag) and the headless renderer check.
-   Packaging waits for all of them. The dependency audit (`cargo deny --locked check`) runs alongside
-   but does not block packaging, so check that it passed too.
+   validation (which runs the version check against the tag), the dependency audit (`cargo deny --locked check`)
+   and the headless renderer check. Packaging waits for all of them.
 2. **Package** runs once per platform. Its first step runs `scripts/check-versions.sh --tag` and stops
    the job if the tag does not match the repository. It then builds the macOS `.dmg` and `.tar.gz`
    (signed with the Developer ID and notarized; a tag build fails if the Apple signing and
@@ -79,7 +78,8 @@ The tag push runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
    The Linux job also checks that the AppImage runtime, which `appimagetool` downloads, is the build
    named in Part 3 of [`packaging/licenses/THIRD-PARTY-NOTICES.hbs`](packaging/licenses/THIRD-PARTY-NOTICES.hbs).
-   `appimagetool` is not pinned yet, so when upstream publishes a new runtime this check fails after
+   `appimagetool` itself is pinned by release and SHA-256 checksum, while the AppImage runtime it
+   fetches is still checked dynamically: when upstream publishes a new runtime, this check fails after
    the build. Update Part 3 (the runtime commit and the versions of its components) in a pull request,
    then tag again.
 3. **Publish** checks every artifact against its `.sha256` file, writes `SHA256SUMS.txt` from the
