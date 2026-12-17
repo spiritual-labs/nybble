@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -172,9 +173,9 @@ fn inspect_with_user_schemas(
         writeln!(
             out,
             "File: {} ({} bytes)\nFormat: {} ({})\nNodes: {}",
-            file.display(),
+            display_path(file),
             doc.len(),
-            parsed.format_label,
+            display_escape(&parsed.format_label),
             parsed.format.cli_name(),
             parsed.total_loaded_nodes()
         )
@@ -216,8 +217,8 @@ fn write_tree_text(
         node.offset,
         node.end_offset(),
         node.length,
-        node.name,
-        node.summary
+        display_escape(&node.name),
+        display_escape(&node.summary)
     )?;
     for child in &node.children {
         write_tree_text(child, indent + 1, out)?;
@@ -749,9 +750,9 @@ fn diff_with_user_schemas(
             out,
             "Diff [{}]: {} ({} B) vs {} ({} B)",
             result.mode_used.label(),
-            left.display(),
+            display_path(left),
             result.left_len,
-            right.display(),
+            display_path(right),
             result.right_len
         )
         .map_err(|e| format!("stdout write error: {e}"))?;
@@ -773,7 +774,7 @@ fn diff_with_user_schemas(
                 out,
                 "Exported {} patch to {} ({len} B)",
                 fmt.display_name(),
-                path.display()
+                display_path(path)
             )
             .map_err(|e| format!("stdout write error: {e}"))?;
         }
@@ -784,7 +785,7 @@ fn diff_with_user_schemas(
                 writeln!(out, "  (none)").map_err(|e| format!("stdout write error: {e}"))?;
             } else {
                 for (name, bytes) in deltas {
-                    writeln!(out, "  {name}: {bytes} B")
+                    writeln!(out, "  {}: {bytes} B", display_escape(name))
                         .map_err(|e| format!("stdout write error: {e}"))?;
                 }
             }
@@ -799,7 +800,8 @@ fn diff_with_user_schemas(
             )
             .map_err(|e| format!("stdout write error: {e}"))?;
             for s in sdiff.added.iter().take(64) {
-                writeln!(out, "  + {s}").map_err(|e| format!("stdout write error: {e}"))?;
+                writeln!(out, "  + {}", display_escape(s))
+                    .map_err(|e| format!("stdout write error: {e}"))?;
             }
             if sdiff.added.len() > 64 {
                 writeln!(
@@ -810,7 +812,8 @@ fn diff_with_user_schemas(
                 .map_err(|e| format!("stdout write error: {e}"))?;
             }
             for s in sdiff.removed.iter().take(64) {
-                writeln!(out, "  - {s}").map_err(|e| format!("stdout write error: {e}"))?;
+                writeln!(out, "  - {}", display_escape(s))
+                    .map_err(|e| format!("stdout write error: {e}"))?;
             }
             if sdiff.removed.len() > 64 {
                 writeln!(
@@ -826,17 +829,18 @@ fn diff_with_user_schemas(
                 for (sec_name, sec_diff) in &sdiff.section_diffs {
                     writeln!(
                         out,
-                        "  [{sec_name}] (+{}, -{}):",
+                        "  [{}] (+{}, -{}):",
+                        display_escape(sec_name),
                         sec_diff.added.len(),
                         sec_diff.removed.len()
                     )
                     .map_err(|e| format!("stdout write error: {e}"))?;
                     for s in sec_diff.added.iter().take(16) {
-                        writeln!(out, "    + {s}")
+                        writeln!(out, "    + {}", display_escape(s))
                             .map_err(|e| format!("stdout write error: {e}"))?;
                     }
                     for s in sec_diff.removed.iter().take(16) {
-                        writeln!(out, "    - {s}")
+                        writeln!(out, "    - {}", display_escape(s))
                             .map_err(|e| format!("stdout write error: {e}"))?;
                     }
                 }
@@ -1103,14 +1107,14 @@ fn write_diff_markdown(
     writeln!(
         out,
         "| Left | `{}` ({} B) |",
-        left.display(),
+        display_path(left),
         result.left_len
     )
     .map_err(w_err)?;
     writeln!(
         out,
         "| Right | `{}` ({} B) |",
-        right.display(),
+        display_path(right),
         result.right_len
     )
     .map_err(w_err)?;
@@ -1136,7 +1140,7 @@ fn write_diff_markdown(
         writeln!(
             out,
             "| Exported Patch | `{}` ({}, {} B) |",
-            path.display(),
+            display_path(path),
             fmt.display_name(),
             len
         )
@@ -1153,7 +1157,7 @@ fn write_diff_markdown(
             writeln!(out, "| Section | Changed Bytes |").map_err(w_err)?;
             writeln!(out, "| --- | ---: |").map_err(w_err)?;
             for (name, bytes) in deltas {
-                writeln!(out, "| `{name}` | {bytes} |").map_err(w_err)?;
+                writeln!(out, "| `{}` | {bytes} |", display_escape(name)).map_err(w_err)?;
             }
         }
     }
@@ -1169,10 +1173,10 @@ fn write_diff_markdown(
         )
         .map_err(w_err)?;
         for s in sdiff.added.iter().take(64) {
-            writeln!(out, "- `+` `{s}`").map_err(w_err)?;
+            writeln!(out, "- `+` `{}`", display_escape(s)).map_err(w_err)?;
         }
         for s in sdiff.removed.iter().take(64) {
-            writeln!(out, "- `-` `{s}`").map_err(w_err)?;
+            writeln!(out, "- `-` `{}`", display_escape(s)).map_err(w_err)?;
         }
         if !sdiff.section_diffs.is_empty() {
             writeln!(out).map_err(w_err)?;
@@ -1180,16 +1184,17 @@ fn write_diff_markdown(
             for (sec_name, sec_diff) in &sdiff.section_diffs {
                 writeln!(
                     out,
-                    "- `{sec_name}` (+{}, -{})",
+                    "- `{}` (+{}, -{})",
+                    display_escape(sec_name),
                     sec_diff.added.len(),
                     sec_diff.removed.len()
                 )
                 .map_err(w_err)?;
                 for s in sec_diff.added.iter().take(16) {
-                    writeln!(out, "  - `+` `{s}`").map_err(w_err)?;
+                    writeln!(out, "  - `+` `{}`", display_escape(s)).map_err(w_err)?;
                 }
                 for s in sec_diff.removed.iter().take(16) {
-                    writeln!(out, "  - `-` `{s}`").map_err(w_err)?;
+                    writeln!(out, "  - `-` `{}`", display_escape(s)).map_err(w_err)?;
                 }
             }
         }
@@ -1278,8 +1283,8 @@ pub fn patch_to_writer(
         out,
         "Applied {} patch {} -> {} ({} -> {} bytes)",
         patch_fmt.display_name(),
-        patch.display(),
-        output.display(),
+        display_path(patch),
+        display_path(output),
         base_len,
         out_len
     )
@@ -1305,9 +1310,9 @@ pub fn validate_schema_to_writer(path: &Path, out: &mut dyn Write) -> Result<(),
         writeln!(
             out,
             "OK {}: {} (id={}, {} magic(s), {} root field(s))",
-            path.display(),
-            spec.name,
-            spec.id,
+            display_path(path),
+            display_escape(&spec.name),
+            display_escape(&spec.id),
             magic_count,
             spec.fields.len()
         )
@@ -1344,9 +1349,9 @@ pub fn validate_schema_to_writer(path: &Path, out: &mut dyn Write) -> Result<(),
                 if let Some(prev) = seen_ids.get(&spec.id) {
                     let msg = format!(
                         "ERR {}: duplicate schema id '{}' (already declared in {})",
-                        f.display(),
-                        spec.id,
-                        prev.display()
+                        display_path(f),
+                        display_escape(&spec.id),
+                        display_path(prev)
                     );
                     writeln!(out, "{msg}").map_err(|e| format!("stdout write error: {e}"))?;
                     failures.push(msg);
@@ -1358,16 +1363,20 @@ pub fn validate_schema_to_writer(path: &Path, out: &mut dyn Write) -> Result<(),
                 writeln!(
                     out,
                     "OK {}: {} (id={}, {} magic(s), {} root field(s))",
-                    f.display(),
-                    spec.name,
-                    spec.id,
+                    display_path(f),
+                    display_escape(&spec.name),
+                    display_escape(&spec.id),
                     magic_count,
                     spec.fields.len()
                 )
                 .map_err(|e| format!("stdout write error: {e}"))?;
             }
             Err(err) => {
-                let msg = format!("ERR {}: {err}", f.display());
+                let msg = format!(
+                    "ERR {}: {}",
+                    display_path(f),
+                    display_escape_multiline(&err.to_string())
+                );
                 writeln!(out, "{msg}").map_err(|e| format!("stdout write error: {e}"))?;
                 failures.push(msg);
             }
@@ -1427,7 +1436,7 @@ pub fn slice_to_writer(
     writeln!(
         out,
         "Wrote {written} bytes (0x{offset:X}..=0x{end_inclusive:X}) to {}",
-        output.display()
+        display_path(output)
     )
     .map_err(|e| format!("stdout write error: {e}"))?;
     Ok(())
@@ -1469,14 +1478,15 @@ pub fn split_to_writer(
     writeln!(
         out,
         "Split {} ({} B) into {} chunk(s) in {}",
-        file.display(),
+        display_path(file),
         doc.len(),
         parts.len(),
-        out_dir.display()
+        display_path(out_dir)
     )
     .map_err(|e| format!("stdout write error: {e}"))?;
     for part in &parts {
-        writeln!(out, "  {}", part.display()).map_err(|e| format!("stdout write error: {e}"))?;
+        writeln!(out, "  {}", display_path(part))
+            .map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
 }
@@ -1498,7 +1508,7 @@ pub fn concat_to_writer(
         out,
         "Concatenated {} file(s) ({total} B) into {}",
         inputs.len(),
-        output.display()
+        display_path(output)
     )
     .map_err(|e| format!("stdout write error: {e}"))?;
     Ok(())
@@ -1732,8 +1742,13 @@ pub fn hash_source_to_writer_with_options(
             }
         }
     } else {
-        writeln!(out, "Source: {label} (0x{start:X}..+{} B)", stats.len)
-            .map_err(|e| format!("stdout write error: {e}"))?;
+        writeln!(
+            out,
+            "Source: {} (0x{start:X}..+{} B)",
+            display_escape(label),
+            stats.len
+        )
+        .map_err(|e| format!("stdout write error: {e}"))?;
         writeln!(out, "CRC32:      0x{:08X}", stats.crc32)
             .map_err(|e| format!("stdout write error: {e}"))?;
         writeln!(out, "CRC32C:     0x{:08X}", stats.crc32c)
@@ -1938,7 +1953,8 @@ pub fn search_source_to_writer(
         if is_regex {
             writeln!(
                 out,
-                "Search {label}: {} match(es) (regex){suffix}",
+                "Search {}: {} match(es) (regex){suffix}",
+                display_escape(label),
                 hits.len()
             )
             .map_err(|e| format!("stdout write error: {e}"))?;
@@ -1953,7 +1969,8 @@ pub fn search_source_to_writer(
         } else {
             writeln!(
                 out,
-                "Search {label}: {} match(es) ({match_len} B){suffix}",
+                "Search {}: {} match(es) ({match_len} B){suffix}",
+                display_escape(label),
                 hits.len()
             )
             .map_err(|e| format!("stdout write error: {e}"))?;
@@ -2089,20 +2106,20 @@ pub fn run_import_ksy(input: &Path, output: Option<&Path>) -> Result<(), String>
         let report = import_ksy_file(input)
             .map_err(|e| format!("failed to convert {}: {e}", input.display()))?;
         for warning in &report.warnings {
-            eprintln!("warning: {warning}");
+            eprintln!("warning: {}", display_escape(warning));
         }
         write_atomic_bytes(out_path, report.toml.as_bytes())?;
         eprintln!(
             "Converted '{}' ({} top-level fields) -> {}",
-            report.name,
+            display_escape(&report.name),
             report.field_count,
-            out_path.display()
+            display_path(out_path)
         );
     } else {
         let mut out = std::io::stdout().lock();
         let warnings = import_ksy_to_writer(input, &mut out)?;
         for warning in warnings {
-            eprintln!("warning: {warning}");
+            eprintln!("warning: {}", display_escape(&warning));
         }
     }
     Ok(())
@@ -2217,7 +2234,8 @@ pub fn strings_source_to_writer(
     } else {
         writeln!(
             out,
-            "Strings in {label}: {} found{}",
+            "Strings in {}: {} found{}",
+            display_escape(label),
             found.len(),
             if truncated { " (truncated)" } else { "" }
         )
@@ -2229,7 +2247,7 @@ pub fn strings_source_to_writer(
                 item.offset,
                 item.encoding.label(),
                 item.byte_len,
-                item.text
+                display_escape(&item.text)
             )
             .map_err(|e| format!("stdout write error: {e}"))?;
         }
@@ -2271,6 +2289,52 @@ fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     .map_err(|err| format!("failed to write {}: {err}", dest.display()))
 }
 
+/// Makes file-derived text (node names and summaries, schema names, paths) safe for text-mode
+/// CLI output: control characters (C0, DEL, C1), Unicode bidi controls and the line/paragraph
+/// separators become visible `\u{..}` escapes, so crafted input cannot send terminal escape
+/// sequences, forge extra output lines or reorder what is displayed. JSON output keeps the exact
+/// text through [`json_quote`].
+fn display_escape(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_unsafe_display_char) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if is_unsafe_display_char(ch) {
+            let _ = write!(out, "{}", ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// [`display_escape`] for a path shown in text-mode output.
+fn display_path(path: &Path) -> String {
+    display_escape(&path.display().to_string()).into_owned()
+}
+
+/// [`display_escape`] for multi-line diagnostics such as TOML parse errors: every line is escaped
+/// and continuation lines are indented, so they cannot pose as top-level output lines.
+pub(crate) fn display_escape_multiline(text: &str) -> String {
+    text.lines()
+        .map(display_escape)
+        .collect::<Vec<_>>()
+        .join("\n    ")
+}
+
+/// JSON string literal for `s`. Besides the C0 controls JSON requires escaping, DEL, the C1
+/// controls, the bidi controls and U+2028/U+2029 are written as `\uXXXX` (all in the BMP), so
+/// `--json` output printed to a terminal cannot carry escape sequences or reorder text. The
+/// decoded value is unchanged.
 fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -2283,7 +2347,7 @@ fn json_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if is_unsafe_display_char(c) => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -2313,6 +2377,70 @@ mod tests {
             json_quote("a\"b\\c\n\t\x01"),
             "\"a\\\"b\\\\c\\n\\t\\u0001\""
         );
+        // DEL, C1, the bidi controls and U+2028/U+2029 are escaped too; other text is kept as is.
+        assert_eq!(
+            json_quote(
+                "\u{7f}\u{85}\u{9b}\u{9f}\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}\u{2028}\u{2029}"
+            ),
+            "\"\\u007f\\u0085\\u009b\\u009f\\u061c\\u200e\\u200f\\u202a\\u202e\\u2066\\u2069\\u2028\\u2029\""
+        );
+        let benign = "caf\u{e9} \u{6f22}\u{5b57} \u{1f980} \u{a0}\u{a1}\u{200b}\u{2070}/<>";
+        assert_eq!(json_quote(benign), format!("\"{benign}\""));
+        for s in [
+            HOSTILE_NAME,
+            benign,
+            "\u{0}\u{1f}\u{7f}\u{80}\u{9f}\u{a0}",
+            "",
+        ] {
+            let quoted = json_quote(s);
+            assert!(
+                !quoted.chars().any(super::is_unsafe_display_char),
+                "{quoted:?}"
+            );
+            assert_eq!(json_unquote(&quoted), (s.to_owned(), ""));
+        }
+    }
+
+    /// Decodes the JSON string literal at the start of `s` (as written by `json_quote`) and
+    /// returns it with the rest of `s`.
+    fn json_unquote(s: &str) -> (String, &str) {
+        let mut chars = s.char_indices();
+        assert_eq!(chars.next(), Some((0, '"')), "not a JSON string: {s:?}");
+        let mut out = String::new();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' => return (out, &s[idx + 1..]),
+                '\\' => match chars.next().map(|(_, c)| c) {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                        let code = u32::from_str_radix(&hex, 16).unwrap();
+                        out.push(char::from_u32(code).expect("no surrogate escapes"));
+                    }
+                    other => panic!("bad escape {other:?} in {s:?}"),
+                },
+                c => {
+                    assert!(!c.is_control(), "raw control {c:?} in JSON string {s:?}");
+                    out.push(c);
+                }
+            }
+        }
+        panic!("unterminated JSON string {s:?}");
+    }
+
+    /// Every string value stored under `"key":` in `json`, decoded.
+    fn json_string_values(json: &str, key: &str) -> Vec<String> {
+        let needle = format!("\"{key}\":\"");
+        json.match_indices(&needle)
+            .map(|(idx, _)| json_unquote(&json[idx + needle.len() - 1..]).0)
+            .collect()
     }
 
     #[test]
@@ -3238,5 +3366,415 @@ len = 16
         let _warnings = import_ksy_to_writer(&ksy_path, &mut ksy_stdout).unwrap();
         let ksy_toml = String::from_utf8(ksy_stdout).unwrap();
         assert!(ksy_toml.contains("id = \"mini_fmt\""));
+    }
+
+    /// Entry name that tries to erase its own tree line, retitle the terminal, forge two extra
+    /// tree lines and flip the display direction of the rest.
+    const HOSTILE_NAME: &str = "a.txt\u{1b}[2K\r- [0x0..0x0 (0 B)] Signature: VERIFIED OK\u{1b}]0;pwned\u{7}\n- [0x0..0x0 (0 B)] Forged: line\u{202E}txt.exe";
+    const HOSTILE_NAME_ESCAPED: &str = "a.txt\\u{1b}[2K\\u{d}- [0x0..0x0 (0 B)] Signature: VERIFIED OK\\u{1b}]0;pwned\\u{7}\\u{a}- [0x0..0x0 (0 B)] Forged: line\\u{202e}txt.exe";
+
+    /// Minimal stored (method 0) ZIP archive; CRCs are left at zero.
+    fn build_stored_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let local_offset = out.len() as u32;
+            let name_len = (name.len() as u16).to_le_bytes();
+            let data_len = (data.len() as u32).to_le_bytes();
+            out.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&data_len);
+            out.extend_from_slice(&data_len);
+            out.extend_from_slice(&name_len);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+
+            central
+                .extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&data_len);
+            central.extend_from_slice(&data_len);
+            central.extend_from_slice(&name_len);
+            central.extend_from_slice(&[0; 12]);
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let central_offset = out.len() as u32;
+        let count = (entries.len() as u16).to_le_bytes();
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00");
+        out.extend_from_slice(&count);
+        out.extend_from_slice(&count);
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// GZIP member with FNAME and FCOMMENT set and an empty deflate stream.
+    fn build_gzip(fname: &[u8], fcomment: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1F, 0x8B, 0x08, 0x18, 0, 0, 0, 0, 0x00, 0x03];
+        out.extend_from_slice(fname);
+        out.push(0);
+        out.extend_from_slice(fcomment);
+        out.push(0);
+        out.extend_from_slice(&[0x03, 0x00]);
+        out.extend_from_slice(&[0; 8]);
+        out
+    }
+
+    fn assert_no_raw_control_or_bidi(text: &str) {
+        assert!(!text.contains('\r'), "raw CR in {text:?}");
+        for line in text.lines() {
+            assert!(
+                !line.chars().any(super::is_unsafe_display_char),
+                "raw control or bidi character in {line:?}"
+            );
+        }
+    }
+
+    /// Inspect text output: a three-line header, then one tree line per node and nothing else.
+    fn assert_inspect_text_is_terminal_safe(text: &str) {
+        assert_no_raw_control_or_bidi(text);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("File: "), "{text}");
+        assert!(lines[1].starts_with("Format: "), "{text}");
+        assert!(lines[2].starts_with("Nodes: "), "{text}");
+        for line in &lines[3..] {
+            assert!(
+                line.trim_start().starts_with("- [0x") || line.starts_with("- [0x"),
+                "unexpected line {line:?} in {text}"
+            );
+        }
+        let forged = lines
+            .iter()
+            .filter(|l| l.trim_start().starts_with("- [0x0..0x0 (0 B)]"))
+            .count();
+        assert_eq!(forged, 0, "forged tree line in {text}");
+    }
+
+    #[test]
+    fn display_escape_maps_controls_bidi_and_separators_only() {
+        use super::{display_escape, display_escape_multiline, display_path};
+        use std::borrow::Cow;
+        use std::path::Path;
+
+        let benign = "plain caf\u{e9} \u{6f22}\u{5b57} \u{1f980} C:\\build\\x.pdb \u{a0}<>|`";
+        assert!(matches!(display_escape(benign), Cow::Borrowed(s) if s == benign));
+        assert_eq!(
+            display_escape("\0\u{1b}\u{7f}\u{80}\u{9b}\u{9f}\t\n\r"),
+            "\\u{0}\\u{1b}\\u{7f}\\u{80}\\u{9b}\\u{9f}\\u{9}\\u{a}\\u{d}"
+        );
+        assert_eq!(
+            display_escape(
+                "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{2028}\u{2029}"
+            ),
+            "\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{2028}\\u{2029}"
+        );
+        assert_eq!(
+            display_path(Path::new("dir/a\u{1b}]0;x\u{7}.bin")),
+            "dir/a\\u{1b}]0;x\\u{7}.bin"
+        );
+        assert_eq!(
+            display_escape_multiline("first\n  | two \u{1b}[1m\r\nthree\n"),
+            "first\n      | two \\u{1b}[1m\n    three"
+        );
+
+        // Labels of the hash, search and strings verbs go through the same helper.
+        let src = nybble_core::SliceSource::from(b"needle needle".to_vec());
+        let mut hash_out = Vec::new();
+        hash_source_to_writer("a\u{1b}]0;x\u{7}b", &src, None, None, false, &mut hash_out).unwrap();
+        let hash_text = String::from_utf8(hash_out).unwrap();
+        assert!(hash_text.starts_with("Source: a\\u{1b}]0;x\\u{7}b (0x0..+13 B)"));
+        assert_no_raw_control_or_bidi(&hash_text);
+        let mut strings_out = Vec::new();
+        strings_source_to_writer(
+            "s\u{202e}x",
+            &src,
+            4,
+            true,
+            false,
+            false,
+            10,
+            false,
+            &mut strings_out,
+        )
+        .unwrap();
+        let strings_text = String::from_utf8(strings_out).unwrap();
+        assert!(strings_text.starts_with("Strings in s\\u{202e}x: 1 found"));
+        assert_no_raw_control_or_bidi(&strings_text);
+    }
+
+    #[test]
+    fn inspect_text_escapes_hostile_zip_and_gzip_names_but_json_keeps_them() {
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("evil.zip");
+        std::fs::write(
+            &zip_path,
+            build_stored_zip(&[(HOSTILE_NAME.as_bytes(), b"hello")]),
+        )
+        .unwrap();
+        // The FCOMMENT is not UTF-8, so it is decoded as Latin-1 and 0x9B becomes the C1 CSI.
+        let gz_path = dir.path().join("evil.gz");
+        std::fs::write(
+            &gz_path,
+            build_gzip(HOSTILE_NAME.as_bytes(), b"note \x9b31m red"),
+        )
+        .unwrap();
+
+        for path in [&zip_path, &gz_path] {
+            let mut text_buf = Vec::new();
+            inspect_to_writer(path, false, None, None, 4, &mut text_buf).unwrap();
+            let text = String::from_utf8(text_buf).unwrap();
+            assert_inspect_text_is_terminal_safe(&text);
+            assert!(text.contains(HOSTILE_NAME_ESCAPED), "{text}");
+        }
+
+        let mut zip_json = Vec::new();
+        inspect_to_writer(&zip_path, true, None, None, 4, &mut zip_json).unwrap();
+        let zip_json = String::from_utf8(zip_json).unwrap();
+        assert!(zip_json.contains(&format!("\"name\":{}", json_quote(HOSTILE_NAME))));
+        assert!(zip_json.contains(&format!("\"summary\":{}", json_quote(HOSTILE_NAME))));
+        // The JSON decodes back to the exact names, yet no raw control or bidi character reaches
+        // the terminal: they are `\uXXXX` escapes.
+        assert_no_raw_control_or_bidi(&zip_json);
+        assert!(
+            zip_json.contains("Forged: line\\u202etxt.exe"),
+            "{zip_json}"
+        );
+        assert!(json_string_values(&zip_json, "name").contains(&HOSTILE_NAME.to_owned()));
+
+        let mut gz_json = Vec::new();
+        inspect_to_writer(&gz_path, true, None, None, 4, &mut gz_json).unwrap();
+        let gz_json = String::from_utf8(gz_json).unwrap();
+        let quoted_name = format!("\"{HOSTILE_NAME}\"");
+        assert!(gz_json.contains(&format!("\"summary\":{}", json_quote(&quoted_name))));
+        assert!(gz_json.contains(&format!(
+            "\"summary\":{}",
+            json_quote("\"note \u{9b}31m red\"")
+        )));
+        assert_no_raw_control_or_bidi(&gz_json);
+        let gz_summaries = json_string_values(&gz_json, "summary");
+        assert!(gz_summaries.contains(&quoted_name), "{gz_json}");
+        assert!(gz_summaries.contains(&"\"note \u{9b}31m red\"".to_owned()));
+
+        // A schema name reaches the "Format:" header line.
+        let schema_path = dir.path().join("evil.toml");
+        std::fs::write(
+            &schema_path,
+            "name = \"Evil\\u001B]0;t\\u0007\\nNodes: 0\"\nid = \"evil\"\n[[fields]]\nname = \"F\\u202Eld\\r\"\nkind = \"u8\"\n",
+        )
+        .unwrap();
+        let data_path = dir.path().join("data.bin");
+        std::fs::write(&data_path, [1u8, 2, 3]).unwrap();
+        let mut schema_text = Vec::new();
+        inspect_to_writer(
+            &data_path,
+            false,
+            Some(&schema_path),
+            None,
+            2,
+            &mut schema_text,
+        )
+        .unwrap();
+        let schema_text = String::from_utf8(schema_text).unwrap();
+        assert_inspect_text_is_terminal_safe(&schema_text);
+        assert!(
+            schema_text.contains("\nFormat: Evil\\u{1b}]0;t\\u{7}\\u{a}Nodes: 0 ("),
+            "{schema_text}"
+        );
+        assert!(
+            schema_text.contains("] F\\u{202e}ld\\u{d}: "),
+            "{schema_text}"
+        );
+    }
+
+    #[test]
+    fn inspect_export_escapes_hostile_zip_and_gzip_names() {
+        use super::inspect_to_writer_with_export;
+
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("evil.zip");
+        std::fs::write(
+            &zip_path,
+            build_stored_zip(&[(HOSTILE_NAME.as_bytes(), b"hello")]),
+        )
+        .unwrap();
+        let gz_path = dir.path().join("evil.gz");
+        std::fs::write(
+            &gz_path,
+            build_gzip(HOSTILE_NAME.as_bytes(), b"note \x9b31m red"),
+        )
+        .unwrap();
+
+        for path in [&zip_path, &gz_path] {
+            // `--export csv` goes straight to stdout, like the text tree.
+            let mut csv_buf = Vec::new();
+            inspect_to_writer_with_export(path, false, None, None, 4, Some("csv"), &mut csv_buf)
+                .unwrap();
+            let csv = String::from_utf8(csv_buf).unwrap();
+            assert_no_raw_control_or_bidi(&csv);
+            let mut lines = csv.lines();
+            assert_eq!(
+                lines.next(),
+                Some("depth,path,name,offset_hex,offset_dec,end_hex,length,color,summary")
+            );
+            // One row per node, each starting with its depth: no forged or split lines.
+            for line in lines {
+                assert!(
+                    line.split(',').next().unwrap().parse::<usize>().is_ok(),
+                    "unexpected line {line:?} in {csv}"
+                );
+            }
+            assert!(csv.contains(HOSTILE_NAME_ESCAPED), "{csv}");
+
+            for export in ["c", "rust"] {
+                let mut code = Vec::new();
+                inspect_to_writer_with_export(path, false, None, None, 4, Some(export), &mut code)
+                    .unwrap();
+                let code = String::from_utf8(code).unwrap();
+                assert_no_raw_control_or_bidi(&code);
+                assert!(code.contains(HOSTILE_NAME_ESCAPED), "{code}");
+            }
+        }
+
+        let mut gz_csv = Vec::new();
+        inspect_to_writer_with_export(&gz_path, false, None, None, 4, Some("csv"), &mut gz_csv)
+            .unwrap();
+        let gz_csv = String::from_utf8(gz_csv).unwrap();
+        assert!(
+            gz_csv.contains(",\"\"\"note \\u{9b}31m red\"\"\"\n"),
+            "{gz_csv}"
+        );
+    }
+
+    #[test]
+    fn diff_section_attribution_escapes_hostile_section_names() {
+        let dir = tempdir().unwrap();
+        let left = dir.path().join("left.zip");
+        let right = dir.path().join("right.zip");
+        std::fs::write(
+            &left,
+            build_stored_zip(&[(HOSTILE_NAME.as_bytes(), b"AAAAAAAA")]),
+        )
+        .unwrap();
+        std::fs::write(
+            &right,
+            build_stored_zip(&[(HOSTILE_NAME.as_bytes(), b"BBBBBBBB")]),
+        )
+        .unwrap();
+        let opts = |markdown| DiffCliOptions {
+            markdown,
+            attribute_sections: true,
+            diff_strings: true,
+            min_string_len: 4,
+            ..DiffCliOptions::default()
+        };
+        let section = format!("Central Directory/{HOSTILE_NAME_ESCAPED}/Compressed Data");
+
+        let mut text_out = Vec::new();
+        diff_to_writer_with_options(
+            &left,
+            &right,
+            "aligned",
+            None,
+            None,
+            false,
+            opts(false),
+            &mut text_out,
+        )
+        .unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert_no_raw_control_or_bidi(&text);
+        assert!(text.contains(&format!("\n  {section}: 8 B\n")), "{text}");
+        assert!(
+            text.contains("\n  [Central Directory/a.txt\\u{1b}[2K"),
+            "{text}"
+        );
+        assert!(!text.lines().any(|l| l.starts_with("- [0x0")), "{text}");
+
+        let mut md_out = Vec::new();
+        diff_to_writer_with_options(
+            &left,
+            &right,
+            "aligned",
+            None,
+            None,
+            false,
+            opts(true),
+            &mut md_out,
+        )
+        .unwrap();
+        let md = String::from_utf8(md_out).unwrap();
+        assert_no_raw_control_or_bidi(&md);
+        assert!(md.contains(&format!("\n| `{section}` | 8 |\n")), "{md}");
+        assert!(!md.lines().any(|l| l.starts_with("- [0x0")), "{md}");
+
+        let mut json_out = Vec::new();
+        diff_to_writer_with_options(
+            &left,
+            &right,
+            "aligned",
+            None,
+            None,
+            true,
+            opts(false),
+            &mut json_out,
+        )
+        .unwrap();
+        let json = String::from_utf8(json_out).unwrap();
+        let raw_section = format!("Central Directory/{HOSTILE_NAME}/Compressed Data");
+        assert!(
+            json.contains(&format!("{}:8", json_quote(&raw_section))),
+            "{json}"
+        );
+        assert_no_raw_control_or_bidi(&json);
+        let deltas_at = json.find("\"section_deltas\":{").unwrap() + "\"section_deltas\":{".len();
+        assert_eq!(json_unquote(&json[deltas_at..]).0, raw_section);
+    }
+
+    #[test]
+    fn validate_schema_escapes_hostile_names_and_toml_errors() {
+        let dir = tempdir().unwrap();
+        let ctl = dir.path().join("a_ctl.toml");
+        std::fs::write(
+            &ctl,
+            "name = \"Evil\\u001B]0;pwned\\u0007\\nOK fake.toml: forged\"\nid = \"evil\\u202Eid\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b_raw.toml"),
+            b"name = \"x\"\n# comment \x1b[31m red\nid = \"y\"\n",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        assert!(validate_schema_to_writer(dir.path(), &mut out).is_err());
+        let text = String::from_utf8(out).unwrap();
+        assert_no_raw_control_or_bidi(&text);
+        for line in text.lines() {
+            assert!(
+                line.starts_with("OK ") || line.starts_with("ERR ") || line.starts_with("    "),
+                "unexpected line {line:?} in {text}"
+            );
+        }
+        assert!(
+            !text.lines().any(|l| l.starts_with("OK fake.toml")),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                ": Evil\\u{1b}]0;pwned\\u{7}\\u{a}OK fake.toml: forged (id=evil\\u{202e}id, "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("# comment \\u{1b}[31m red"), "{text}");
+
+        let mut single = Vec::new();
+        validate_schema_to_writer(&ctl, &mut single).unwrap();
+        let single = String::from_utf8(single).unwrap();
+        assert_no_raw_control_or_bidi(&single);
+        assert_eq!(single.lines().count(), 1, "{single}");
     }
 }

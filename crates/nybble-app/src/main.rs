@@ -184,7 +184,7 @@ fn main() -> ExitCode {
         return match res {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("{err}");
+                eprintln!("{}", cli_cmd::display_escape_multiline(&err));
                 ExitCode::FAILURE
             }
         };
@@ -194,7 +194,7 @@ fn main() -> ExitCode {
         return match cli_cmd::run_validate_schema(schema_path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("{err}");
+                eprintln!("{}", cli_cmd::display_escape_multiline(&err));
                 ExitCode::FAILURE
             }
         };

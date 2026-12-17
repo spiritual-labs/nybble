@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use nybble_core::InspectorField;
@@ -110,7 +110,7 @@ pub fn export_parsed_layout(
 
 fn export_schema_c_or_rust(spec: &SchemaSpec, is_c: bool) -> String {
     let mut defs = Vec::new();
-    let mut used_types = HashSet::new();
+    let mut used_types = IdentSet::default();
     let root_name = unique_ident(&to_pascal_ident(&spec.name), &mut used_types);
 
     collect_schema_struct_def(
@@ -152,11 +152,11 @@ fn collect_schema_struct_def(
     fields: &[FieldSpec],
     default_endian: SchemaEndian,
     is_c: bool,
-    used_types: &mut HashSet<String>,
+    used_types: &mut IdentSet,
     out_defs: &mut Vec<String>,
 ) {
     let mut lines = Vec::new();
-    let mut used_fields = HashSet::new();
+    let mut used_fields = IdentSet::default();
     let mut has_member = false;
 
     for field in fields {
@@ -357,12 +357,12 @@ fn emit_schema_csv_fields(
         let _ = writeln!(
             out,
             "{},{},{},{},{},{}",
-            csv_escape(&path),
+            csv_text_cell(&path),
             csv_escape(field_kind_name(field.kind)),
             csv_escape(endian_label(eff_endian)),
-            csv_escape(&offset_str),
-            csv_escape(&len_str),
-            csv_escape(&details)
+            csv_text_cell(&offset_str),
+            csv_text_cell(&len_str),
+            csv_text_cell(&details)
         );
 
         match field.kind {
@@ -420,14 +420,14 @@ fn emit_parsed_csv_node(node: &StructureNode, prefix: &str, emitted: &mut usize,
         out,
         "{},{},{},0x{:X},{},0x{:X},{},{},{}",
         node.depth,
-        csv_escape(&path),
-        csv_escape(&node.name),
+        csv_text_cell(&path),
+        csv_text_cell(&node.name),
         node.offset,
         node.offset,
         end_off,
         node.length,
         csv_escape(node.color.cli_name()),
-        csv_escape(&node.summary)
+        csv_text_cell(&node.summary)
     );
     for child in &node.children {
         emit_parsed_csv_node(child, &path, emitted, out);
@@ -472,7 +472,7 @@ fn export_parsed_struct(parsed: &ParsedDocument, source_name: &str, is_c: bool) 
     }
 
     let mut body_lines = Vec::new();
-    let mut used_fields = HashSet::new();
+    let mut used_fields = IdentSet::default();
     let mut cursor = 0u64;
     let mut has_member = false;
 
@@ -770,7 +770,7 @@ fn schema_field_comment(field: &FieldSpec, eff_endian: SchemaEndian, is_c: bool)
     } else if is_c {
         format!(" /* {} */", sanitize_comment(&notes.join(", ")))
     } else {
-        format!(" // {}", notes.join(", ").replace(['\n', '\r'], " "))
+        format!(" // {}", sanitize_line_comment(&notes.join(", ")))
     }
 }
 
@@ -818,12 +818,39 @@ fn comment_line(text: &str, is_c: bool) -> String {
     }
 }
 
+/// Text for a C block comment: `*/` cannot close it early and `/*` cannot nest an opener inside it
+/// (gcc and clang reject that under `-Wall -Werror` through `-Wcomment`).
 fn sanitize_comment(text: &str) -> String {
-    text.replace("*/", "* /").replace(['\n', '\r'], " ")
+    escape_comment_text(&text.replace("*/", "* /").replace("/*", "/ *"))
 }
 
 fn sanitize_line_comment(text: &str) -> String {
-    text.replace(['\n', '\r'], " ")
+    escape_comment_text(text)
+}
+
+/// Rewrites control characters (C0, DEL, C1), Unicode bidi controls and the line/paragraph
+/// separators as visible `\u{..}` escapes, so file-derived text can neither end a generated
+/// comment early nor visually reorder the surrounding code (Trojan Source, CVE-2021-42574).
+/// CSV text cells use it too, so CSV printed to a terminal cannot carry escape sequences or
+/// forge lines.
+fn escape_comment_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_unsafe_comment_char(ch) {
+            let _ = write!(out, "{}", ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_unsafe_comment_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn csv_escape(raw: &str) -> String {
@@ -832,6 +859,21 @@ fn csv_escape(raw: &str) -> String {
         format!("\"{escaped}\"")
     } else {
         raw.to_owned()
+    }
+}
+
+/// CSV cell holding text taken from file data or a schema (path, name, summary, `var:` field
+/// references). `inspect --export csv` prints the CSV to the terminal, so control characters,
+/// bidi controls and line/paragraph separators first become visible `\u{..}` escapes, as in
+/// generated comments. Spreadsheets evaluate a cell starting with `=`, `+`, `-`, `@`, TAB or CR
+/// as a formula even when it is quoted, so such cells then get a leading `'` before the usual
+/// RFC 4180 quoting. TAB and CR are escaped by then, but stay in the guard so it holds on its own.
+fn csv_text_cell(raw: &str) -> String {
+    let text = escape_comment_text(raw);
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        csv_escape(&format!("'{text}"))
+    } else {
+        csv_escape(&text)
     }
 }
 
@@ -889,58 +931,106 @@ fn to_pascal_ident(raw: &str) -> String {
     }
 }
 
-fn unique_ident(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_owned()) {
+/// Identifiers already emitted in one generated C/Rust scope.
+///
+/// `next_suffix` remembers, for each base name that collided, the lowest `_N` suffix not yet
+/// known to be taken (every `base_2 ..= base_{N-1}` is in `used`). Repeated duplicates therefore
+/// cost amortized O(1) instead of re-probing `_2, _3, ...` from the start on every call.
+#[derive(Default)]
+struct IdentSet {
+    used: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
+}
+
+/// Returns `base`, or `base_N` with the lowest free `N >= 2` when `base` is already taken.
+fn unique_ident(base: &str, idents: &mut IdentSet) -> String {
+    if idents.used.insert(base.to_owned()) {
         return base.to_owned();
     }
-    let mut idx = 2usize;
+    let next = idents.next_suffix.entry(base.to_owned()).or_insert(2);
     loop {
-        let candidate = format!("{base}_{idx}");
-        if used.insert(candidate.clone()) {
+        let candidate = format!("{base}_{next}");
+        *next += 1;
+        if idents.used.insert(candidate.clone()) {
             return candidate;
         }
-        idx += 1;
     }
 }
 
+/// Rust, C (through C23) and C++ keywords, the GNU C predefined macros `linux`, `unix` and `i386`,
+/// and the `<stdint.h>` types the C export itself uses (a member named `uint8_t` changes the
+/// meaning of later `uint8_t` members in C++), none of which can be used as a generated field name.
 fn is_reserved_keyword(ident: &str) -> bool {
     matches!(
         ident,
         "_Bool"
             | "abstract"
+            | "alignas"
+            | "alignof"
+            | "and"
+            | "and_eq"
             | "as"
+            | "asm"
             | "auto"
             | "async"
             | "await"
             | "become"
+            | "bitand"
+            | "bitor"
             | "bool"
             | "box"
             | "break"
             | "case"
+            | "catch"
             | "char"
+            | "char16_t"
+            | "char32_t"
+            | "char8_t"
+            | "class"
+            | "co_await"
+            | "co_return"
+            | "co_yield"
+            | "compl"
+            | "concept"
             | "const"
+            | "const_cast"
+            | "consteval"
+            | "constexpr"
+            | "constinit"
             | "continue"
             | "crate"
+            | "decltype"
             | "default"
+            | "delete"
             | "do"
             | "double"
             | "dyn"
+            | "dynamic_cast"
             | "else"
             | "enum"
+            | "explicit"
+            | "export"
             | "extern"
             | "false"
             | "final"
             | "float"
             | "fn"
             | "for"
+            | "friend"
             | "gen"
             | "goto"
+            | "i386"
             | "if"
             | "impl"
             | "in"
             | "inline"
             | "int"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "int8_t"
             | "let"
+            | "linux"
             | "long"
             | "loop"
             | "macro"
@@ -948,11 +1038,26 @@ fn is_reserved_keyword(ident: &str) -> bool {
             | "mod"
             | "move"
             | "mut"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "not"
+            | "not_eq"
+            | "nullptr"
+            | "operator"
+            | "or"
+            | "or_eq"
             | "override"
             | "priv"
+            | "private"
+            | "protected"
             | "pub"
+            | "public"
             | "ref"
             | "register"
+            | "reinterpret_cast"
+            | "requires"
             | "restrict"
             | "return"
             | "self"
@@ -960,25 +1065,543 @@ fn is_reserved_keyword(ident: &str) -> bool {
             | "signed"
             | "sizeof"
             | "static"
+            | "static_assert"
+            | "static_cast"
             | "struct"
             | "super"
             | "switch"
+            | "template"
+            | "this"
+            | "thread_local"
+            | "throw"
             | "trait"
             | "true"
             | "try"
             | "type"
             | "typedef"
+            | "typeid"
+            | "typename"
             | "typeof"
+            | "typeof_unqual"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "uint8_t"
             | "union"
+            | "unix"
             | "unsafe"
             | "unsigned"
             | "unsized"
             | "use"
+            | "using"
             | "virtual"
             | "void"
             | "volatile"
+            | "wchar_t"
             | "where"
             | "while"
+            | "xor"
+            | "xor_eq"
             | "yield"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::parser::IdGen;
+
+    fn leaf(ids: &mut IdGen, name: &str, summary: &str, offset: u64, length: u64) -> StructureNode {
+        StructureNode::leaf(ids, name, summary, offset, length, ColorTag::Header, 0)
+    }
+
+    fn parsed_with(roots: Vec<StructureNode>) -> ParsedDocument {
+        let mut parsed = ParsedDocument::empty();
+        parsed.roots = roots;
+        parsed
+    }
+
+    /// The original algorithm, which re-probed `_2, _3, ...` from the start on every call.
+    fn linear_probe_ident(base: &str, used: &mut HashSet<String>) -> String {
+        if used.insert(base.to_owned()) {
+            return base.to_owned();
+        }
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("{base}_{idx}");
+            if used.insert(candidate.clone()) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    #[test]
+    fn unique_ident_output_matches_linear_probing() {
+        let bases = ["a", "a", "a_2", "a", "a_2", "b", "a", "c_2", "c", "c", "c"];
+        let mut idents = IdentSet::default();
+        let got: Vec<String> = bases.iter().map(|b| unique_ident(b, &mut idents)).collect();
+        assert_eq!(
+            got,
+            [
+                "a", "a_2", "a_2_2", "a_3", "a_2_3", "b", "a_4", "c_2", "c", "c_3", "c_4"
+            ]
+        );
+
+        // Pseudo-random mix in which explicit names collide with generated suffixes.
+        let mut idents = IdentSet::default();
+        let mut reference = HashSet::new();
+        let mut seed = 0x2545_F491_u32;
+        for _ in 0..2_000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let pick = (seed >> 8) % 16;
+            let base = match (seed >> 16) % 6 {
+                0 => "x".to_owned(),
+                1 => "y".to_owned(),
+                2 => format!("x_{pick}"),
+                3 => format!("x_2_{}", pick % 4),
+                4 => "x_2".to_owned(),
+                _ => format!("y_{}", pick * 2),
+            };
+            assert_eq!(
+                unique_ident(&base, &mut idents),
+                linear_probe_ident(&base, &mut reference),
+                "base {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn unique_ident_stays_fast_with_thousands_of_duplicates() {
+        const DUPLICATES: usize = 10_000;
+        let started = Instant::now();
+        let mut idents = IdentSet::default();
+        for n in 1..=DUPLICATES {
+            let ident = unique_ident("moov_free", &mut idents);
+            if n == 1 {
+                assert_eq!(ident, "moov_free");
+            } else {
+                assert_eq!(ident, format!("moov_free_{n}"));
+            }
+        }
+        // The next probe starts after the last suffix handed out instead of at `_2` again.
+        assert_eq!(idents.next_suffix.get("moov_free"), Some(&(DUPLICATES + 1)));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{DUPLICATES} duplicate identifiers took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn csv_export_neutralizes_formula_cells_but_not_numeric_columns() {
+        let mut ids = IdGen::new(1);
+        let parsed = parsed_with(vec![
+            leaf(&mut ids, "=1+1", "-5", 0x10, 4),
+            leaf(&mut ids, "+SUM(A1)", "@cmd", 0x14, 2),
+            leaf(
+                &mut ids,
+                "@x",
+                "=HYPERLINK(\"http://example.invalid\",\"y\")",
+                0x16,
+                1,
+            ),
+            leaf(&mut ids, "\tTab", "\rCR", 0x17, 1),
+            leaf(&mut ids, "IHDR", "640 px, a=b", 0x18, 8),
+        ]);
+        let csv = export_parsed_layout(&parsed, "f.bin", LayoutExportFormat::Csv);
+        let rows: Vec<&str> = csv.split('\n').collect();
+        assert_eq!(
+            rows[0],
+            "depth,path,name,offset_hex,offset_dec,end_hex,length,color,summary"
+        );
+        assert_eq!(rows[1], "0,'=1+1,'=1+1,0x10,16,0x14,4,header,'-5");
+        assert_eq!(rows[2], "0,'+SUM(A1),'+SUM(A1),0x14,20,0x16,2,header,'@cmd");
+        assert_eq!(
+            rows[3],
+            "0,'@x,'@x,0x16,22,0x17,1,header,\"'=HYPERLINK(\"\"http://example.invalid\"\",\"\"y\"\")\""
+        );
+        // A leading TAB or CR is escaped first, so the cell starts with an inert backslash.
+        assert_eq!(
+            rows[4],
+            "0,\\u{9}Tab,\\u{9}Tab,0x17,23,0x18,1,header,\\u{d}CR"
+        );
+        assert_eq!(rows[5], "0,IHDR,IHDR,0x18,24,0x20,8,header,\"640 px, a=b\"");
+
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "S"
+id = "s"
+[[fields]]
+name = "=cmd|' /C calc'!A0"
+kind = "u8"
+[[fields]]
+name = "-1"
+kind = "u16"
+[[fields]]
+name = "Plain"
+kind = "u32"
+"#,
+        )
+        .unwrap();
+        let schema_csv = export_schema(&spec, LayoutExportFormat::Csv);
+        assert!(
+            schema_csv.contains("\n'=cmd|' /C calc'!A0,u8,little-endian,sequential,1,\n"),
+            "{schema_csv}"
+        );
+        assert!(schema_csv.contains("\n'-1,u16,little-endian,sequential,2,\n"));
+        assert!(schema_csv.contains("\nPlain,u32,little-endian,sequential,4,\n"));
+    }
+
+    /// Entry name from the audit's `ansi.zip`: printed raw, it erases its own line, forges a
+    /// "VERIFIED" tree line and retitles the terminal.
+    const ANSI_ENTRY: &str =
+        "readme.txt\u{1b}[2K\r- [0x0..0x0 (0 B)] VERIFIED: signature OK\u{1b}]0;title-set\u{7}";
+    const ANSI_ENTRY_ESCAPED: &str = "readme.txt\\u{1b}[2K\\u{d}- [0x0..0x0 (0 B)] VERIFIED: signature OK\\u{1b}]0;title-set\\u{7}";
+
+    #[test]
+    fn csv_export_escapes_control_and_bidi_chars_in_text_cells() {
+        let mut ids = IdGen::new(1);
+        let mut entry = leaf(&mut ids, ANSI_ENTRY, "method 0, 1 B", 0x65, 116);
+        entry.children.push(StructureNode::leaf(
+            &mut ids,
+            "File Name",
+            ANSI_ENTRY,
+            0x1E,
+            70,
+            ColorTag::Metadata,
+            1,
+        ));
+        let parsed = parsed_with(vec![
+            entry,
+            // gzip FNAME that forges a line with LF.
+            leaf(
+                &mut ids,
+                "FNAME",
+                "\"evil\u{1b}[31mRED\u{1b}[0m\n- [0x0..0x0 (0 B)] Forged Node: injected line\"",
+                0,
+                63,
+            ),
+            leaf(
+                &mut ids,
+                "=a\u{202E}b\u{2066}",
+                "c\u{85}\u{9b}31m\u{7f}\u{2028}d\u{2029}\u{61c}\u{200e}, e",
+                0x80,
+                2,
+            ),
+        ]);
+        let csv = export_parsed_layout(&parsed, "f.bin", LayoutExportFormat::Csv);
+        assert!(
+            !csv.chars().any(|c| c != '\n' && is_unsafe_comment_char(c)),
+            "{csv:?}"
+        );
+        let rows: Vec<&str> = csv.lines().collect();
+        // The header plus exactly one line per node: no line is forged or split.
+        assert_eq!(rows.len(), 5, "{csv}");
+        let esc = ANSI_ENTRY_ESCAPED;
+        assert_eq!(
+            rows[1],
+            format!("0,{esc},{esc},0x65,101,0xD9,116,header,\"method 0, 1 B\"")
+        );
+        assert_eq!(
+            rows[2],
+            format!("1,{esc}/File Name,File Name,0x1E,30,0x64,70,metadata,{esc}")
+        );
+        assert_eq!(
+            rows[3],
+            "0,FNAME,FNAME,0x0,0,0x3F,63,header,\"\"\"evil\\u{1b}[31mRED\\u{1b}[0m\\u{a}- [0x0..0x0 (0 B)] Forged Node: injected line\"\"\""
+        );
+        // Escaping comes first, then the formula guard and the RFC 4180 quoting.
+        assert_eq!(
+            rows[4],
+            "0,'=a\\u{202e}b\\u{2066},'=a\\u{202e}b\\u{2066},0x80,128,0x82,2,header,\"c\\u{85}\\u{9b}31m\\u{7f}\\u{2028}d\\u{2029}\\u{61c}\\u{200e}, e\""
+        );
+
+        // Schema names and `var:` field references in the schema CSV take the same path.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "S"
+id = "s"
+[[fields]]
+name = "len\u001B]0;t\u0007"
+kind = "u8"
+[[fields]]
+name = "Data\u202E"
+kind = "bytes"
+len_from = "len\u001B]0;t\u0007"
+offset_from = "off\r\nx"
+[[fields]]
+name = "Items"
+kind = "array"
+count_from = "n\u0085"
+item_fields = [{ name = "v", kind = "u8" }]
+[[fields]]
+name = "Sw"
+kind = "switch"
+switch_on = "tag\u2066"
+[fields.cases]
+"1" = [{ name = "x", kind = "u8" }]
+"#,
+        )
+        .unwrap();
+        let schema_csv = export_schema(&spec, LayoutExportFormat::Csv);
+        assert!(
+            !schema_csv
+                .chars()
+                .any(|c| c != '\n' && is_unsafe_comment_char(c)),
+            "{schema_csv:?}"
+        );
+        assert_eq!(
+            schema_csv.lines().collect::<Vec<_>>(),
+            [
+                "path,kind,endian,offset,length,details",
+                "len\\u{1b}]0;t\\u{7},u8,little-endian,sequential,1,",
+                "Data\\u{202e},bytes,little-endian,var:off\\u{d}\\u{a}x,var:len\\u{1b}]0;t\\u{7},",
+                "Items,array,little-endian,sequential,var:n\\u{85} items,",
+                "Items[].v,u8,little-endian,sequential,1,",
+                "Sw,switch,little-endian,sequential,variable,switch_on=tag\\u{2066}",
+                "Sw[case=1].x,u8,little-endian,sequential,1,",
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_code_comments_escape_control_and_bidi_chars() {
+        let mut ids = IdGen::new(1);
+        let parsed = parsed_with(vec![
+            leaf(
+                &mut ids,
+                "File Name",
+                "invoice\u{202E}txt.exe */ \u{2066}x\u{2069}\u{1b}]0;t\u{7}\u{85}\u{9b}\u{2028}\nfn evil() {}\r",
+                0,
+                2,
+            ),
+            // Overlaps the first leaf, so its path and summary land in a comment line too.
+            leaf(
+                &mut ids,
+                "a\u{202E}b\u{061C}\u{200F}",
+                "c\u{202A}d\u{7f}",
+                0,
+                4,
+            ),
+        ]);
+        for format in [LayoutExportFormat::CStruct, LayoutExportFormat::RustStruct] {
+            let out = export_parsed_layout(&parsed, "evil\u{202E}name\u{2029}.bin", format);
+            assert!(!out.contains('\r'), "{format:?}: {out}");
+            for line in out.lines() {
+                assert!(
+                    !line.chars().any(is_unsafe_comment_char),
+                    "{format:?}: raw control or bidi character in {line:?}"
+                );
+            }
+            assert!(out.contains("invoice\\u{202e}txt.exe"), "{format:?}: {out}");
+            assert!(out.contains("\\u{2066}x\\u{2069}\\u{1b}]0;t\\u{7}\\u{85}\\u{9b}\\u{2028}"));
+            assert!(out.contains("overlapping span a\\u{202e}b\\u{61c}\\u{200f}"));
+            assert!(out.contains("evil\\u{202e}name\\u{2029}.bin"));
+            assert!(!out.lines().any(|l| l.trim_start().starts_with("fn evil()")));
+        }
+        // `*/` in the text still cannot close the C comment early.
+        let c_out = export_parsed_layout(&parsed, "f.bin", LayoutExportFormat::CStruct);
+        assert!(c_out.contains("txt.exe * / \\u{2066}"), "{c_out}");
+
+        // Schema names and bitfield names take the same path, in both C and Rust comments.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Bits\u202E"
+id = "bits\u2067"
+[[fields]]
+name = "Flags"
+kind = "u8"
+bits = [{ name = "a\u202Eb", offset = 0, width = 1 }, { name = "c\nd", offset = 1, width = 1 }]
+"#,
+        )
+        .unwrap();
+        for format in [LayoutExportFormat::CStruct, LayoutExportFormat::RustStruct] {
+            let out = export_schema(&spec, format);
+            for line in out.lines() {
+                assert!(
+                    !line.chars().any(is_unsafe_comment_char),
+                    "{format:?}: raw control or bidi character in {line:?}"
+                );
+            }
+            assert!(
+                out.contains("bits=a\\u{202e}b:[0:1] c\\u{a}d:[1:1]"),
+                "{format:?}: {out}"
+            );
+            assert!(
+                out.contains("\"Bits\\u{202e}\" (bits\\u{2067}"),
+                "{format:?}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_comments_contain_no_nested_opener_or_early_closer() {
+        let mut ids = IdGen::new(1);
+        let parsed = parsed_with(vec![
+            leaf(&mut ids, "File Name", "a/*b.txt", 0, 8),
+            leaf(&mut ids, "Comment", "x*/*/y /*/ **//", 8, 4),
+            // Overlaps the previous leaf, so its path lands in a standalone comment line.
+            leaf(&mut ids, "/*n*/", "/**/", 8, 6),
+        ]);
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "A/*B*/"
+id = "a/*b"
+[[fields]]
+name = "Data"
+kind = "bytes"
+len_from = "n/*m"
+"#,
+        )
+        .unwrap();
+        let outputs = [
+            export_parsed_layout(&parsed, "dir/*x*/.zip", LayoutExportFormat::CStruct),
+            export_schema(&spec, LayoutExportFormat::CStruct),
+        ];
+        for out in &outputs {
+            for line in out.lines() {
+                // Every comment ends its line, and its opener and closer are its only `/*`, `*/`.
+                if let Some(open) = line.find("/*") {
+                    let body = &line[open + 2..];
+                    let close = body.find("*/").unwrap_or_else(|| panic!("open {line:?}"));
+                    assert_eq!(close + 2, body.len(), "text after comment in {line:?}");
+                    assert!(!body[..close].contains("/*"), "nested opener in {line:?}");
+                } else {
+                    assert!(!line.contains("*/"), "stray closer in {line:?}");
+                }
+            }
+        }
+        assert!(
+            outputs[0].contains("/* @ 0x0 (8 B): a/ *b.txt */"),
+            "{}",
+            outputs[0]
+        );
+        assert!(outputs[0].contains("(dir/ *x* /.zip) */"), "{}", outputs[0]);
+        assert!(
+            outputs[0].contains("x* / * /y / * / ** //"),
+            "{}",
+            outputs[0]
+        );
+        assert!(
+            outputs[0].contains("/* overlapping span / *n* / @ 0x8..0xE: / ** / */"),
+            "{}",
+            outputs[0]
+        );
+        assert!(
+            outputs[1].contains("\"A/ *B* /\" (a/ *b,"),
+            "{}",
+            outputs[1]
+        );
+    }
+
+    #[test]
+    fn reserved_c_cpp_and_gnu_names_get_a_suffix() {
+        for kw in [
+            "asm",
+            "linux",
+            "unix",
+            "i386",
+            "nullptr",
+            "constexpr",
+            "alignas",
+            "alignof",
+            "static_assert",
+            "thread_local",
+            "typeof_unqual",
+            "class",
+            "new",
+            "delete",
+            "this",
+            "template",
+            "namespace",
+            "public",
+            "private",
+            "protected",
+            "operator",
+            "and",
+            "or",
+            "not",
+            "xor",
+            "wchar_t",
+            "char8_t",
+            "int8_t",
+            "uint8_t",
+            "int16_t",
+            "uint16_t",
+            "int32_t",
+            "uint32_t",
+            "int64_t",
+            "uint64_t",
+        ] {
+            assert_eq!(to_snake_ident(kw), format!("{kw}_"));
+        }
+        assert_eq!(to_snake_ident("type"), "type_");
+        assert_eq!(to_snake_ident("Width"), "width");
+        assert_eq!(to_snake_ident("linux_version"), "linux_version");
+
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Kw Test"
+id = "kwtest"
+[[fields]]
+name = "linux"
+kind = "u8"
+[[fields]]
+name = "asm"
+kind = "u8"
+[[fields]]
+name = "nullptr"
+kind = "u8"
+[[fields]]
+name = "class"
+kind = "u8"
+[[fields]]
+name = "i386"
+kind = "u8"
+"#,
+        )
+        .unwrap();
+        let c_out = export_schema(&spec, LayoutExportFormat::CStruct);
+        for decl in [
+            "uint8_t linux_;",
+            "uint8_t asm_;",
+            "uint8_t nullptr_;",
+            "uint8_t class_;",
+            "uint8_t i386_;",
+        ] {
+            assert!(c_out.contains(decl), "missing {decl} in {c_out}");
+        }
+
+        // A member named after a stdint type would change the meaning of the later `uint8_t`
+        // members in C++ (`-Wchanges-meaning`), so it gets the suffix too.
+        let spec = SchemaSpec::from_toml(
+            r#"
+name = "Td"
+id = "td"
+[[fields]]
+name = "uint8_t"
+kind = "u8"
+[[fields]]
+name = "next"
+kind = "u8"
+[[fields]]
+name = "INT32_T"
+kind = "i32"
+"#,
+        )
+        .unwrap();
+        let c_out = export_schema(&spec, LayoutExportFormat::CStruct);
+        assert!(
+            c_out.contains("    uint8_t uint8_t_;\n    uint8_t next;\n    int32_t int32_t_;\n"),
+            "{c_out}"
+        );
+        let rust_out = export_schema(&spec, LayoutExportFormat::RustStruct);
+        assert!(
+            rust_out.contains("    pub uint8_t_: u8,\n    pub next: u8,\n    pub int32_t_: i32,\n"),
+            "{rust_out}"
+        );
+    }
 }
