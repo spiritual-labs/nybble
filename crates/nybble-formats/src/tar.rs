@@ -108,6 +108,13 @@ pub(crate) fn expand_entry(
     let mode_str = format_ascii_fixed(&hdr[100..108]);
     let magic_str = format_ascii_fixed(&hdr[257..263]);
     let typeflag = hdr[156];
+    // `payload_len` is clamped to the bytes present; the field itself shows what was declared.
+    let declared_len = parse_tar_size(&hdr[124..136]).unwrap_or(0);
+    let size_field = if declared_len > payload_len {
+        format!("{declared_len} B (clamped to {payload_len} B available)")
+    } else {
+        format!("{payload_len} B")
+    };
 
     children.push(StructureNode::leaf(
         ids,
@@ -130,7 +137,7 @@ pub(crate) fn expand_entry(
     children.push(StructureNode::leaf(
         ids,
         "Size Field",
-        format!("{payload_len} B"),
+        size_field,
         header_offset + 124,
         12,
         ColorTag::Table,

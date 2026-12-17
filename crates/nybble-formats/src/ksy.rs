@@ -1,12 +1,43 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::Path;
+use std::rc::Rc;
 
 use thiserror::Error;
 
 use crate::schema::{SchemaError, SchemaSpec};
 
 const MAX_KSY_DEPTH: usize = 6;
+/// Deepest YAML nesting (block indentation plus `[`/`{` flow levels) the YAML subset parser accepts.
+const MAX_YAML_DEPTH: usize = 64;
+/// Largest `.ksy` file [`import_ksy_file`] reads.
+const MAX_KSY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Lower bound on the rendered size of one field (`{ name = "", kind = "u8" }`) besides its name.
+const MIN_RENDERED_FIELD_BYTES: usize = 24;
+
+/// Caps on what one conversion may produce. User types are expanded inline at every use and every
+/// enum-typed field renders its whole enum, so without them a few KiB of `.ksy` can describe a
+/// schema of many GiB.
+#[derive(Debug, Clone, Copy)]
+struct KsyLimits {
+    /// Fields in the converted schema, bitfield members included.
+    max_fields: usize,
+    /// Enum entries rendered into fields; the enums of later fields are omitted with a warning.
+    max_enum_entries: usize,
+    /// Size of the rendered TOML. At most the schema loader's file size cap, so that every
+    /// imported schema can be loaded again.
+    max_output_bytes: usize,
+    /// Approximate bytes of YAML re-read to expand user types.
+    max_expansion_work: usize,
+}
+
+const KSY_LIMITS: KsyLimits = KsyLimits {
+    max_fields: 16_384,
+    max_enum_entries: 65_536,
+    max_output_bytes: 4 * 1024 * 1024,
+    max_expansion_work: 64 * 1024 * 1024,
+};
 
 /// Errors produced when converting a Kaitai Struct (`.ksy`) specification to Nybble `.toml`.
 #[derive(Debug, Error)]
@@ -20,6 +51,9 @@ pub enum KsyError {
     /// Generated TOML failed Nybble schema validation.
     #[error("generated TOML schema invalid: {0}")]
     SchemaValidation(#[from] SchemaError),
+    /// The `.ksy` file, or the schema converted from it, exceeds a size limit.
+    #[error("Kaitai schema too large: {0}")]
+    TooLarge(String),
 }
 
 /// Result of importing a `.ksy` specification into Nybble declarative TOML.
@@ -38,13 +72,42 @@ pub struct KsyImportReport {
 }
 
 /// Reads and converts a `.ksy` file from disk into a validated Nybble `.toml` schema.
+///
+/// Files larger than 4 MiB are rejected with [`KsyError::TooLarge`] without being read in full.
 pub fn import_ksy_file(path: impl AsRef<Path>) -> Result<KsyImportReport, KsyError> {
-    let src = std::fs::read_to_string(path)?;
+    let too_large = || {
+        KsyError::TooLarge(format!(
+            "the .ksy file is larger than {MAX_KSY_FILE_BYTES} bytes"
+        ))
+    };
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_KSY_FILE_BYTES {
+        return Err(too_large());
+    }
+    // FIFOs and character devices report a length of 0, so the read itself is bounded too.
+    let mut raw = Vec::new();
+    file.take(MAX_KSY_FILE_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_KSY_FILE_BYTES {
+        return Err(too_large());
+    }
+    let src = String::from_utf8(raw).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })?;
     import_ksy_to_toml(&src)
 }
 
 /// Converts a Kaitai Struct (`.ksy`) YAML specification string into a validated Nybble `.toml` schema.
+///
+/// Fails with [`KsyError::TooLarge`] if the converted schema would have more than 16,384 fields or
+/// 4 MiB of TOML. Enum labels beyond 65,536 entries in total are omitted with a warning.
 pub fn import_ksy_to_toml(ksy_src: &str) -> Result<KsyImportReport, KsyError> {
+    import_ksy_with_limits(ksy_src, KSY_LIMITS)
+}
+
+fn import_ksy_with_limits(ksy_src: &str, limits: KsyLimits) -> Result<KsyImportReport, KsyError> {
     let root = parse_yaml(ksy_src)?;
     let YamlValue::Map(root_entries) = &root else {
         return Err(KsyError::YamlParse(
@@ -127,6 +190,12 @@ pub fn import_ksy_to_toml(ksy_src: &str) -> Result<KsyImportReport, KsyError> {
         root_types: &types,
         warnings: &mut warnings,
         magics: &mut magics,
+        limits,
+        fields_emitted: 0,
+        enum_entries_emitted: 0,
+        enums_omitted: 0,
+        output_bytes: 0,
+        expansion_work: 0,
     };
 
     let seq_items = map_get(root_entries, "seq")
@@ -146,7 +215,15 @@ pub fn import_ksy_to_toml(ksy_src: &str) -> Result<KsyImportReport, KsyError> {
         &types,
         &mut active_types,
     )?;
+    let enums_omitted = ctx.enums_omitted;
 
+    if enums_omitted > 0 {
+        warnings.push(format!(
+            "omitted enum labels from {enums_omitted} field(s): the converted schema would \
+             exceed {} enum entries",
+            limits.max_enum_entries
+        ));
+    }
     if fields.is_empty() && magics.is_empty() {
         warnings.push("no convertible `seq` fields found; emitted minimal schema".to_owned());
     }
@@ -190,6 +267,9 @@ pub fn import_ksy_to_toml(ksy_src: &str) -> Result<KsyImportReport, KsyError> {
         write_toml_top_field(&mut out, field);
     }
 
+    if out.len() > limits.max_output_bytes {
+        return Err(output_too_large(limits.max_output_bytes));
+    }
     SchemaSpec::from_toml(&out)?;
 
     Ok(KsyImportReport {
@@ -305,7 +385,7 @@ fn parse_yaml(src: &str) -> Result<YamlValue, KsyError> {
     if lines.is_empty() {
         return Err(KsyError::YamlParse("empty YAML input".to_owned()));
     }
-    let (val, next_idx) = parse_yaml_block(&lines, 0, lines[0].indent)?;
+    let (val, next_idx) = parse_yaml_block(&lines, 0, lines[0].indent, 0)?;
     if next_idx < lines.len() {
         return Err(KsyError::YamlParse(format!(
             "unexpected trailing YAML content at line {}",
@@ -401,18 +481,30 @@ fn strip_yaml_comment(s: &str) -> &str {
     s
 }
 
+/// Error for YAML nested deeper than [`MAX_YAML_DEPTH`]; the parser recurses once per level.
+fn yaml_too_deep(line_no: usize) -> KsyError {
+    KsyError::YamlParse(format!(
+        "line {line_no}: YAML nesting is deeper than {MAX_YAML_DEPTH} levels"
+    ))
+}
+
+/// `depth` is the nesting level of the value being parsed (0 for the document root).
 fn parse_yaml_block(
     lines: &[YamlLine],
     idx: usize,
     expected_indent: usize,
+    depth: usize,
 ) -> Result<(YamlValue, usize), KsyError> {
     if idx >= lines.len() {
         return Ok((YamlValue::Null, idx));
     }
+    if depth > MAX_YAML_DEPTH {
+        return Err(yaml_too_deep(lines[idx].line_no));
+    }
     if lines[idx].text == "-" || lines[idx].text.starts_with("- ") {
-        parse_yaml_seq(lines, idx, expected_indent)
+        parse_yaml_seq(lines, idx, expected_indent, depth)
     } else {
-        parse_yaml_map(lines, idx, expected_indent)
+        parse_yaml_map(lines, idx, expected_indent, depth)
     }
 }
 
@@ -420,6 +512,7 @@ fn parse_yaml_seq(
     lines: &[YamlLine],
     mut idx: usize,
     seq_indent: usize,
+    depth: usize,
 ) -> Result<(YamlValue, usize), KsyError> {
     let mut items = Vec::new();
     while idx < lines.len() {
@@ -438,7 +531,7 @@ fn parse_yaml_seq(
         if rest.is_empty() {
             idx += 1;
             if idx < lines.len() && lines[idx].indent > seq_indent {
-                let (val, next_i) = parse_yaml_block(lines, idx, lines[idx].indent)?;
+                let (val, next_i) = parse_yaml_block(lines, idx, lines[idx].indent, depth + 1)?;
                 items.push(val);
                 idx = next_i;
             } else {
@@ -454,14 +547,15 @@ fn parse_yaml_seq(
                         || (lines[idx].indent == item_indent
                             && (lines[idx].text == "-" || lines[idx].text.starts_with("- "))))
                 {
-                    let (nested, next_i) = parse_yaml_block(lines, idx, lines[idx].indent)?;
+                    let (nested, next_i) =
+                        parse_yaml_block(lines, idx, lines[idx].indent, depth + 2)?;
                     idx = next_i;
                     nested
                 } else {
                     YamlValue::Null
                 }
             } else {
-                let scalar = parse_inline_yaml_value(v_str, line.line_no)?;
+                let scalar = parse_inline_yaml_value(v_str, line.line_no, depth + 2)?;
                 idx += 1;
                 scalar
             };
@@ -472,7 +566,7 @@ fn parse_yaml_seq(
                 && !(lines[idx].text == "-" || lines[idx].text.starts_with("- "))
             {
                 let sibling_indent = lines[idx].indent;
-                let (more, next_i) = parse_yaml_map(lines, idx, sibling_indent)?;
+                let (more, next_i) = parse_yaml_map(lines, idx, sibling_indent, depth + 1)?;
                 if let YamlValue::Map(more_entries) = more {
                     entries.extend(more_entries);
                 }
@@ -480,7 +574,7 @@ fn parse_yaml_seq(
             }
             items.push(YamlValue::Map(entries));
         } else {
-            items.push(parse_inline_yaml_value(rest, line.line_no)?);
+            items.push(parse_inline_yaml_value(rest, line.line_no, depth + 1)?);
             idx += 1;
         }
     }
@@ -491,6 +585,7 @@ fn parse_yaml_map(
     lines: &[YamlLine],
     mut idx: usize,
     map_indent: usize,
+    depth: usize,
 ) -> Result<(YamlValue, usize), KsyError> {
     let mut entries = Vec::new();
     while idx < lines.len() {
@@ -521,14 +616,14 @@ fn parse_yaml_map(
                     || (lines[idx].indent == map_indent
                         && (lines[idx].text == "-" || lines[idx].text.starts_with("- "))))
             {
-                let (val, next_i) = parse_yaml_block(lines, idx, lines[idx].indent)?;
+                let (val, next_i) = parse_yaml_block(lines, idx, lines[idx].indent, depth + 1)?;
                 entries.push((key, val));
                 idx = next_i;
             } else {
                 entries.push((key, YamlValue::Null));
             }
         } else {
-            let val = parse_inline_yaml_value(v_str, line.line_no)?;
+            let val = parse_inline_yaml_value(v_str, line.line_no, depth + 1)?;
             entries.push((key, val));
             idx += 1;
         }
@@ -591,7 +686,11 @@ fn unquote_yaml_key(k: &str) -> String {
     }
 }
 
-fn parse_inline_yaml_value(raw: &str, line_no: usize) -> Result<YamlValue, KsyError> {
+/// `depth` is the nesting level of the value (see [`parse_yaml_block`]).
+fn parse_inline_yaml_value(raw: &str, line_no: usize, depth: usize) -> Result<YamlValue, KsyError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(yaml_too_deep(line_no));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || matches!(trimmed, "null" | "~") {
         return Ok(YamlValue::Null);
@@ -600,7 +699,7 @@ fn parse_inline_yaml_value(raw: &str, line_no: usize) -> Result<YamlValue, KsyEr
         let items = split_flow_items(&trimmed[1..trimmed.len() - 1], line_no)?;
         let parsed = items
             .into_iter()
-            .map(|item| parse_inline_yaml_value(&item, line_no))
+            .map(|item| parse_inline_yaml_value(item, line_no, depth + 1))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(YamlValue::Seq(parsed));
     }
@@ -608,12 +707,15 @@ fn parse_inline_yaml_value(raw: &str, line_no: usize) -> Result<YamlValue, KsyEr
         let items = split_flow_items(&trimmed[1..trimmed.len() - 1], line_no)?;
         let mut entries = Vec::new();
         for item in items {
-            let (k, v) = split_yaml_key_val(&item).ok_or_else(|| {
+            let (k, v) = split_yaml_key_val(item).ok_or_else(|| {
                 KsyError::YamlParse(format!(
                     "line {line_no}: invalid flow mapping entry '{item}'"
                 ))
             })?;
-            entries.push((unquote_yaml_key(k), parse_inline_yaml_value(v, line_no)?));
+            entries.push((
+                unquote_yaml_key(k),
+                parse_inline_yaml_value(v, line_no, depth + 1)?,
+            ));
         }
         return Ok(YamlValue::Map(entries));
     }
@@ -645,7 +747,9 @@ fn parse_inline_yaml_value(raw: &str, line_no: usize) -> Result<YamlValue, KsyEr
     Ok(YamlValue::Str(trimmed.to_owned()))
 }
 
-fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<String>, KsyError> {
+/// Splits the inside of a flow collection at its top-level commas, borrowing from `inner` (copying
+/// would make deep nesting quadratic in memory).
+fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<&str>, KsyError> {
     let bytes = inner.as_bytes();
     let mut items = Vec::new();
     let mut start = 0usize;
@@ -685,7 +789,7 @@ fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<String>, KsyError
                 b',' if depth_brack == 0 && depth_brace == 0 => {
                     let slice = inner[start..i].trim();
                     if !slice.is_empty() {
-                        items.push(slice.to_owned());
+                        items.push(slice);
                     }
                     start = i + 1;
                 }
@@ -702,7 +806,7 @@ fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<String>, KsyError
     }
     let tail = inner[start..].trim();
     if !tail.is_empty() {
-        items.push(tail.to_owned());
+        items.push(tail);
     }
     Ok(items)
 }
@@ -873,15 +977,32 @@ fn map_get_str<'a>(val: &'a YamlValue, key: &str) -> Option<&'a str> {
 
 #[derive(Debug, Clone)]
 struct KsyEnum {
-    variants: BTreeMap<i128, String>,
+    /// Shared with every field that uses the enum instead of copied into each one.
+    variants: Rc<BTreeMap<i128, String>>,
 }
 
 #[derive(Debug, Clone)]
 struct KsyType {
     endian: Option<&'static str>,
     seq: Vec<YamlValue>,
+    /// [`yaml_weight`] of `seq`, charged to the expansion budget each time the type is expanded.
+    seq_weight: usize,
     enums: HashMap<String, KsyEnum>,
     types: HashMap<String, KsyType>,
+}
+
+/// Approximate size of a parsed YAML value; converting a `seq` costs time in proportion to it.
+fn yaml_weight(val: &YamlValue) -> usize {
+    match val {
+        YamlValue::Null | YamlValue::Bool(_) | YamlValue::Int(_) => 1,
+        YamlValue::Str(s) => 1 + s.len(),
+        YamlValue::ByteStr { text, raw } => 1 + text.len() + raw.len(),
+        YamlValue::Seq(items) => items.iter().map(yaml_weight).fold(1, usize::saturating_add),
+        YamlValue::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| yaml_weight(v).saturating_add(1 + k.len()))
+            .fold(1, usize::saturating_add),
+    }
 }
 
 fn parse_enums(val: Option<&YamlValue>) -> HashMap<String, KsyEnum> {
@@ -910,7 +1031,12 @@ fn parse_enums(val: Option<&YamlValue>) -> HashMap<String, KsyEnum> {
             }
         }
         if !variants.is_empty() {
-            out.insert(enum_name.clone(), KsyEnum { variants });
+            out.insert(
+                enum_name.clone(),
+                KsyEnum {
+                    variants: Rc::new(variants),
+                },
+            );
         }
     }
     out
@@ -938,6 +1064,7 @@ fn parse_types(val: Option<&YamlValue>) -> HashMap<String, KsyType> {
             Some(YamlValue::Seq(items)) => items.clone(),
             _ => Vec::new(),
         };
+        let seq_weight = seq.iter().map(yaml_weight).fold(0, usize::saturating_add);
         let enums = parse_enums(map_get(type_entries, "enums"));
         let types = parse_types(map_get(type_entries, "types"));
         out.insert(
@@ -945,6 +1072,7 @@ fn parse_types(val: Option<&YamlValue>) -> HashMap<String, KsyType> {
             KsyType {
                 endian,
                 seq,
+                seq_weight,
                 enums,
                 types,
             },
@@ -958,7 +1086,7 @@ struct TomlBitField {
     name: String,
     offset: u8,
     width: u8,
-    enum_values: BTreeMap<i128, String>,
+    enum_values: Rc<BTreeMap<i128, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -970,7 +1098,7 @@ struct TomlField {
     len: Option<u64>,
     len_from: Option<String>,
     len_to_eof: bool,
-    enum_values: BTreeMap<i128, String>,
+    enum_values: Rc<BTreeMap<i128, String>>,
     fields: Vec<TomlField>,
     count: Option<u64>,
     count_from: Option<String>,
@@ -988,7 +1116,7 @@ impl TomlField {
             len: None,
             len_from: None,
             len_to_eof: false,
-            enum_values: BTreeMap::new(),
+            enum_values: Rc::default(),
             fields: Vec::new(),
             count: None,
             count_from: None,
@@ -1031,12 +1159,94 @@ struct ConvertCtx<'a> {
     root_types: &'a HashMap<String, KsyType>,
     warnings: &'a mut Vec<String>,
     magics: &'a mut Vec<(u64, Vec<u8>)>,
+    limits: KsyLimits,
+    fields_emitted: usize,
+    enum_entries_emitted: usize,
+    /// Fields whose enum labels were dropped by the enum-entry budget.
+    enums_omitted: usize,
+    /// Lower bound on the size of the TOML rendered so far.
+    output_bytes: usize,
+    expansion_work: usize,
+}
+
+impl ConvertCtx<'_> {
+    /// Records a conversion note. Notes are rendered into the TOML as comments, so they count
+    /// toward the output budget.
+    fn warn(&mut self, note: String) -> Result<(), KsyError> {
+        self.charge_output(note.len())?;
+        self.warnings.push(note);
+        Ok(())
+    }
+
+    fn charge_output(&mut self, bytes: usize) -> Result<(), KsyError> {
+        self.output_bytes = self.output_bytes.saturating_add(bytes);
+        if self.output_bytes > self.limits.max_output_bytes {
+            return Err(output_too_large(self.limits.max_output_bytes));
+        }
+        Ok(())
+    }
+
+    /// Counts one emitted field (or bitfield member) named `name` against the budget.
+    fn charge_field(&mut self, name: &str) -> Result<(), KsyError> {
+        self.fields_emitted += 1;
+        if self.fields_emitted > self.limits.max_fields {
+            return Err(KsyError::TooLarge(format!(
+                "the converted schema would exceed {} fields (user types are expanded inline \
+                 at every use)",
+                self.limits.max_fields
+            )));
+        }
+        self.charge_output(MIN_RENDERED_FIELD_BYTES.saturating_add(name.len()))
+    }
+
+    /// Counts re-reading a user type's `seq` (of [`yaml_weight`] `weight`) for one more expansion.
+    fn charge_expansion(&mut self, weight: usize) -> Result<(), KsyError> {
+        self.expansion_work = self.expansion_work.saturating_add(weight);
+        if self.expansion_work > self.limits.max_expansion_work {
+            return Err(KsyError::TooLarge(format!(
+                "expanding user types would re-read more than {} bytes of YAML",
+                self.limits.max_expansion_work
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the enum labels a field may render: `labels`, or none once the enum-entry budget
+    /// is spent.
+    fn attach_enum(
+        &mut self,
+        labels: Rc<BTreeMap<i128, String>>,
+    ) -> Result<Rc<BTreeMap<i128, String>>, KsyError> {
+        if labels.is_empty() {
+            return Ok(labels);
+        }
+        let entries = self.enum_entries_emitted.saturating_add(labels.len());
+        if entries > self.limits.max_enum_entries {
+            self.enums_omitted += 1;
+            return Ok(Rc::default());
+        }
+        self.enum_entries_emitted = entries;
+        // Each entry renders as `"<key>" = "<label>", `, at least 8 bytes besides the label.
+        self.charge_output(
+            labels
+                .values()
+                .map(|label| label.len().saturating_add(8))
+                .fold(0, usize::saturating_add),
+        )?;
+        Ok(labels)
+    }
+}
+
+fn output_too_large(max_bytes: usize) -> KsyError {
+    KsyError::TooLarge(format!(
+        "the converted schema would exceed {max_bytes} bytes of TOML"
+    ))
 }
 
 struct BitRunItem {
     name: String,
     width: u8,
-    enum_values: BTreeMap<i128, String>,
+    enum_values: Rc<BTreeMap<i128, String>>,
 }
 
 fn convert_seq_items(
@@ -1065,14 +1275,14 @@ fn convert_seq_items(
             .unwrap_or_else(|| format!("field_{}", out.len()));
 
         if map_get(entries, "if").is_some() {
-            ctx.warnings.push(format!(
+            ctx.warn(format!(
                 "field '{raw_id}': conditional `if` predicate ignored (rendered unconditionally)"
-            ));
+            ))?;
         }
         if map_get(entries, "process").is_some() {
-            ctx.warnings.push(format!(
+            ctx.warn(format!(
                 "field '{raw_id}': `process` transform is unsupported in declarative schemas"
-            ));
+            ))?;
         }
 
         // Group consecutive pure bitfield scalars (`b1`..`b64`) into u8/u16/u32/u64 with `bits`.
@@ -1130,6 +1340,7 @@ fn convert_seq_items(
                         .unwrap_or_else(|| "flags".to_owned()),
                     container_kind,
                 );
+                ctx.charge_field(&field.name)?;
                 if total_bits > 8 {
                     field.endian = Some(if run_le { "little" } else { "big" });
                 }
@@ -1137,6 +1348,7 @@ fn convert_seq_items(
                 let mut cursor_le = 0u8;
                 let mut cursor_be = total_bits as u8;
                 for item in bit_run {
+                    ctx.charge_field(&item.name)?;
                     let offset = if run_le {
                         let o = cursor_le;
                         cursor_le += item.width;
@@ -1149,7 +1361,7 @@ fn convert_seq_items(
                         name: item.name,
                         offset,
                         width: item.width,
-                        enum_values: item.enum_values,
+                        enum_values: ctx.attach_enum(item.enum_values)?,
                     });
                 }
                 static_offset =
@@ -1158,10 +1370,11 @@ fn convert_seq_items(
                 continue;
             } else {
                 let byte_len = total_bits.div_ceil(8) as u64;
-                ctx.warnings.push(format!(
+                ctx.warn(format!(
                     "bitfield group near '{raw_id}' totaled {total_bits} bits (not 8/16/32/64); mapped as {byte_len}-byte opaque block"
-                ));
+                ))?;
                 let mut field = TomlField::new(format!("{raw_id}_bits"), "bytes");
+                ctx.charge_field(&field.name)?;
                 field.len = Some(byte_len.max(1));
                 static_offset = static_offset.and_then(|off| off.checked_add(byte_len));
                 out.push(field);
@@ -1183,10 +1396,12 @@ fn convert_seq_items(
             scope_types,
             active_types,
         )? {
+            ctx.charge_field(&field.name)?;
             if let Some(repeat_mode) =
                 map_get(entries, "repeat").and_then(YamlValue::as_scalar_string)
             {
-                field = wrap_repeat_field(ctx, &raw_id, entries, &repeat_mode, field);
+                field = wrap_repeat_field(ctx, &raw_id, entries, &repeat_mode, field)?;
+                ctx.charge_field(&field.name)?;
             }
             if let Some(len) = field.fixed_byte_len() {
                 static_offset = static_offset.and_then(|off| off.checked_add(len));
@@ -1236,9 +1451,9 @@ fn convert_single_item(
         && let Some((bytes, is_printable_ascii)) = parse_contents_bytes(contents)
     {
         if bytes.is_empty() {
-            ctx.warnings.push(format!(
+            ctx.warn(format!(
                 "field '{raw_id}': skipped empty `contents` assertion"
-            ));
+            ))?;
             return Ok(None);
         }
         if let Some(offset) = static_offset
@@ -1261,11 +1476,11 @@ fn convert_single_item(
     if let Some(YamlValue::Map(sw_map)) = type_val
         && map_get(sw_map, "switch-on").is_some()
     {
-        ctx.warnings.push(format!(
+        ctx.warn(format!(
             "field '{raw_id}': dynamic `switch-on` mapped to bounded bytes/tail placeholder"
-        ));
+        ))?;
         let mut f = TomlField::new(raw_id, "bytes");
-        apply_size_spec(&mut f, size_val, size_eos, true, ctx.warnings, raw_id);
+        apply_size_spec(&mut f, size_val, size_eos, true, ctx, raw_id)?;
         return Ok(Some(f));
     }
 
@@ -1275,14 +1490,14 @@ fn convert_single_item(
     match type_str.as_deref().map(str::trim) {
         None | Some("") => {
             let mut f = TomlField::new(raw_id, "bytes");
-            apply_size_spec(&mut f, size_val, size_eos, true, ctx.warnings, raw_id);
+            apply_size_spec(&mut f, size_val, size_eos, true, ctx, raw_id)?;
             Ok(Some(f))
         }
         Some(ty) if map_scalar_type(ty).is_some() => {
             let (kind, endian_override) = map_scalar_type(ty).expect("mapped scalar");
             let mut f = TomlField::new(raw_id, kind);
             f.endian = endian_override;
-            f.enum_values = enum_values;
+            f.enum_values = ctx.attach_enum(enum_values)?;
             Ok(Some(f))
         }
         Some("str") => {
@@ -1296,7 +1511,7 @@ fn convert_single_item(
                 "utf8"
             };
             let mut f = TomlField::new(raw_id, kind);
-            apply_size_spec(&mut f, size_val, size_eos, true, ctx.warnings, raw_id);
+            apply_size_spec(&mut f, size_val, size_eos, true, ctx, raw_id)?;
             Ok(Some(f))
         }
         Some("strz") => {
@@ -1307,28 +1522,30 @@ fn convert_single_item(
         Some(custom) => {
             let base_name = custom.split('(').next().unwrap_or(custom).trim();
             if custom.contains('(') {
-                ctx.warnings.push(format!(
+                ctx.warn(format!(
                     "field '{raw_id}': ignored type arguments in '{custom}'"
-                ));
+                ))?;
             }
+            // Borrow the type: it is expanded again at every use, so copying it each time costs.
+            let root_types = ctx.root_types;
             if let Some(sub) = scope_types
                 .get(base_name)
-                .or_else(|| ctx.root_types.get(base_name))
-                .cloned()
+                .or_else(|| root_types.get(base_name))
             {
                 if size_val.is_some() || size_eos {
-                    ctx.warnings.push(format!(
+                    ctx.warn(format!(
                         "field '{raw_id}': isolated substream `size`/`size-eos` on custom type '{base_name}' is parsed in main stream"
-                    ));
+                    ))?;
                 }
                 if depth + 1 >= MAX_KSY_DEPTH || active_types.iter().any(|t| t == base_name) {
-                    ctx.warnings.push(format!(
+                    ctx.warn(format!(
                         "field '{raw_id}': recursion or nesting limit reached for type '{base_name}'"
-                    ));
+                    ))?;
                     let mut f = TomlField::new(raw_id, "bytes");
-                    apply_size_spec(&mut f, size_val, size_eos, true, ctx.warnings, raw_id);
+                    apply_size_spec(&mut f, size_val, size_eos, true, ctx, raw_id)?;
                     return Ok(Some(f));
                 }
+                ctx.charge_expansion(sub.seq_weight)?;
                 active_types.push(base_name.to_owned());
                 let prev_endian = ctx.default_endian;
                 if let Some(sub_endian) = sub.endian {
@@ -1351,11 +1568,11 @@ fn convert_single_item(
                 f.fields = child_fields;
                 Ok(Some(f))
             } else {
-                ctx.warnings.push(format!(
+                ctx.warn(format!(
                     "field '{raw_id}': unknown external/dynamic type '{base_name}' mapped as raw bytes"
-                ));
+                ))?;
                 let mut f = TomlField::new(raw_id, "bytes");
-                apply_size_spec(&mut f, size_val, size_eos, true, ctx.warnings, raw_id);
+                apply_size_spec(&mut f, size_val, size_eos, true, ctx, raw_id)?;
                 Ok(Some(f))
             }
         }
@@ -1368,7 +1585,7 @@ fn wrap_repeat_field(
     entries: &[(String, YamlValue)],
     repeat_mode: &str,
     inner: TomlField,
-) -> TomlField {
+) -> Result<TomlField, KsyError> {
     match repeat_mode.trim() {
         "expr" => {
             if let Some(expr_val) = map_get(entries, "repeat-expr") {
@@ -1376,33 +1593,34 @@ fn wrap_repeat_field(
                     let mut arr = TomlField::new(raw_id, "array");
                     arr.count = Some(n);
                     arr.item_fields = vec![inner];
-                    return arr;
+                    return Ok(arr);
                 }
                 if let Some(ident) = expr_val.as_scalar_string()
                     && is_simple_ident(ident.trim())
                 {
+                    ctx.charge_output(ident.trim().len())?;
                     let mut arr = TomlField::new(raw_id, "array");
                     arr.count_from = Some(ident.trim().to_owned());
                     arr.item_fields = vec![inner];
-                    return arr;
+                    return Ok(arr);
                 }
             }
-            ctx.warnings.push(format!(
+            ctx.warn(format!(
                 "field '{raw_id}': unsupported `repeat-expr` expression; capped to 1 item"
-            ));
+            ))?;
             let mut arr = TomlField::new(raw_id, "array");
             arr.count = Some(1);
             arr.item_fields = vec![inner];
-            arr
+            Ok(arr)
         }
         other => {
-            ctx.warnings.push(format!(
+            ctx.warn(format!(
                 "field '{raw_id}': `repeat: {other}` is dynamic; capped to 1 preview item"
-            ));
+            ))?;
             let mut arr = TomlField::new(raw_id, "array");
             arr.count = Some(1);
             arr.item_fields = vec![inner];
-            arr
+            Ok(arr)
         }
     }
 }
@@ -1412,12 +1630,12 @@ fn apply_size_spec(
     size_val: Option<&YamlValue>,
     size_eos: bool,
     fallback_eof: bool,
-    warnings: &mut Vec<String>,
+    ctx: &mut ConvertCtx<'_>,
     raw_id: &str,
-) {
+) -> Result<(), KsyError> {
     if size_eos {
         field.len_to_eof = true;
-        return;
+        return Ok(());
     }
     match size_val {
         Some(v) => {
@@ -1426,11 +1644,12 @@ fn apply_size_spec(
             } else if let Some(expr) = v.as_scalar_string() {
                 let trimmed = expr.trim();
                 if is_simple_ident(trimmed) {
+                    ctx.charge_output(trimmed.len())?;
                     field.len_from = Some(trimmed.to_owned());
                 } else {
-                    warnings.push(format!(
+                    ctx.warn(format!(
                         "field '{raw_id}': complex size expression '{trimmed}' mapped as len_to_eof"
-                    ));
+                    ))?;
                     field.len_to_eof = true;
                 }
             } else if fallback_eof {
@@ -1442,6 +1661,7 @@ fn apply_size_spec(
         }
         None => {}
     }
+    Ok(())
 }
 
 fn is_simple_ident(s: &str) -> bool {
@@ -1484,15 +1704,15 @@ fn resolve_enum_map(
     ctx: &ConvertCtx<'_>,
     scope_enums: &HashMap<String, KsyEnum>,
     entries: &[(String, YamlValue)],
-) -> BTreeMap<i128, String> {
+) -> Rc<BTreeMap<i128, String>> {
     let Some(enum_name) = map_get(entries, "enum").and_then(YamlValue::as_scalar_string) else {
-        return BTreeMap::new();
+        return Rc::default();
     };
     let key = enum_name.trim();
     scope_enums
         .get(key)
         .or_else(|| ctx.root_enums.get(key))
-        .map(|e| e.variants.clone())
+        .map(|e| Rc::clone(&e.variants))
         .unwrap_or_default()
 }
 
@@ -1754,4 +1974,146 @@ fn sanitize_comment(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    /// The root `seq` holds `fan_out` fields of type `t1`, `t1`..`t4` each hold `fan_out` fields of
+    /// the next type and `t5` holds `fan_out` fields of `leaf_type`: `fan_out^6` leaves in all.
+    fn fan_out_ksy(fan_out: usize, leaf_type: &str) -> String {
+        let mut ksy = String::from("meta:\n  id: fan_out\n  endian: le\nseq:\n");
+        for i in 0..fan_out {
+            write!(ksy, "  - id: f{i}\n    type: t1\n").unwrap();
+        }
+        ksy.push_str("types:\n");
+        for level in 1..=5 {
+            write!(ksy, "  t{level}:\n    seq:\n").unwrap();
+            let child = if level < 5 {
+                format!("t{}", level + 1)
+            } else {
+                leaf_type.to_owned()
+            };
+            for i in 0..fan_out {
+                write!(ksy, "      - id: f{i}\n        type: {child}\n").unwrap();
+            }
+        }
+        ksy
+    }
+
+    fn too_large_msg<T: std::fmt::Debug>(res: Result<T, KsyError>) -> String {
+        match res {
+            Err(KsyError::TooLarge(msg)) => msg,
+            other => panic!("expected KsyError::TooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_type_fan_out_stops_at_the_field_budget() {
+        let ksy = fan_out_ksy(3, "u1");
+        // 3 + 9 + 27 + 81 + 243 structs plus 3^6 = 729 leaves.
+        let exact = KsyLimits {
+            max_fields: 1092,
+            ..KSY_LIMITS
+        };
+        let report = import_ksy_with_limits(&ksy, exact).unwrap();
+        assert_eq!(report.toml.matches("kind = \"u8\"").count(), 729);
+        assert_eq!(report.toml.matches("kind = \"struct\"").count(), 363);
+
+        let tight = KsyLimits {
+            max_fields: 1091,
+            ..KSY_LIMITS
+        };
+        assert!(too_large_msg(import_ksy_with_limits(&ksy, tight)).contains("1091 fields"));
+    }
+
+    #[test]
+    fn enum_labels_beyond_the_entry_budget_are_omitted_with_a_warning() {
+        let ksy = "meta:\n  id: enums\n  endian: le\nseq:\n\
+                   - id: a\n    type: u1\n    enum: e\n\
+                   - id: b\n    type: u1\n    enum: e\n\
+                   - id: c\n    type: b4\n    enum: e\n\
+                   - id: d\n    type: b4\n    enum: e\n\
+                   - id: z\n    type: u1\n    enum: e\n\
+                   enums:\n  e:\n    0: zero\n    1: one\n    2: two\n";
+        let all = import_ksy_with_limits(ksy, KSY_LIMITS).unwrap();
+        assert_eq!(all.toml.matches("enum_values").count(), 5);
+        assert!(!all.warnings.iter().any(|w| w.contains("enum labels")));
+
+        // Room for two copies of the 3-entry enum: `a` and `b` keep their labels, the bitfield
+        // members `c` and `d` and the field `z` lose theirs, and one warning says so.
+        let tight = KsyLimits {
+            max_enum_entries: 8,
+            ..KSY_LIMITS
+        };
+        let report = import_ksy_with_limits(ksy, tight).unwrap();
+        assert_eq!(report.toml.matches("enum_values").count(), 2);
+        let notes: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("enum labels"))
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("from 3 field(s)") && notes[0].contains("8 enum entries"));
+        SchemaSpec::from_toml(&report.toml).unwrap();
+    }
+
+    #[test]
+    fn output_budget_counts_names_notes_enums_and_the_rendered_toml() {
+        let limits = KsyLimits {
+            max_output_bytes: 4096,
+            ..KSY_LIMITS
+        };
+        let long_name = "n".repeat(5000);
+        let names =
+            format!("meta:\n  id: big\n  endian: le\nseq:\n  - id: {long_name}\n    type: u1\n");
+        assert!(too_large_msg(import_ksy_with_limits(&names, limits)).contains("4096 bytes"));
+
+        // Each `if` note is repeated at every expansion of its type.
+        let notes = fan_out_ksy(3, "u1\n        if: x > 0");
+        assert!(import_ksy_with_limits(&notes, KSY_LIMITS).is_ok());
+        assert!(too_large_msg(import_ksy_with_limits(&notes, limits)).contains("4096 bytes"));
+
+        let label = "l".repeat(5000);
+        let enums = format!(
+            "meta:\n  id: big\n  endian: le\nseq:\n  - id: a\n    type: u1\n    enum: e\n\
+             enums:\n  e:\n    0: {label}\n"
+        );
+        assert!(too_large_msg(import_ksy_with_limits(&enums, limits)).contains("4096 bytes"));
+
+        // Control characters render as 6-byte `\uXXXX` escapes, so only the check on the
+        // rendered TOML catches this one.
+        let escaped = format!(
+            "meta:\n  id: big\n  endian: le\nseq:\n  - id: \"{}\"\n    type: u1\n",
+            "\\x01".repeat(1000)
+        );
+        assert!(import_ksy_with_limits(&escaped, KSY_LIMITS).is_ok());
+        assert!(too_large_msg(import_ksy_with_limits(&escaped, limits)).contains("4096 bytes"));
+    }
+
+    #[test]
+    fn re_reading_large_user_types_is_bounded() {
+        // A 2 KB type expanded 64 times re-reads about 128 KB of YAML but emits few fields.
+        let mut ksy = String::from("meta:\n  id: work\n  endian: le\nseq:\n");
+        for i in 0..64 {
+            write!(ksy, "  - id: f{i}\n    type: big\n").unwrap();
+        }
+        write!(
+            ksy,
+            "types:\n  big:\n    seq:\n      - id: v\n        type: u1\n        doc: {}\n",
+            "d".repeat(2000)
+        )
+        .unwrap();
+        assert!(import_ksy_with_limits(&ksy, KSY_LIMITS).is_ok());
+        let limits = KsyLimits {
+            max_expansion_work: 64 * 1024,
+            ..KSY_LIMITS
+        };
+        assert!(
+            too_large_msg(import_ksy_with_limits(&ksy, limits)).contains("65536 bytes of YAML")
+        );
+    }
 }

@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use nybble_core::SliceSource;
 use nybble_formats::{
     FormatKind, KsyError, LayoutExportFormat, ParseLimits, ParsedDocument, SchemaEndian,
-    SchemaRegistry, SchemaSpec, export_layout, generate_starter_schema_toml, import_ksy_to_toml,
-    sniff, sniff_header,
+    SchemaRegistry, SchemaSpec, export_layout, generate_starter_schema_toml, import_ksy_file,
+    import_ksy_to_toml, sniff, sniff_header,
 };
 
 fn expand_all(doc: &mut ParsedDocument, src: &SliceSource, max_expands: usize) {
@@ -2412,6 +2412,286 @@ fn ksy_importer_decodes_yaml_unicode_and_control_escapes() {
     // Truncated, non-hex, surrogate and out-of-range code points are errors, as in YAML.
     for bad in [r"\u00e", r"\u00zz", r"\uD800", r"\U00110000"] {
         let ksy = format!("meta:\n  id: bad\n  title: \"{bad}\"\nseq:\n  - id: x\n    type: u1\n");
-        assert!(import_ksy_to_toml(&ksy).is_err(), "{bad} should be rejected");
+        assert!(
+            import_ksy_to_toml(&ksy).is_err(),
+            "{bad} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn ksy_importer_rejects_deeply_nested_yaml_without_overflowing_the_stack() {
+    // Regression: `[`/`{` flow collections and indented blocks recursed once per level with no
+    // cap, so ~32 KB of `[` overflowed the stack and aborted the whole process.
+    let flow = |open: &str, close: &str, levels: usize| {
+        format!(
+            "meta:\n  id: deep\n  title: {}{}\nseq:\n  - id: a\n    type: u1\n",
+            open.repeat(levels),
+            close.repeat(levels)
+        )
+    };
+    let block = |levels: usize| {
+        let mut ksy = String::from("meta:\n  id: deep\n  doc-ref:\n");
+        for level in 0..levels {
+            ksy.push_str(&" ".repeat(level + 4));
+            ksy.push_str("k:\n");
+        }
+        ksy.push_str("seq:\n  - id: a\n    type: u1\n");
+        ksy
+    };
+    fn is_nesting_error<T>(res: Result<T, KsyError>) -> bool {
+        matches!(res, Err(KsyError::YamlParse(msg)) if msg.contains("nesting"))
+    }
+
+    for (open, close) in [("[", "]"), ("{a: ", "}")] {
+        for levels in [100, 10_000] {
+            let res = import_ksy_to_toml(&flow(open, close, levels));
+            assert!(is_nesting_error(res), "{levels} levels of {open:?}");
+        }
+        // Realistic nesting is still accepted.
+        assert!(import_ksy_to_toml(&flow(open, close, 20)).is_ok());
+    }
+    assert!(is_nesting_error(import_ksy_to_toml(&block(100))));
+    assert!(import_ksy_to_toml(&block(20)).is_ok());
+}
+
+#[test]
+fn ksy_file_import_rejects_files_over_the_size_limit() {
+    // Regression: import_ksy_file read the whole file into memory with no size cap, and FIFOs or
+    // character devices (metadata length 0) could stream until memory ran out.
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let spec = "meta:\n  id: capped\n  endian: le\nseq:\n  - id: a\n    type: u1\n";
+    let path = std::env::temp_dir().join(format!("nybble-ksy-size-cap-{}.ksy", std::process::id()));
+
+    std::fs::write(&path, spec).unwrap();
+    assert_eq!(import_ksy_file(&path).unwrap().id, "capped");
+
+    // The same spec padded with YAML comments to one byte over the limit.
+    let mut padded = spec.to_owned();
+    while padded.len() < LIMIT {
+        padded.push_str("# padding padding padding padding padding padding padding padding\n");
+    }
+    padded.truncate(LIMIT);
+    padded.push('\n');
+    std::fs::write(&path, &padded).unwrap();
+    let res = import_ksy_file(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(res, Err(KsyError::TooLarge(_))), "{res:?}");
+
+    // An endless character device is cut off after the limit instead of exhausting memory.
+    #[cfg(unix)]
+    assert!(matches!(
+        import_ksy_file("/dev/zero"),
+        Err(KsyError::TooLarge(_))
+    ));
+}
+
+/// The root `seq` holds `fan_out` fields of type `t1`, `t1`..`t4` each hold `fan_out` fields of the
+/// next type and `t5` holds `fan_out` `u1` fields: `fan_out^6` leaves in all.
+fn ksy_fan_out_document(fan_out: usize) -> String {
+    let mut ksy = String::from("meta:\n  id: fan_out\n  endian: le\nseq:\n");
+    for i in 0..fan_out {
+        ksy.push_str(&format!("  - id: f{i}\n    type: t1\n"));
+    }
+    ksy.push_str("types:\n");
+    for level in 1..=5 {
+        ksy.push_str(&format!("  t{level}:\n    seq:\n"));
+        let child = if level < 5 {
+            format!("t{}", level + 1)
+        } else {
+            "u1".to_owned()
+        };
+        for i in 0..fan_out {
+            ksy.push_str(&format!("      - id: f{i}\n        type: {child}\n"));
+        }
+    }
+    ksy
+}
+
+#[test]
+fn ksy_importer_rejects_user_type_fan_out_bombs() {
+    // Regression: user types are expanded inline at every use, so this 4 KB document (20^6
+    // fields) exhausted memory, and 8^6 fields "succeeded" with a 9.5 MB schema.
+    for fan_out in [8, 20] {
+        let res = import_ksy_to_toml(&ksy_fan_out_document(fan_out));
+        assert!(
+            matches!(&res, Err(KsyError::TooLarge(msg)) if msg.contains("16384 fields")),
+            "fan-out {fan_out}: {res:?}"
+        );
+    }
+    // A modest fan-out still converts completely: 3^6 leaves.
+    let report = import_ksy_to_toml(&ksy_fan_out_document(3)).unwrap();
+    assert_eq!(report.toml.matches("kind = \"u8\"").count(), 729);
+    assert!(report.warnings.is_empty());
+}
+
+#[test]
+fn ksy_importer_bounds_per_field_enum_copies() {
+    // Regression: every enum-typed field rendered its own copy of the enum, so 4,000 fields using
+    // a 4,000-entry enum exhausted memory. A long label makes the same amplification cheap here;
+    // the cap on enum entries is covered by the unit tests in `ksy.rs`.
+    let label = "x".repeat(512 * 1024);
+    let ksy_with_fields = |fields: usize| {
+        let mut ksy = String::from("meta:\n  id: enum_amp\n  endian: le\nseq:\n");
+        for i in 0..fields {
+            ksy.push_str(&format!("  - id: f{i}\n    type: u1\n    enum: e\n"));
+        }
+        ksy.push_str(&format!("enums:\n  e:\n    0: {label}\n"));
+        ksy
+    };
+    let report = import_ksy_to_toml(&ksy_with_fields(2)).unwrap();
+    assert_eq!(report.toml.matches(label.as_str()).count(), 2);
+    assert!(report.warnings.is_empty());
+    let res = import_ksy_to_toml(&ksy_with_fields(9));
+    assert!(
+        matches!(&res, Err(KsyError::TooLarge(msg)) if msg.contains("4194304 bytes of TOML")),
+        "{res:?}"
+    );
+}
+
+fn build_ustar_entry(name: &[u8], size_field: &[u8; 12], total_len: usize) -> Vec<u8> {
+    let mut hdr = [0u8; 512];
+    hdr[..name.len()].copy_from_slice(name);
+    hdr[100..107].copy_from_slice(b"000644 ");
+    hdr[124..136].copy_from_slice(size_field);
+    hdr[148..156].copy_from_slice(b"        ");
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    hdr[148..155].copy_from_slice(format!("{csum:06o}\0").as_bytes());
+    let mut tar = hdr.to_vec();
+    tar.resize(total_len, 0);
+    tar
+}
+
+#[test]
+fn tar_size_field_shows_the_declared_size_of_truncated_entries() {
+    // Regression: the Size Field showed the size clamped to the bytes present, while the entry
+    // summary showed the declared one.
+    let mut huge = [0u8; 12];
+    huge[0] = 0x80; // GNU base-256
+    huge[4..].copy_from_slice(&u64::MAX.to_be_bytes());
+    for (size_field, entry_summary, size_summary) in [
+        (*b"00000000005\0", "Regular File, 5 B", "5 B"),
+        (
+            huge,
+            "Regular File, 18446744073709551615 B (truncated)",
+            "18446744073709551615 B (clamped to 1024 B available)",
+        ),
+    ] {
+        let src = SliceSource::from(build_ustar_entry(b"data.bin", &size_field, 512 + 1024));
+        assert_eq!(sniff(&src), FormatKind::Tar);
+        let mut doc = ParsedDocument::parse(&src, ParseLimits::default());
+        let entry = &doc.roots[0];
+        assert_eq!(entry.name, "Entry data.bin");
+        assert_eq!(entry.summary, entry_summary);
+        let entry_id = entry.id;
+        assert!(doc.expand_node(&src, entry_id));
+        let entry = doc.find_node(entry_id).unwrap();
+        let size = entry
+            .children
+            .iter()
+            .find(|c| c.name == "Size Field")
+            .unwrap();
+        assert_eq!(size.summary, size_summary);
+    }
+}
+
+/// Thin 64-bit Mach-O with an `LC_SEGMENT_64` of `cmdsize` declaring `nsects` sections, followed
+/// by an `LC_UUID`.
+fn build_macho_segment(cmdsize: u32, nsects: u32) -> Vec<u8> {
+    let mut out = vec![0u8; 512];
+    out[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    out[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes()); // arm64
+    out[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+    out[16..20].copy_from_slice(&2u32.to_le_bytes()); // 2 load cmds
+    out[20..24].copy_from_slice(&(cmdsize + 24).to_le_bytes()); // sizeofcmds
+
+    let lc = 32;
+    out[lc..lc + 4].copy_from_slice(&0x19u32.to_le_bytes());
+    out[lc + 4..lc + 8].copy_from_slice(&cmdsize.to_le_bytes());
+    out[lc + 8..lc + 14].copy_from_slice(b"__TEXT");
+    out[lc + 64..lc + 68].copy_from_slice(&nsects.to_le_bytes());
+    for i in 0..nsects as usize {
+        let sec = lc + 72 + i * 80;
+        if sec + 80 > lc + cmdsize as usize {
+            break;
+        }
+        out[sec..sec + 6].copy_from_slice(b"__text");
+        out[sec + 16..sec + 22].copy_from_slice(b"__TEXT");
+    }
+
+    let uuid = lc + cmdsize as usize;
+    out[uuid..uuid + 4].copy_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+    out[uuid + 4..uuid + 8].copy_from_slice(&24u32.to_le_bytes());
+    out
+}
+
+#[test]
+fn macho_sections_stay_inside_their_segment_command() {
+    // Regression: `nsects` section headers were drawn even past the segment's cmdsize, on top of
+    // the next load command.
+    for (cmdsize, shown, note) in [
+        (72 + 2 * 80, 2, ""),
+        (72 + 80, 1, " (only 1 fit in cmdsize)"),
+        (80, 0, " (only 0 fit in cmdsize)"),
+    ] {
+        let src = SliceSource::from(build_macho_segment(cmdsize, 2));
+        assert_eq!(sniff(&src), FormatKind::MachO);
+        let mut doc = ParsedDocument::parse(&src, ParseLimits::default());
+        let cmds_id = doc
+            .roots
+            .iter()
+            .find(|n| n.name == "Load Commands")
+            .unwrap()
+            .id;
+        assert!(doc.expand_node(&src, cmds_id));
+        let cmds = doc.find_node(cmds_id).unwrap();
+        assert_eq!(cmds.children[1].name, "LC_UUID");
+        let seg = &cmds.children[0];
+        assert_eq!(seg.name, "LC_SEGMENT_64 __TEXT");
+        assert_eq!(seg.summary, format!("file @ 0x0 (0 B), 2 sections{note}"));
+        assert_eq!(seg.has_children, shown > 0);
+        let seg_id = seg.id;
+        doc.expand_node(&src, seg_id);
+        let seg = doc.find_node(seg_id).unwrap();
+        assert_eq!(seg.children.len(), shown);
+        for sect in &seg.children {
+            assert_eq!(sect.name, "__TEXT,__text");
+            assert!(sect.offset + sect.length <= seg.offset + seg.length);
+        }
+    }
+}
+
+#[test]
+fn pe_data_directories_stay_inside_the_optional_header() {
+    // Regression: NumberOfRvaAndSizes was capped at 16 but not by SizeOfOptionalHeader, so
+    // section table bytes were shown as data directories.
+    for pe64 in [false, true] {
+        let mut pe = build_test_pe(pe64);
+        // The optional header of the test image has room for two directories.
+        let opt = 0x80 + 4 + 20;
+        let rva_cnt_off = opt + if pe64 { 108 } else { 92 };
+        let dir_off = opt + if pe64 { 112 } else { 96 };
+        pe[rva_cnt_off..rva_cnt_off + 4].copy_from_slice(&16u32.to_le_bytes());
+        pe[dir_off + 8..dir_off + 12].copy_from_slice(&0x3000u32.to_le_bytes());
+        pe[dir_off + 12..dir_off + 16].copy_from_slice(&40u32.to_le_bytes());
+
+        let src = SliceSource::from(pe);
+        let mut doc = ParsedDocument::parse(&src, ParseLimits::default());
+        let opt_id = doc
+            .roots
+            .iter()
+            .find(|n| n.name == "Optional Header")
+            .unwrap()
+            .id;
+        assert!(doc.expand_node(&src, opt_id));
+        let opt_node = doc.find_node(opt_id).unwrap();
+        let names: Vec<&str> = opt_node.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Export Table", "Import Table"]);
+        for dir in &opt_node.children {
+            assert!(dir.offset + dir.length <= opt_node.offset + opt_node.length);
+        }
     }
 }

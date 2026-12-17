@@ -213,11 +213,20 @@ pub(crate) fn expand_load_commands(
                             read_u32(source, cursor + 48, is_le).unwrap_or(0),
                         )
                     };
+                    // Section headers live inside the load command: show only those that fit.
+                    let sect_hdr_size = if seg_is_64 { 80u64 } else { 68u64 };
+                    let fit = (cmdsize - hdr_size) / sect_hdr_size;
+                    let shown = u32::try_from(fit).unwrap_or(u32::MAX).min(nsects);
+                    let fit_note = if shown < nsects {
+                        format!(" (only {shown} fit in cmdsize)")
+                    } else {
+                        String::new()
+                    };
                     let summary = format!(
-                        "file @ 0x{:X} ({filesize} B), {nsects} sections",
+                        "file @ 0x{:X} ({filesize} B), {nsects} sections{fit_note}",
                         base_offset.saturating_add(fileoff)
                     );
-                    if nsects > 0 && cmdsize > hdr_size {
+                    if shown > 0 {
                         children.push(StructureNode::lazy(
                             ids,
                             format!("LC_SEGMENT{} {segname}", if seg_is_64 { "_64" } else { "" }),
@@ -228,7 +237,7 @@ pub(crate) fn expand_load_commands(
                             depth,
                             ExpandToken::MachoSegmentSections {
                                 offset: cursor + hdr_size,
-                                nsects,
+                                nsects: shown,
                                 is_64: seg_is_64,
                                 is_le,
                                 base_offset,

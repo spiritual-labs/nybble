@@ -115,9 +115,12 @@ pub(crate) fn parse_top(
         };
 
         let rva_count = if dirs_rel_off > 0 && opt_avail >= dirs_rel_off {
+            // Entries past SizeOfOptionalHeader would be read from the section table.
+            let fit = (opt_avail - dirs_rel_off) / 8;
             read_u32_le(source, opt_off + dir_count_off)
                 .unwrap_or(0)
                 .min(16)
+                .min(u32::try_from(fit).unwrap_or(u32::MAX))
         } else {
             0
         };
