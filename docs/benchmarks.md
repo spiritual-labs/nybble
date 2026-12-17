@@ -5,6 +5,7 @@
 - **OS:** Darwin 27.2.0 (`arm64`)
 - **CPU:** Apple M4 Pro
 - **RAM:** 48 GiB (`51539607552` bytes)
+- **Nybble version:** `0.9.0` (the exact commit that was measured was not recorded; when you update these numbers, note `git rev-parse --short HEAD` here)
 - **Toolchain:** `rustc 1.97.1` / `cargo 1.97.1` (`--release`, thin LTO, stripped symbols)
 - **GUI / Renderer Stack:** Iced `0.14` (`tiny-skia` software backend only; zero `wgpu` dependency verified via `cargo tree -p nybble-app`)
 - **Release Binary Size (`target/release/nybble`):** `6.5M`
@@ -13,7 +14,7 @@
 
 ## Measured Results
 
-Reproduced via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./target/release/nybble --headless-check`:
+Reproduced via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./target/release/nybble --headless-check` (macOS/BSD `time`; with GNU `time` on Linux use `/usr/bin/time -v`):
 
 | Metric | Measured Result | Target / Notes |
 | :--- | :--- | :--- |
@@ -54,7 +55,8 @@ Reproduced via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./tar
 
 2. **Headless Software-Rendering & 10 GiB Verification**
    ```bash
-   /usr/bin/time -l ./target/release/nybble --headless-check
+   /usr/bin/time -l ./target/release/nybble --headless-check   # macOS / BSD
+   /usr/bin/time -v ./target/release/nybble --headless-check   # Linux (GNU time)
    ```
    Verifies instant 10 GiB sparse-file opening, `nybble-formats` PNG sniffing and region spans, `VirtualScrollMath` 64-bit thumb positioning (`0x0`, `5 GiB`, `EOF - 60 rows`), CPU RGBA8 frame rendering at both `1x` (`622x1232`) and `2x` HiDPI (`1244x2464`), and logical-coordinate pointer hit-testing.
 
@@ -62,4 +64,4 @@ Reproduced via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./tar
    ```bash
    ./target/release/nybble --benchmark
    ```
-   Measures 10-iteration open latency, cold/warm 64 KiB page reads at 5 GiB, 200-frame `1x` and `2x` HiDPI CPU grid rasterization, Mach-O/ELF/PE self-binary parsing, 64 MiB streaming search throughput, 16 MiB aligned streaming diff throughput, and 1 MiB BPS patch roundtrip latency.
+   Measures 10-iteration open latency, cold and warm 4 KiB reads at 5 GiB (each cold read fills a 64 KiB LRU page), 200-frame `1x` and `2x` HiDPI CPU grid rasterization, Mach-O/ELF/PE self-binary parsing, 64 MiB streaming search throughput, 16 MiB aligned streaming diff throughput, and 1 MiB BPS patch roundtrip latency.

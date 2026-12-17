@@ -41,7 +41,7 @@ On Unix/macOS, also confirm no GPU backend crept into the default dependency tre
 
 ## Contributing a Format Schema (`.toml` or `.ksy`)
 
-1. Author a declarative schema in `schemas/<format>.toml`, or convert an existing Kaitai Struct spec offline using:
+1. Author a declarative schema in `schemas/<format>.toml` (the [schema reference](docs/schema-reference.md) describes the language and how to test a schema), or convert an existing Kaitai Struct spec offline using:
    ```bash
    cargo run -p nybble-app -- import-ksy my_format.ksy -o schemas/my_format.toml
    ```
@@ -50,7 +50,10 @@ On Unix/macOS, also confirm no GPU backend crept into the default dependency tre
    cargo run -p nybble-app -- validate-schema schemas/
    ```
 3. Add a synthetic parsing test in `crates/nybble-formats/tests/parsers.rs` covering magic/extension matching and root fields.
-4. Update `packaging/windows/nybble.wxs` if adding a new bundled schema to `schemas/` so Windows MSI builds include it.
+4. Add the file name to the `embed_schemas!` list in `crates/nybble-app/src/builtin_schemas.rs`, which compiles the schemas into `nybble` as built-in schemas. Keep the list in file-name order: a test checks that it names every `schemas/*.toml` file.
+5. Update `packaging/windows/nybble.wxs` if adding a new bundled schema to `schemas/` so Windows MSI builds include it.
+
+**Schemas based on someone else's spec:** if a schema is converted from, or based on, a third-party specification (for example a `.ksy` file from the Kaitai Struct format gallery), give the upstream URL and its license in the pull request, and keep both as comments at the top of the `.toml`. Add them by hand if `import-ksy` did not carry them over. Only specs under a license compatible with `MIT OR Apache-2.0` can be accepted, for example CC0-1.0, MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, or the Unlicense.
 
 ## Fuzzing
 
@@ -77,6 +80,19 @@ python3 -m pip install --require-hashes -r scripts/requirements-release-linux.tx
 
 With `--glibc`, the script fails if the binary needs a newer glibc than the baseline. Without it, the script uses your normal toolchain and the binary requires your machine's glibc. The `.AppImage` is only produced when `appimagetool` is on `PATH`.
 
+## Regenerating README Screenshots
+
+The images in `docs/screenshots/` are rendered headlessly by the same `tiny-skia` CPU renderer the app uses, so no display is needed. The script needs [Pillow](https://pypi.org/project/pillow/) 9.1 or newer (install it inside a Python virtual environment):
+
+```bash
+python3 -m pip install pillow
+python3 scripts/generate-screenshots.py
+```
+
+It runs the ignored `render_readme_screenshots` test (`cargo test --release -p nybble-app render_readme_screenshots -- --ignored --nocapture`) and overwrites the PNGs in `docs/screenshots/`. Shortcut labels follow the platform you render on (`Cmd` on macOS, `Ctrl` elsewhere), and the committed images were rendered on macOS, so review the new images before committing them.
+
 ## Licensing
 
-By contributing to Nybble, you agree that your contributions will be dual-licensed under the terms of both the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)) and the **MIT License** ([LICENSE-MIT](LICENSE-MIT)), at the user's option.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Nybble by you, as defined in the Apache-2.0 license, shall be dual licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at the licensee's option, without any additional terms or conditions.
+
+Only submit code, schemas, and assets that you wrote yourself or that are available under a license compatible with `MIT OR Apache-2.0`, and identify the source and license of any third-party material in your pull request.

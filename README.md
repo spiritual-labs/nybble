@@ -4,12 +4,12 @@
 
 # Nybble
 
-**A fast, lightweight, cross-platform hex editor in 100% Safe Rust with zero-config binary structure parsing and no GPU requirement.**
+**A fast, lightweight, cross-platform hex editor written in safe Rust, with zero-config binary structure parsing and no GPU requirement.**
 
 [![CI](https://github.com/spiritual-labs/nybble/actions/workflows/ci.yml/badge.svg)](https://github.com/spiritual-labs/nybble/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/spiritual-labs/nybble?color=88C0D0)](https://github.com/spiritual-labs/nybble/releases)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-5E81AC.svg)](LICENSE-MIT)
-[![Rust 2024 · Safe](https://img.shields.io/badge/rust-2024%20%7C%20forbid(unsafe__code)-EBCB8B.svg)](Cargo.toml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-5E81AC.svg)](#license)
+[![Rust 2024 · Safe](https://img.shields.io/badge/rust-2024%20%7C%20forbid(unsafe__code)-EBCB8B.svg)](CONTRIBUTING.md#project-principles)
 [![CPU Software Renderer](https://img.shields.io/badge/renderer-Iced%200.14%20tiny--skia%20(zero%20wgpu)-A3BE8C.svg)](docs/benchmarks.md)
 
 [Features](#features) · [Visual Tour](#visual-tour) · [Formats & Schemas](#supported-formats--schemas) · [Benchmarks](#benchmarks) · [CLI & CI](#cli--ci-pipelines) · [Install](#installation) · [Architecture](#architecture) · [Shortcuts](#keyboard-shortcuts)
@@ -28,28 +28,30 @@
 
 ---
 
-Designed as a modern, open-source spiritual successor to **HxD**, **Nybble** opens 4 KB headers and 50 GB disk images instantaneously using a paged 64 KiB LRU piece table, renders crisply on CPUs alone via Iced `tiny-skia` and Noto Sans Mono (working reliably inside VMs, containers, and Remote Desktop), and pairs a calm multi-tab desktop UI with a scriptable headless CLI.
+Inspired by classic editors like **HxD**, **Nybble** opens 4 KB headers and 50 GB disk images instantly using a piece table over a paged 64 KiB LRU reader, renders crisply on the CPU alone via Iced `tiny-skia` and Noto Sans Mono (so it works inside VMs, containers, and Remote Desktop), and pairs a calm multi-tab desktop UI with a scriptable headless CLI.
 
 | 10 GiB Open Latency | CPU Hex Grid Ceiling | Zero-Config + Schemas | Memory & GPU Safety |
 | :---: | :---: | :---: | :---: |
-| **`0.030 ms`** mean | **`851 FPS`** `1x` · **`226 FPS`** `2x` HiDPI | **18+ parsers · 11 `.toml` · `.ksy`** | **`#![forbid(unsafe_code)]`** |
-| 64 KiB LRU paged I/O (`O(1)` startup) | Zero `wgpu`, Vulkan, Metal, or DX12 | Auto-detect, bitfields & checksum repair | CPU-only `~35.5 MiB` max RSS (10 GiB check) |
+| **`0.030 ms`** mean | **`851 FPS`** `1x` · **`226 FPS`** `2x` HiDPI | **18 parsers · 11 `.toml` schemas** | **`#![forbid(unsafe_code)]`** |
+| 64 KiB LRU paged I/O (`O(1)` startup) | Zero `wgpu`, Vulkan, Metal, or DX12 | Auto-detect, `.ksy` import, checksum repair | CPU-only `~35.5 MiB` max RSS (10 GiB check) |
+
+<sub>Measured on an Apple M4 Pro; see [Benchmarks](#benchmarks).</sub>
 
 ---
 
 ## Features
 
-### Instant 50 GB Editing & Calibrated Grid
-- **Zero-copy paged piece table:** Opens multi-gigabyte images in sub-millisecond time (`55.3 us` cold / `0.08 us` warm `4 KiB` reads at `5 GiB`) with atomic safe writes, Undo/Redo, Revert to Saved, and Insert/Overwrite (`Cmd/Ctrl+I`).
-- **Configurable CPU glyph-atlas viewport:** Crisp Noto Sans Mono grid supporting `8 / 16 / 32` bytes per row, `1 / 2 / 4 / 8` byte grouping, hex/decimal offsets, virtual base address rebasing (`--base-address`), `ASCII / Latin-1 / UTF-16LE / UTF-16BE / EBCDIC` text columns, and `Cmd+=` / `-` / `0` font zoom (`Normal`, `Medium`, `Large`).
-- **Orientation & navigation:** `64-bit` (`u64`/`f64`) virtual scrollbar without `f32` precision collapse, 256-bucket **Overview Minimap**, persistent colored range **Bookmarks**, **Dual-Pane Split View**, per-tab **Jump Back/Forward** (`Cmd+[` / `Cmd+]`), **Select Block** (`Cmd+E`), range expressions (`0x10..0x40`, `0x10 +64`), and one-click **Follow Pointer** for `u32`/`u64` targets.
-- **Multi-tab & portable workspaces:** Multi-file tabs (`Cmd+N` New Empty File, `Cmd+T`, `Cmd+W`, `Ctrl+Tab`), optional session restore, and portable `.nybble-workspace.toml` workspace files.
+### Instant 50 GB Editing & Configurable Grid
+- **Copy-on-write piece table over paged I/O:** Opens multi-gigabyte images in sub-millisecond time through a 64 KiB-page LRU reader (`55.3 us` cold / `0.08 us` warm `4 KiB` reads at `5 GiB`), with atomic safe writes, Undo/Redo, Revert to Saved, and Insert/Overwrite (`Cmd/Ctrl+I`).
+- **Configurable CPU glyph-atlas viewport:** Crisp Noto Sans Mono grid supporting `8 / 16 / 32` bytes per row, `1 / 2 / 4 / 8` byte grouping, hex/decimal offsets, virtual base address rebasing (`--base-address`), `ASCII / Latin-1 / UTF-16LE / UTF-16BE / EBCDIC` text columns, and `Cmd/Ctrl+=` / `-` / `0` font zoom (`Normal`, `Medium`, `Large`).
+- **Orientation & navigation:** `64-bit` (`u64`/`f64`) virtual scrollbar without `f32` precision collapse, 256-bucket **Overview Minimap**, persistent colored range **Bookmarks**, **Dual-Pane Split View**, per-tab **Jump Back/Forward** (`Cmd/Ctrl+[` / `Cmd/Ctrl+]`), **Select Block** (`Cmd/Ctrl+E`), range expressions (`0x10..0x40`, `0x10 +64`), and one-click **Follow Pointer** for `u32`/`u64` targets.
+- **Multi-tab & portable workspaces:** Multi-file tabs (`Cmd/Ctrl+N` New Empty File, `Cmd/Ctrl+T`, `Cmd/Ctrl+W`, `Ctrl+Tab`), optional session restore, and portable `.nybble-workspace.toml` workspace files.
 
 ### Zero-Config Parsing, Safety & Custom Schemas
-- **Automatic structure detection:** Magic-byte sniffing + panic-free, depth-capped lazy tree parsing (`PNG`, `ZIP/ZIP64`, `PE`, `ELF`, `Mach-O`, `SQLite`, `MP4`, `PDF`, `WAV`, `WASM`, `PCAP/PCAPNG`, `TAR`, `GZIP`, `Zstd`, `JPEG`, `WebP`, `GIF`, plus explicit `Protobuf`).
+- **Automatic structure detection:** Magic-byte sniffing + depth-capped, fuzz-tested lazy tree parsing (`PNG`, `ZIP/ZIP64`, `PE`, `ELF`, `Mach-O`, `SQLite`, `MP4`, `PDF`, `WAV`, `WASM`, `PCAP/PCAPNG`, `TAR`, `GZIP`, `Zstd`, `JPEG`, `WebP`, `GIF`, plus opt-in `Protobuf`), and 11 built-in TOML schemas (`BMP`, `DDS`, `FLAC`, `ICO`, `MBR`, `MIDI`, `NES`, `OGG`, `QOI`, `TGA`, `UF2`).
 - **Pre-Save Integrity Repair Checklist:** Automatically flags and repairs stale `PNG` chunk CRC32s, `PE` header checksums, `WAV` RIFF sizes, `TAR` octal checksums, and TOML `verify` fields in a single undoable step.
-- **User Schema Manager & Kaitai Struct `.ksy` importer:** Drop custom `.toml` schemas into your config directory, scaffold starter schemas from any open binary, or convert offline **Kaitai Struct (`.ksy`)** specs into deterministic Nybble `.toml` schemas via UI or CLI.
-- **Watch Mode & Settings:** Opt-in `--watch` auto-reload banner with byte delta attribution for firmware/compiler builds, plus a persistent Settings modal (`Cmd+,`) with **`Low` (`4 MiB`) / `Balanced` (`16 MiB`) / `High` (`64 MiB`)** Memory Budget profiles and live page-cache controls.
+- **User Schema Manager & Kaitai Struct `.ksy` importer:** Drop custom `.toml` schemas into the `schemas/` folder of your [config directory](#configuration--data), scaffold starter schemas from any open binary, or convert offline **Kaitai Struct (`.ksy`)** specs into deterministic Nybble `.toml` schemas via UI or CLI.
+- **Watch Mode & Settings:** Opt-in `--watch` auto-reload banner with byte delta attribution for firmware/compiler builds, plus a persistent Settings modal (`Cmd/Ctrl+,`) with **`Low` (`4 MiB`) / `Balanced` (`16 MiB`) / `High` (`64 MiB`)** Memory Budget profiles and live page-cache controls.
 
 ### Deep Inspection, Search & Binary Transforms
 - **Editable Data Inspector & Stats:** Live `u8`..`i64`, `f16`/`f32`/`f64`, timestamps, UUID/GUID, ULEB128/SLEB128, RGBA color swatch, clickable bit toggles, whole-file or selection multi-hashes (**BLAKE3**, **SHA-512**, **SHA-256**, **SHA-1**, **MD5**, **Adler-32**, **CRC-16/32/32C/64** & custom CRC), Shannon entropy, and CPU-rendered 256-bin **Byte Histogram**.
@@ -57,7 +59,7 @@ Designed as a modern, open-source spiritual successor to **HxD**, **Nybble** ope
 - **Multi-format Copy / Smart Paste & Transforms:** Context-menu & shortcut copy as `Hex`, `C`, `Rust`, `Python`, `Go`, `Base64`, `Intel HEX`, `S-Record`, **`xxd` Hex Dump**, or **Markdown table**, plus Fill/Insert Block, XOR/ADD/shift/byte-swap transforms, Slice, Split, and Concatenate.
 
 ### Side-by-Side Binary Diff, Merge & Patching
-- **Diff with any file, tab, or unsaved changes:** Structural, Myers, or aligned streaming diff (`4.95 GiB/s`, `O(1)` memory) with synchronized scrolling, right-click diff copy, **Diff Hunks Drawer** (`F8`/`Shift+F8`), and single-undo `Merge -> L`.
+- **Diff with any file, tab, or unsaved changes:** Structural (anchor-based insert/delete) or aligned streaming diff (`4.95 GiB/s`, `O(1)` memory) with synchronized scrolling, right-click diff copy, **Diff Hunks Drawer** (`F8`/`Shift+F8`), and single-undo `Merge -> L`.
 - **Verified & portable patch export:** Export or apply **BPS** (verified CRC32 source/target/patch), **IPS** (legacy fixed-offset overwrites), or **Unified Hex** (`.hexpatch` text review diffs).
 
 ---
@@ -100,7 +102,7 @@ Designed as a modern, open-source spiritual successor to **HxD**, **Nybble** ope
 </table>
 
 <details>
-<summary><strong>Preview Light Theme screenshot</strong> (<code>ThemeMode::Light</code> &amp; High Contrast also included)</summary>
+<summary><strong>Preview Light Theme screenshot</strong> (Light and High Contrast themes are also included)</summary>
 <br />
 <img src="docs/screenshots/hero-light.png" width="100%" alt="Nybble in Light Theme showing PNG structure tree and bookmarks" />
 </details>
@@ -109,21 +111,28 @@ Designed as a modern, open-source spiritual successor to **HxD**, **Nybble** ope
 
 ## Supported Formats & Schemas
 
-All parsing is pure safe Rust (`#![forbid(unsafe_code)]`), non-Turing-complete, depth-capped, and resilient against malformed inputs.
+Nybble's own parsers are safe Rust (`#![forbid(unsafe_code)]`) and depth-capped, and the schema language is non-Turing-complete. The parsers are fuzzed with `cargo-fuzz` (including a scheduled smoke run in CI), and a panic on crafted input is treated as a security bug (see [SECURITY.md](SECURITY.md)).
 
-| Category | Built-in Zero-Config Parsers (`18`) | Bundled Declarative `.toml` Schemas (`11`) |
+| Category | Built-in Parsers (`18`) | Built-in `.toml` Schemas (`11`) |
 | :--- | :--- | :--- |
 | **Executables & Bytecode** | `PE / COFF`, `ELF`, `Mach-O` (incl. Fat), `WebAssembly` | — |
 | **Media & Graphics** | `PNG`, `JPEG`, `WebP`, `GIF`, `MP4 / ISO-BMFF`, `WAV / RIFF` | [`bmp`](schemas/bmp.toml), [`dds`](schemas/dds.toml), [`flac`](schemas/flac.toml), [`ico`](schemas/ico.toml), [`midi`](schemas/midi.toml), [`ogg`](schemas/ogg.toml), [`qoi`](schemas/qoi.toml), [`tga`](schemas/tga.toml) |
 | **Archives & Streams** | `ZIP / ZIP64`, `TAR`, `GZIP`, `Zstandard` | — |
-| **Databases, Firmware & Disk** | `SQLite 3`, `PDF`, `PCAP / PCAPNG`, `Protobuf` (`--format protobuf`) | [`mbr`](schemas/mbr.toml), [`nes`](schemas/nes.toml), [`uf2`](schemas/uf2.toml) |
+| **Databases, Firmware & Disk** | `SQLite 3`, `PDF`, `PCAP / PCAPNG`, `Protobuf` (opt-in: `--format protobuf`) | [`mbr`](schemas/mbr.toml), [`nes`](schemas/nes.toml), [`uf2`](schemas/uf2.toml) |
 
-Custom formats take minutes to define in readable TOML (with bitfields, enums, little/big endianness, computed expressions, and `verify` checksums) or import directly from **Kaitai Struct (`.ksy`)** files:
+Every format except Protobuf is detected automatically, by magic bytes or, for TGA, by file extension; Protobuf data has no signature, so it is opt-in. The 11 schemas are compiled into the binary and need no setup either; their sources live in [`schemas/`](schemas). Your own schemas are tried before them, and a user schema with the same `id` replaces the built-in one.
+
+Custom formats take minutes to define in readable TOML (with bitfields, enums, little/big endianness, field references such as `len_from` / `count_from` / `offset_from`, and `verify` checksums), or can be converted from **Kaitai Struct (`.ksy`)** files:
 
 ```bash
-nybble import-ksy my_protocol.ksy -o ~/.config/nybble/schemas/my_protocol.toml
-nybble validate-schema ~/.config/nybble/schemas/
+nybble import-ksy my_protocol.ksy -o my_protocol.toml
+nybble validate-schema my_protocol.toml
+nybble inspect capture.bin --schema my_protocol.toml
 ```
+
+To load a schema automatically, copy it into the `schemas/` folder of your config directory (`~/.config/nybble/schemas/` on Linux and macOS, `%APPDATA%\nybble\schemas\` on Windows; see [Configuration & data](#configuration--data)). The GUI's Schema Manager can also import `.ksy` files straight into that folder.
+
+The [schema reference](docs/schema-reference.md) describes every key and field kind, how Nybble picks a schema for a file, the limits, and how to test a schema.
 
 <details>
 <summary><strong>Example declarative schema:</strong> <code>schemas/qoi.toml</code></summary>
@@ -163,6 +172,22 @@ color = "metadata"
 4 = "RGBA"
 
 [[fields]]
+name = "Colorspace"
+kind = "u8"
+color = "metadata"
+
+[fields.enum_values]
+0 = "sRGB + linear alpha"
+1 = "All channels linear"
+
+[[fields]]
+name = "Encoded Pixels"
+kind = "bytes"
+len_to_eof = true
+trim_end = 8
+color = "payload"
+
+[[fields]]
 name = "End Marker"
 kind = "bytes"
 len = 8
@@ -175,7 +200,7 @@ color = "footer"
 
 ## Benchmarks
 
-Measured via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./target/release/nybble --headless-check` on Apple M4 Pro (macOS `arm64`, 6.5 MB stripped `--release` binary, `tiny-skia` software renderer only):
+Measured via `./target/release/nybble --benchmark` and `/usr/bin/time -l ./target/release/nybble --headless-check` (GNU `time` on Linux: `/usr/bin/time -v`) on an Apple M4 Pro (macOS `arm64`, 6.5 MB stripped `--release` binary, `tiny-skia` software renderer only). Expect different numbers on other hardware:
 
 | Workload | Measured Result | Notes |
 | :--- | :--- | :--- |
@@ -194,7 +219,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the complete table, cross-platf
 
 ## CLI & CI Pipelines
 
-Every core workflow works both interactively in the GUI and scriptably in CI/shell pipelines (with `-` stdin support across `inspect`, `hash`, `search`, `strings`, and `dump`):
+Most inspection, diff/patch, hashing, and search workflows are also scriptable in CI/shell pipelines (`-` reads stdin for `inspect`, `hash`, `search`, `strings`, `dump`, `slice`, and `split`). Running `nybble` without a subcommand opens the GUI, which needs a graphical session; the subcommands run headless. On Windows, `nybble` in cmd or PowerShell runs the console build `nybble.com` (see [Installation](#installation)).
 
 ```bash
 # Launch GUI with file offsets, firmware base addresses, live build watch mode, or multi-tab diff
@@ -206,7 +231,7 @@ nybble --workspace session.nybble-workspace.toml
 # Headless inspection, JSON output, and C / Rust #[repr(C, packed)] / CSV struct export
 nybble inspect target/release/nybble --json --depth 2
 nybble inspect packaging/icons/nybble-512.png --export rust
-nybble inspect header.bin --schema schemas/ --export c
+nybble inspect header.bin --schema my_format.toml --export c
 
 # Container-attributed binary diff CI gate, Markdown diff summary, and verified BPS patching
 nybble diff base.bin target.bin --attribute-sections --max-delta-bytes 4096 --export fix.bps --json
@@ -215,12 +240,14 @@ nybble patch base.bin fix.bps -o patched.bin
 
 # Streaming hashing, regex / typed numeric search, xxd / Markdown dumps, strings, and slicing
 nybble hash firmware.bin --crc-preset crc32c --json
-nybble search firmware.bin --regex "\x89PNG.{4}[A-Z]+" --json
+nybble search firmware.bin --regex "(?s)\x89PNG\r\n\x1a\n.{4}IHDR" --json
 nybble search firmware.bin --type u32 --value 0x11223344 --endian be --json
 nybble dump packaging/icons/nybble-512.png --offset 0 --length 48 --markdown
 nybble strings firmware.bin --min-len 6 --json
 nybble slice firmware.bin --offset 0x100 --length 256 -o header.bin
 ```
+
+The `--regex` example finds PNG images embedded in a firmware image. Patterns match raw bytes: write arbitrary byte values as `\xHH` (other characters match their UTF-8 encoding). Start the pattern with `(?s)` if `.` should also match newline bytes (`0x0A`), or with `(?i)` (or pass `-i`) for ASCII case-insensitive matching; `^` / `$` anchors are not supported.
 
 <details>
 <summary><strong>Sample real output:</strong> <code>nybble dump ... --markdown</code> &amp; <code>nybble inspect ... --export rust</code></summary>
@@ -246,8 +273,17 @@ pub struct Nybble512Png {
     pub ihdr_chunk_data_height: u32, // @ 0x14 (4 B): 512 px
     pub ihdr_chunk_data_bit_depth: u8, // @ 0x18 (1 B): 8
     pub ihdr_chunk_data_color_type: u8, // @ 0x19 (1 B): 6
+    pub ihdr_chunk_data_compression: u8, // @ 0x1A (1 B): 0
+    pub ihdr_chunk_data_filter: u8, // @ 0x1B (1 B): 0
+    pub ihdr_chunk_data_interlace: u8, // @ 0x1C (1 B): 0
     pub ihdr_crc32: u32, // @ 0x1D (4 B): 0xF478D4FA [OK]
-    ...
+    pub idat_length: u32, // @ 0x21 (4 B): 11138 bytes
+    pub idat_chunk_type: u32, // @ 0x25 (4 B): IDAT
+    pub idat_chunk_data: [u8; 11138], // @ 0x29 (11138 B): 11138 bytes
+    pub idat_crc32: u32, // @ 0x2BAB (4 B): 0x44B5220A [OK]
+    pub iend_length: u32, // @ 0x2BAF (4 B): 0 bytes
+    pub iend_chunk_type: u32, // @ 0x2BB3 (4 B): IEND
+    pub iend_crc32: u32, // @ 0x2BB7 (4 B): 0xAE426082 [OK]
 }
 ```
 
@@ -257,22 +293,38 @@ pub struct Nybble512Png {
 
 ## Installation
 
-Prebuilt native bundles (`.dmg` universal macOS, `.AppImage`/`.tar.gz` Linux, `.msi`/`.zip` Windows), SHA-256 checksums, and rendered package-manager manifests (`nybble-v*-package-manifests.tar.gz`) are published on [GitHub Releases](https://github.com/spiritual-labs/nybble/releases). Manifest templates (`@VERSION@` / `@SHA256_*@`) are maintained under [`packaging/manifests`](packaging/manifests):
+[GitHub Releases](https://github.com/spiritual-labs/nybble/releases) is currently the only install channel. Each release has prebuilt native bundles (`.dmg` universal macOS, `.AppImage`/`.tar.gz` Linux, `.msi`/`.zip` Windows), SHA-256 checksums, and rendered package-manager manifests (`nybble-v*-package-manifests.tar.gz`). The package-manager channels below are **planned but not published yet**, so `brew`, `winget`, `scoop`, AUR helpers, and `flatpak` will not find Nybble. Their manifest templates (`@VERSION@` / `@SHA256_*@`) are maintained under [`packaging/manifests`](packaging/manifests):
 
-| Platform / Manager | Package / Bundle | Location / Template |
+| Platform / Manager | Package / Bundle | Status / Template |
 | :--- | :--- | :--- |
-| **macOS / Linux / Windows** | Native `.dmg`, `.AppImage`, `.msi`, `.zip` archives | [GitHub Releases](https://github.com/spiritual-labs/nybble/releases) |
-| **Homebrew (macOS & Linux)** | Formula `nybble` · macOS Cask `nybble` | [`nybble.rb`](packaging/manifests/homebrew/nybble.rb) · [`nybble-cask.rb`](packaging/manifests/homebrew/nybble-cask.rb) |
-| **WinGet (Windows)** | `SpiritualLabs.Nybble` | [`SpiritualLabs.Nybble.yaml`](packaging/manifests/winget/SpiritualLabs.Nybble.yaml) |
-| **Scoop (Windows)** | `nybble` | [`nybble.json`](packaging/manifests/scoop/nybble.json) |
-| **Arch Linux (AUR)** | `nybble-bin` | [`PKGBUILD`](packaging/manifests/aur/PKGBUILD) |
-| **Flathub (Linux)** | `io.github.spiritual_labs.Nybble` | [`io.github.spiritual_labs.Nybble.yml`](packaging/manifests/flathub/io.github.spiritual_labs.Nybble.yml) |
+| **macOS / Linux / Windows** | Native `.dmg`, `.AppImage`, `.tar.gz`, `.msi`, `.zip` | **Available** on [GitHub Releases](https://github.com/spiritual-labs/nybble/releases) |
+| **Homebrew (macOS & Linux)** | Formula · macOS Cask | Planned · [`nybble.rb`](packaging/manifests/homebrew/nybble.rb) · [`nybble-cask.rb`](packaging/manifests/homebrew/nybble-cask.rb) |
+| **WinGet (Windows)** | Package manifest | Planned · [`SpiritualLabs.Nybble.yaml`](packaging/manifests/winget/SpiritualLabs.Nybble.yaml) |
+| **Scoop (Windows)** | App manifest | Planned · [`nybble.json`](packaging/manifests/scoop/nybble.json) |
+| **Arch Linux (AUR)** | Binary package | Planned · [`PKGBUILD`](packaging/manifests/aur/PKGBUILD) |
+| **Flathub (Linux)** | Flatpak | Planned · [`io.github.spiritual_labs.Nybble.yml`](packaging/manifests/flathub/io.github.spiritual_labs.Nybble.yml) |
 
-**Linux requirements:** the prebuilt `x86_64` Linux binaries (`.tar.gz`, `.AppImage`) need **glibc 2.28 or newer** (Debian 10+, Ubuntu 20.04+, RHEL / AlmaLinux / Rocky 8+, Fedora 29+, Arch). The GUI loads the desktop's windowing libraries at runtime: `libxkbcommon`, plus `libX11`, `libXcursor`, `libXi` and `libxkbcommon-x11` on X11, or `libwayland-client` on Wayland. Desktop installs normally have them; on minimal systems install `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`). The CLI subcommands need only glibc.
+**Linux requirements:** the prebuilt `x86_64` Linux binaries (`.tar.gz`, `.AppImage`) need **glibc 2.28 or newer** (Debian 10+, Ubuntu 20.04+, RHEL / AlmaLinux / Rocky 8+, Fedora 29+, Arch). The GUI needs a Wayland or X11 session and loads the desktop's libraries at runtime: `libxkbcommon`, plus `libX11`, `libX11-xcb`, `libXcursor`, `libXi` and `libxkbcommon-x11` on X11, or `libwayland-client` on Wayland. File dialogs go through `xdg-desktop-portal` (via `libdbus`), with `zenity` as a fallback. Desktop installs normally have all of these; on minimal systems install `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`). The CLI subcommands need only glibc.
+
+**Windows:** releases ship `nybble.exe` (the GUI) next to `nybble.com` (a console build for the command line); in cmd or PowerShell, `nybble <command>` runs `nybble.com`, so output and exit codes reach your terminal.
 
 ### Build & Verify from Source
 
-Requires Rust `1.92+` (`edition = "2024"`):
+Requires Rust `1.92+` (`edition = "2024"`). On Debian/Ubuntu, install the GUI build dependencies first:
+
+```bash
+sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+```
+
+The crates are not published on crates.io. To build and install the `nybble` binary (into `~/.cargo/bin`) straight from this repository:
+
+```bash
+cargo install --locked --git https://github.com/spiritual-labs/nybble nybble-app
+```
+
+On Windows, `cargo install` builds the GUI `nybble.exe`, whose commands print nothing in a terminal: add `--features console` for a command-line build, or use the release `.zip` or `.msi`, which ship both `nybble.exe` and `nybble.com`.
+
+Or clone it to run the tests and the headless self-check first:
 
 ```bash
 git clone https://github.com/spiritual-labs/nybble.git
@@ -283,13 +335,33 @@ cargo run --release -p nybble-app -- --headless-check
 cargo run --release -p nybble-app
 ```
 
+### Configuration & data
+
+Nybble keeps its settings and your user data in one config directory:
+
+| OS | Config directory |
+| :--- | :--- |
+| **Linux & macOS** | `$XDG_CONFIG_HOME/nybble`, or `~/.config/nybble` when `XDG_CONFIG_HOME` is unset or empty |
+| **Windows** | `%APPDATA%\nybble` (usually `C:\Users\<you>\AppData\Roaming\nybble`) |
+
+Set the `NYBBLE_CONFIG_DIR` environment variable to use a different directory, for example for a portable setup, or point it at an empty directory in CI so that your own schemas cannot change the output (`NYBBLE_CONFIG_DIR="$(mktemp -d)" nybble inspect firmware.bin --json`). Settings (`Cmd/Ctrl+,`) shows the directory in use, with **Open Folder** and **Copy Path** buttons.
+
+| Path | Contents |
+| :--- | :--- |
+| `config.toml` | Settings (theme, grid layout, text encoding, endianness, edit and safety defaults, session restore, Watch interval, memory profile) and the paths of the 8 most recently opened files |
+| `schemas/` | Your own `.toml` schemas, loaded automatically by the GUI, `inspect`, and `diff --attribute-sections`. The Schema Manager saves new and imported schemas here, and a schema with the same `id` as a built-in one replaces it |
+| `bookmarks/` | Bookmarks, one `.toml` file per bookmarked file, named after a hash of that file's full path |
+| `last-session.nybble-workspace.toml` | The tabs to reopen on launch, kept only while **Session Restore** is on |
+
+To reset, use **Reset Defaults** (keeps the recent-files list) or **Clear Recent** in Settings, or quit Nybble and delete `config.toml` or the whole directory; deleting the directory also removes your schemas, bookmarks, and saved session. Nybble starts with default settings when `config.toml` is missing.
+
 ---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Core["nybble-core\nPiece Table · 64 KiB LRU I/O\nSIMD/Regex Search · Hashes · Diff/Patch"] --> Formats["nybble-formats\n18 Zero-Config Parsers\nTOML Schemas · .ksy Importer · Integrity Repair"]
+    Core["nybble-core\nPiece Table · 64 KiB LRU I/O\nSIMD/Regex Search · Hashes · Diff/Patch"] --> Formats["nybble-formats\n18 Built-in Parsers\nTOML Schemas · .ksy Importer · Integrity Repair"]
     Core --> App["nybble-app\nIced tiny-skia CPU GUI\nRGBA8 Glyph Grid · Scriptable CLI"]
     Formats --> App
 ```
@@ -297,13 +369,13 @@ flowchart LR
 | Crate | Purpose | License |
 | :--- | :--- | :--- |
 | [`nybble-core`](crates/nybble-core) | Piece table, 64 KiB LRU paged I/O, streaming SIMD / wildcard / UTF-16 / typed numeric / linear-time regex search & strings extractor, bitwise & fill transforms, BLAKE3 / SHA-512 / SHA-256 / SHA-1 / MD5 / custom CRC & 256-bin histogram stats, rich Data Inspector, multi-format copy & smart paste (`Hex`, `C`, `Rust`, `Python`, `Go`, `Base64`, `Intel HEX`, `S-Record`, `xxd`, Markdown), binary diff & IPS/BPS/Unified-Hex patch engine | `MIT OR Apache-2.0` |
-| [`nybble-formats`](crates/nybble-formats) | Magic-byte sniffer + lazy, depth-capped, panic-free parsers (18 formats + explicit Protobuf) + 11 curated TOML schemas with bitfields & checksum verify/repair + offline Kaitai Struct (`.ksy`) importer + container/schema integrity repair + C struct / Rust `#[repr(C, packed)]` / CSV layout exporter + two-way tree editing + `cargo-fuzz` targets | `MIT OR Apache-2.0` |
+| [`nybble-formats`](crates/nybble-formats) | Magic-byte sniffer + lazy, depth-capped, fuzz-tested parsers (18 formats + explicit Protobuf) + declarative TOML schema engine with bitfields & checksum verify/repair + offline Kaitai Struct (`.ksy`) importer + container/schema integrity repair + C struct / Rust `#[repr(C, packed)]` / CSV layout exporter + two-way tree editing + `cargo-fuzz` targets | `MIT OR Apache-2.0` |
 | [`nybble-app`](crates/nybble-app) | Iced 0.14 `tiny-skia` GUI + custom CPU Noto Sans Mono glyph-atlas hex grid (`1/2/4/8` grouping, virtual base address, ASCII/Latin-1/UTF-16/EBCDIC), Settings & Memory Budget profiles, Command Palette & anomaly switcher, Watch Mode, Pre-Save Integrity Checklist, Schema Manager, Diff-to-Tab, Context Menu, Split View, Histogram, Minimap, Bookmarks, Workspaces & full CLI (`-` stdin support) | `MIT OR Apache-2.0` |
 
 ### GUI Stack Choice
 
 Nybble commits to **Iced 0.14 (`tiny-skia` CPU software renderer)** paired with a **custom CPU RGBA8 glyph-atlas hex grid** (`noto-sans-mono-bitmap`):
-- Uniform permissive `MIT OR Apache-2.0` licensing across the entire workspace.
+- Permissive licensing: Nybble's own crates are `MIT OR Apache-2.0`, and the bundled hex-grid glyphs derive from Noto Sans Mono (SIL Open Font License 1.1).
 - Zero `wgpu` / Vulkan / Metal / DX12 dependency in default builds—predictable startup and crisp rendering inside VMs, containers, and RDP sessions.
 - Custom 64-bit (`u64` / `f64`) virtual scrollbar avoiding `f32` coordinate precision collapse past ~13 MB.
 
@@ -317,7 +389,7 @@ Nybble supports three binary/text patch formats when exporting diffs or patching
 | :--- | :--- | :--- | :--- |
 | **BPS (Verified Binary)** | `.bps` | Stores overwrites, inserts, and deletes compactly for files of any size, plus CRC32 checks on the source, target, and patch itself. | **Recommended default** for sharing reliable binary patches that refuse to corrupt the wrong file. |
 | **IPS (Legacy Binary)** | `.ips` | Stores simple fixed-offset overwrites (plus RLE fills) without length shifting or checksum verification; capped at 16 MiB (`0xFFFFFF`). | Compatibility with older ROM hacking and legacy firmware tools. |
-| **Unified Hex (Text Diff)** | `.hexpatch` | Plain-text hunk diff showing original and new hex bytes with surrounding context. | Code review, documentation, git diffs, and human inspection before applying. |
+| **Unified Hex (Text Diff)** | `.hexpatch` | Plain-text hunk diff listing the original (`-`) and new (`+`) hex bytes of each changed range, without surrounding context lines. | Code review, documentation, git diffs, and human inspection before applying. |
 
 ---
 
@@ -351,19 +423,21 @@ To keep startup instant, memory usage low, and maintenance sustainable, the foll
 
 ---
 
-## Roadmap
+## History
 
-- **v0.9 — Preflight Safety, Settings & Ecosystem (Current):** Keyboard-first Command Palette & anomaly quick-switcher (`Cmd+K`), Pre-Save Integrity Repair Checklist, Opt-In Live Watch Mode (`--watch`), C struct / Rust `#[repr(C, packed)]` / CSV layout exporter, in-app Schema Manager & offline Kaitai Struct (`.ksy`) importer, 11 bundled `.toml` schemas (`flac`, `dds`, `uf2`, `mbr`, `tga` added), whole-file hashing, Diff-to-Tab, right-click Context Menu, New Empty File tabs (`Cmd+N`), persistent Settings & Memory Budget profiles (`Cmd+,`), `Select Block`, jump Back/Forward history, `Follow Pointer`, font zoom, session restore, Revert to Saved, linear-time Regex search, and `xxd` / Markdown hex dump export.
+The 0.9 series is Nybble's first public release; the earlier milestones were internal development stages and were not published as separate releases. Next up: publishing to the package managers listed under [Installation](#installation).
+
+- **v0.9 — Pre-Save Safety, Settings & Ecosystem (first public release):** Keyboard-first Command Palette & anomaly quick-switcher (`Cmd/Ctrl+K`), Pre-Save Integrity Repair Checklist, Opt-In Live Watch Mode (`--watch`), C struct / Rust `#[repr(C, packed)]` / CSV layout exporter, in-app Schema Manager & offline Kaitai Struct (`.ksy`) importer, 11 `.toml` schemas (`flac`, `dds`, `uf2`, `mbr`, `tga` added), whole-file hashing, Diff-to-Tab, right-click Context Menu, New Empty File tabs (`Cmd/Ctrl+N`), persistent Settings & Memory Budget profiles (`Cmd/Ctrl+,`), `Select Block`, jump Back/Forward history, `Follow Pointer`, font zoom, session restore, Revert to Saved, linear-time Regex search, and `xxd` / Markdown hex dump export.
 
 <details>
 <summary><strong>Earlier milestones: v0.1 – v0.8</strong></summary>
 
-- **v0.1 — HxD Daily-Driver Baseline:** Piece table + 64 KiB LRU cache, CPU RGBA8 software grid, SIMD search, 5 built-in parsers.
+- **v0.1 — Daily-Driver Baseline:** Piece table + 64 KiB LRU cache, CPU RGBA8 software grid, SIMD search, 5 built-in parsers.
 - **v0.2 — Declarative Format Expansion:** Non-Turing-complete TOML schema engine + SQLite, MP4, PDF, and WAV parsers + hover breadcrumbs.
 - **v0.3 — Binary Diff & Patch Export:** Side-by-side sync-scroll diff view + IPS/BPS/Unified-Hex patch export and undoable import.
 - **v0.4 — Distribution & Platform Polish:** Native `.app`/`.dmg`, `.AppImage`/`.desktop`, `.msi`/`.zip`, icons, package-manager manifests, and patch/diff fuzzing.
-- **v0.5 — Premium Craft & Daily-Driver Polish:** Dark / Light / High-Contrast themes, persistent config & auto-loaded user schemas, dirty-byte & bookmark overlays, wildcard hex search & replace/replace-all, editable Data Inspector, selection SHA-256/CRC32/entropy stats, and focus-triggered external reload banner.
-- **v0.6 — Ecosystem Depth & Headless CLI Power:** Scriptable headless CLI subcommands (`inspect`, `diff`, `patch`, `validate-schema`), expanded zero-config parsers (WASM, PCAP/PCAPNG, TAR, GZIP, Zstd, JPEG, WebP, GIF + Protobuf), bundled schema pack (`ico`, `midi`, `ogg`, `nes`), and multi-file tabs (`Cmd+T`, `Cmd+W`, `Ctrl+Tab`).
+- **v0.5 — Themes & Daily-Driver Polish:** Dark / Light / High-Contrast themes, persistent config & auto-loaded user schemas, dirty-byte & bookmark overlays, wildcard hex search & replace/replace-all, editable Data Inspector, selection SHA-256/CRC32/entropy stats, and focus-triggered external reload banner.
+- **v0.6 — Ecosystem Depth & Headless CLI Power:** Scriptable headless CLI subcommands (`inspect`, `diff`, `patch`, `validate-schema`), expanded zero-config parsers (WASM, PCAP/PCAPNG, TAR, GZIP, Zstd, JPEG, WebP, GIF), an opt-in Protobuf parser, bundled schema pack (`ico`, `midi`, `ogg`, `nes`), and multi-file tabs (`Cmd/Ctrl+T`, `Cmd/Ctrl+W`, `Ctrl+Tab`).
 - **v0.7 — Deep Inspection, Transforms & Visual Orientation:** Rich Data Inspector (`f16`, timestamps, UUID/GUID, ULEB128/SLEB128, RGBA swatch, bit toggles), clickable Find-All & Strings drawers, typed numeric/UTF-16 search, Fill & bitwise transforms, BLAKE3/SHA-512/SHA-1/MD5/Adler-32/custom CRC, 256-bin Histogram & Overview Minimap, `1/2/4/8` byte grouping, VA rebasing, file tools, schema bitfields/checksums/two-way tree editing, and CI diff gates.
 - **v0.8 — Power-User Workflows & Pipeline Polish:** Persistent colored range bookmarks, `.nybble-workspace.toml` sessions, Diff Hunk drawer with selective merge, Dual-Pane Split View, multi-language/Intel HEX/S-Record/Base64 smart copy/paste, selectable encodings, and `hash` / `search` / `strings` / `slice` / `split` / `concat` CLI pipelines with `-` stdin support.
 
@@ -375,10 +449,13 @@ To keep startup instant, memory usage low, and maintenance sustainable, the foll
 
 - [Changelog](CHANGELOG.md) — Release notes starting at `v0.9.0`
 - [Benchmarks & Headless Verification](docs/benchmarks.md) — 10 GiB I/O, CPU rasterizer FPS, and memory footprint measurements
-- [Screenshot Generator](scripts/generate-screenshots.py) — Reproducible script to capture README screenshots via `tiny-skia`
+- [Schema Reference](docs/schema-reference.md) — The declarative `.toml` schema language: keys, field kinds, detection rules, limits, and testing
+- [Screenshot Generator](scripts/generate-screenshots.py) — Reproducible script to capture README screenshots via `tiny-skia` (needs Pillow; see [CONTRIBUTING](CONTRIBUTING.md#regenerating-readme-screenshots))
 - [Contributing Guide](CONTRIBUTING.md) — Build instructions, architecture rules, and adding `.toml` / `.ksy` schemas
-- [Security Policy](SECURITY.md) — Vulnerability reporting via GitHub Security Advisories
+- [Security Policy](SECURITY.md) — How to report vulnerabilities privately
 
 ## License
 
 Dual-licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
+
+Release archives also include `THIRD-PARTY-NOTICES.txt` with the licenses and notices of the bundled third-party crates and fonts. Contributions are accepted under the same dual license; see [CONTRIBUTING.md](CONTRIBUTING.md#licensing).
