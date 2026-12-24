@@ -34,18 +34,21 @@ fn open_cli_source(path: &Path) -> Result<Document, String> {
     if path.as_os_str() == "-" {
         return read_cli_stream(std::io::stdin().lock(), "stdin");
     }
-    let open_error = |e: CoreError| format!("failed to open {}: {e}", path.display());
     if let Ok(meta) = std::fs::metadata(path)
         && (!meta.is_file() || meta.len() == 0)
     {
-        let file = std::fs::File::open(path).map_err(|e| open_error(e.into()))?;
+        let file = std::fs::File::open(path).map_err(|e| open_error(path, e.into()))?;
         let doc = read_cli_stream(file, &path.to_string_lossy())?;
         // A file that really is empty is still opened as one, so that it keeps its path.
         if !meta.is_file() || !doc.is_empty() {
             return Ok(doc);
         }
     }
-    Document::open(path, true).map_err(open_error)
+    Document::open(path, true).map_err(|e| open_error(path, e))
+}
+
+fn open_error(path: &Path, error: CoreError) -> String {
+    format!("failed to open {}: {error}", path.display())
 }
 
 /// Reads all of `stream` into memory, up to [`MAX_STDIN_CLI_BYTES`].
@@ -565,6 +568,10 @@ fn diff_with_user_schemas(
 
     if left.as_os_str() == "-" && right.as_os_str() == "-" {
         return Err("only one of the two files can be read from stdin (`-`)".to_owned());
+    }
+    // A mistyped path is reported at once, not only when the other file has been read.
+    for path in [left, right].into_iter().filter(|p| p.as_os_str() != "-") {
+        std::fs::metadata(path).map_err(|e| open_error(path, e.into()))?;
     }
     // Both are read at the same time: a process that writes to both, as `tee` can, only goes on
     // while both are read.
@@ -2622,17 +2629,24 @@ mod tests {
                 right_writer.write_all(&[7; 16 * 1024]).unwrap();
             }
         });
-        let (left_path, right_path) = (path_of_pipe(&left), path_of_pipe(&right));
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            diff_to_writer(&left_path, &right_path, "auto", None, None, false, &mut out).unwrap();
-            done.send(String::from_utf8(out).unwrap()).unwrap();
-        });
-        let out = result
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("diff did not finish");
+        let diff_in_time = |left: PathBuf, right: PathBuf| {
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let result = diff_to_writer(&left, &right, "auto", None, None, false, &mut out);
+                done.send(result.map(|()| String::from_utf8(out).unwrap()))
+            });
+            result
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("diff did not finish")
+        };
+        let out = diff_in_time(path_of_pipe(&left), path_of_pipe(&right)).unwrap();
         assert!(out.contains("Status: identical"), "{out}");
+
+        // A mistyped path is reported at once, not only when the other file has been read.
+        let (left, _open_writer) = std::io::pipe().unwrap();
+        let err = diff_in_time(path_of_pipe(&left), "/missing.bin".into()).unwrap_err();
+        assert!(err.starts_with("failed to open /missing.bin: "), "{err}");
     }
 
     #[cfg(unix)]
