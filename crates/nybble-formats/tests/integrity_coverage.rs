@@ -202,14 +202,15 @@ fn every_tar_header_is_found() {
         assert_eq!(stale, [entries.len() as u64 + 148]);
     }
 
-    // What follows the end of an archive is not part of it, unless it is another archive.
-    let trailer = [empty, block(0), block(0), block(b'x'), vec![b'x'; 100]].concat();
-    assert_eq!(scan(&SliceSource::from(trailer), None), no_issues(1, &[]));
+    // A last line after the end of the archive, such as an MD5 sum, is too short for an entry.
+    let signed = [empty, block(0), block(0), vec![b'x'; 100]].concat();
+    assert_eq!(scan(&SliceSource::from(signed), None), no_issues(1, &[]));
 }
 
 #[test]
 fn data_that_cannot_be_checked_is_reported() {
     let cut_png = |len: usize| png(2)[..len].to_vec();
+    let size_0 = || tar_header(b"00000000000");
     let mut size_too_long = tar_header(b"00000000000");
     size_too_long.extend(tar_header(b"99999999999"));
     size_too_long.extend(tar_header(b"00000000000"));
@@ -225,11 +226,12 @@ fn data_that_cannot_be_checked_is_reported() {
     damaged_pax.extend_from_slice(b"73 size=1536\n");
     damaged_pax.resize(1024, 0);
     damaged_pax.extend(tar_header(b"00000000000"));
-    // Two blocks of zeros end an archive, but only right after each other.
-    let mut lone_zeros = tar_header(b"00000000000");
-    lone_zeros.resize(1024, 0);
-    let mut lone_zeros_then_junk = lone_zeros.repeat(2);
-    lone_zeros_then_junk.resize(2560, b'x');
+    // A part of an archive that was lost and reads as zeros, over a header and the data after it.
+    let mut hole = [tar_header(b"00000000000"), vec![0; 4096]].concat();
+    hole.resize(hole.len() + 512, b'x');
+    hole.extend(tar_header(b"00000000000"));
+    // Another archive after the end of one, cut off between two of its entries.
+    let no_end = [&*size_0(), &[0; 1024], &*size_0()].concat();
     for (bytes, checked, unchecked) in [
         // In the last chunk, before it, and in the data of the one before that.
         (
@@ -283,9 +285,14 @@ fn data_that_cannot_be_checked_is_reported() {
             "TAR entries from #1 at 0x200 (the pax records before could not be read)",
         ),
         (
-            lone_zeros_then_junk,
+            hole,
+            1,
+            "TAR entries from #1 at 0x1200 (not a ustar header)",
+        ),
+        (
+            no_end,
             2,
-            "TAR entries from #2 at 0x800 (not a ustar header)",
+            "TAR entries from #2 at 0x800 (cut off by the end of the file)",
         ),
     ] {
         let report = scan(&SliceSource::from(bytes), None);
@@ -378,6 +385,26 @@ fn what_the_scan_limits_leave_out_is_reported() {
     );
 }
 
+#[test]
+fn built_in_checks_that_a_schema_replaces_are_reported() {
+    let toml = "name = \"T\"\nid = \"t\"\nfields = [ { name = \"First\", kind = \"u8\" } ]";
+    let spec = SchemaSpec::from_toml(toml).unwrap();
+    let tar = [tar_header(b"00000000000"), vec![0; 1024]].concat();
+    let wav = b"RIFF\x04\0\0\0WAVE".to_vec();
+    for (bytes, name) in [(png(1), "PNG"), (tar, "TAR"), (pe(1), "PE"), (wav, "WAV")] {
+        let unchecked = format!("{name} checksums and sizes (a schema replaces the {name} parser)");
+        assert_eq!(
+            scan(&SliceSource::from(bytes), Some(&spec)),
+            no_issues(0, &[&unchecked])
+        );
+    }
+    // The built-in parser has no checks for this format, or there is none.
+    for bytes in [&b"GIF89a\x01\0\x01\0\0\0\0;"[..], b"other"] {
+        let report = scan(&SliceSource::from(bytes.to_vec()), Some(&spec));
+        assert_eq!(report, no_issues(0, &[]));
+    }
+}
+
 const LEFT_OUT: &str = "schema checksums that are marked UNVERIFIED or could not be reached";
 
 #[test]
@@ -411,6 +438,7 @@ fn schema_checksums_left_out_by_a_limit_are_reported_but_other_fields_are_not() 
         9000,
         &format!(r#"{{ name = "S", kind = "struct" }}, {text}"#),
     );
+    let long_elsewhere = long.replace("count", "restore_cursor = true, count");
     // Its end is unknown: its items do not follow each other.
     let jumping = array(
         2,
@@ -447,6 +475,10 @@ fn schema_checksums_left_out_by_a_limit_are_reported_but_other_fields_are_not() 
         ([&*crc, &long, &array(2, &crc)].join(","), 1, true),
         (array(2, &[&*crc, &long].join(",")), 1, true),
         ([&*crc, &long, &crc_at("offset = 9100")].join(","), 2, false),
+        // It does not matter where an array ends if the cursor is put back, nor what is left out of
+        // the last item. (Without an `At`, there is no checksum at it.)
+        ([&*crc, &long_elsewhere, &crc_at_var].join(","), 1, false),
+        (array(1, &[&*crc, &wide(&plain)].join(",")), 1, false),
         // The file ends before or inside a checksum.
         ([&*crc, &crc_at("offset = 12288")].join(","), 1, true),
         ([&*crc, &crc_at("offset = 12286")].join(","), 1, true),
@@ -507,6 +539,23 @@ fields = [
     let scan_up_to = |readable| scan(&CutShort { readable }, Some(&spec));
     assert_eq!(scan_up_to(4096), no_issues(2, &[]));
     assert_eq!(scan_up_to(2048), no_issues(1, &[LEFT_OUT]));
+
+    // The length of a text that cannot be read is unknown, and with it the place of the checksum.
+    let spec = SchemaSpec::from_toml(
+        r#"
+name = "T"
+id = "t"
+fields = [
+  { name = "Text", kind = "cstring" },
+  { name = "Crc", kind = "u32", verify = { algo = "crc32", len = 0 } },
+]"#,
+    )
+    .unwrap();
+    for (bad, unchecked) in [(300, &[][..]), (200, &[LEFT_OUT])] {
+        let bytes = vec![0; 400];
+        let report = scan(&Failing { bytes, bad }, Some(&spec));
+        assert_eq!(report, no_issues(1, unchecked));
+    }
 }
 
 #[test]
@@ -530,8 +579,22 @@ fn schema_checksums_missing_from_a_cut_off_file_are_reported() {
         format!(r#"{{ name = "Rows", kind = "array", {place}, item_fields = [ {CRC} ] }}"#)
     };
     let counted_rows = rows(r#"count_from = "N""#);
-    let footer = format!(r#"{{ name = "Footer", kind = "struct", fields = [ {CRC} ] }}"#);
+    let group =
+        |fields: &str| format!(r#"{{ name = "Group", kind = "struct", fields = [ {fields} ] }}"#);
+    let footer = group(CRC);
     let placed_footer = footer.replace("fields", r#"offset_from = "N", fields"#);
+    let flag = r#"{ name = "Flag", kind = "u8" }"#;
+    // Items whose length depends on what is in them, or on a byte elsewhere in the file.
+    let notes = r#"{ name = "Notes", kind = "array", count_from = "N", item_fields = [
+        { name = "Len", kind = "u8" }, { name = "Note", kind = "ascii", len_from = "Len" },
+        { name = "Time", kind = "u32" } ] }"#;
+    let linked_notes = r#"{ name = "Notes", kind = "array", count_from = "N", item_fields = [
+        { name = "At", kind = "u8" },
+        { name = "Len", kind = "u8", offset_from = "At", restore_cursor = true },
+        { name = "Note", kind = "ascii", len_from = "Len" } ] }"#;
+    let len_at_8 = r#"{ name = "Len", kind = "u8", offset = 8, restore_cursor = true }"#;
+    let one_note = r#"{ name = "Notes", kind = "array", count = 1, item_fields = [
+        { name = "Note", kind = "ascii", len_from = "Len" }, { name = "Mark", kind = "u8" } ] }"#;
 
     // Whole, these files pass. However much of the end is missing, they do not.
     for (fields, file, checked) in [
@@ -542,6 +605,32 @@ fn schema_checksums_missing_from_a_cut_off_file_are_reported() {
         (&[number, &placed_footer], &[2, b'a', 0, 0, 0, 0], 1),
         // The second N replaces the first.
         (&[number, number, &in_case_1], &[0, 1, 0, 0, 0, 0], 1),
+        (
+            &[number, &group(number), &in_case_1],
+            &[0, 1, 0, 0, 0, 0],
+            1,
+        ),
+        (
+            &[flag, &group(&[number, &*in_case_1].join(","))],
+            &[0, 1, 0, 0, 0, 0],
+            1,
+        ),
+        // Where the array ends is wrong if the file ends in an item, or before the length of one.
+        (
+            &[number, notes, number, &in_case_1],
+            &[1, 1, b'a', 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            1,
+        ),
+        (
+            &[number, linked_notes, number, &in_case_1],
+            &[1, 8, 0, 1, 0, 0, 0, 0, 1],
+            1,
+        ),
+        (
+            &[len_at_8, one_note, number, &in_case_1],
+            &[b'a', 0, 1, 0, 0, 0, 0, 0, 1],
+            1,
+        ),
     ] {
         assert_eq!(scan_with(fields, file), no_issues(checked, &[]));
         for len in 1..file.len() {
@@ -551,12 +640,25 @@ fn schema_checksums_missing_from_a_cut_off_file_are_reported() {
         }
     }
 
-    // These have all that their schema asks for: no body, no rows, or an array that goes on to the
-    // end of the file, whatever its count.
+    // These have all that their schema asks for: no body, no rows, rows without a body, no checksum
+    // as the field that tells where it is does not exist, or an array that goes on to the end of
+    // the file, whatever its count.
     let endless_rows = rows("count = 1000");
+    let rest = r#"{ name = "Rest", kind = "bytes", len_to_eof = true }"#;
+    let rows_with_body = counted_rows.replace(CRC, &in_case_1);
+    // The rows are all the same one, and the notes are read from the end of the file, where the
+    // third one is cut off.
+    let peeked_rows = endless_rows.replace(r#""u32""#, r#""u32", restore_cursor = true"#);
+    let peeked_notes = notes.replace(r#"_from = "N""#, " = 3, offset = 4, restore_cursor = true");
     for (fields, file, checked) in [
         (&[CRC, number, &in_case_1][..], &[0; 5][..], 1),
         (&[CRC, number, &counted_rows], &[0; 5], 1),
+        (&[CRC, number, &group(&counted_rows)], &[0; 5], 1),
+        (&[CRC, number, &group(&group(&in_case_1))], &[0; 5], 1),
+        (&[CRC, rest, &placed_footer], &[0; 4], 1),
+        (&[number, CRC, &rows_with_body], &[2, 0, 0, 0, 0], 1),
+        (&[&peeked_rows], &[0; 6], 1),
+        (&[&peeked_notes, CRC], &[0; 16], 1),
         (&[CRC, &endless_rows], &[0; 4], 1),
         (&[CRC, &endless_rows], &[0; 12], 3),
     ] {
@@ -566,5 +668,13 @@ fn schema_checksums_missing_from_a_cut_off_file_are_reported() {
     // But an array that starts past the end of the file is missing.
     let placed_rows = rows(r#"offset_from = "N", count = 1000"#);
     let report = scan_with(&[CRC, number, &placed_rows], &[0, 0, 0, 0, 6]);
+    assert_eq!(report, no_issues(1, &[LEFT_OUT]));
+
+    // Only the first item is read of an array whose items jump back.
+    let jump = r#"{ name = "Start", kind = "u8", offset = 0 }"#;
+    let jumping_rows = format!(
+        r#"{{ name = "Rows", kind = "array", count = 2, item_fields = [ {CRC}, {jump} ] }}"#
+    );
+    let report = scan_with(&[number, number, &jumping_rows], &[0; 10]);
     assert_eq!(report, no_issues(1, &[LEFT_OUT]));
 }

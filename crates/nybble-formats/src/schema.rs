@@ -1621,8 +1621,11 @@ pub(crate) struct EvalBudget {
     /// The last field that is or holds a `verify` field, for each field list that has any, by the
     /// address of the list.
     last_verify: HashMap<usize, usize>,
-    /// What is missing so far in the current parse or expansion.
+    /// What is missing so far in the current parse or expansion, if that is tracked.
     gap: Gap,
+    /// Set if `gap` is tracked, as only the integrity scan needs to know: how many fields inside
+    /// skipped ones may still be looked through for it.
+    gap_steps: Option<usize>,
 }
 
 /// What the fields read so far lack, and what that means for the fields after them. Each kind of
@@ -1630,7 +1633,7 @@ pub(crate) struct EvalBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
     None,
-    /// The file has no bytes for a field: its variables are missing.
+    /// The file has no bytes for a number: its variable is missing.
     Skipped,
     /// The end of an array is unknown: it claims the rest of the file, as if that ended there.
     EndUnknown,
@@ -1655,6 +1658,7 @@ impl Default for EvalBudget {
             unverified: false,
             last_verify: HashMap::new(),
             gap: Gap::None,
+            gap_steps: None,
         }
     }
 }
@@ -1870,15 +1874,21 @@ impl EvalBudget {
         }
         if let Some(last) = last {
             self.last_verify.insert(fields.as_ptr().addr(), last);
+            self.gap_steps = Some(MAX_MEASURE_STEPS);
         }
         last.is_some()
     }
 
-    /// Notes what the fields read so far lack, if `verify` fields are tracked: nothing else asks.
+    /// Notes what the fields read so far lack.
     fn widen_gap(&mut self, gap: Gap) {
-        if !self.last_verify.is_empty() {
+        if self.gap_steps.is_some() {
             self.gap = self.gap.max(gap);
         }
+    }
+
+    /// `true` if what is missing so far can change where `field` is, its size or its fields.
+    fn gap_affects(&self, field: &FieldSpec, vars: &VarScope) -> bool {
+        self.gap == Gap::LeftOut || self.gap >= Gap::Skipped && field.lacks_variable(vars)
     }
 
     /// Records that the fields of the list `fields` are left out from number `from` on, or may be
@@ -1889,25 +1899,35 @@ impl EvalBudget {
         self.widen_gap(Gap::LeftOut);
     }
 
-    /// Records that `field` is skipped because it starts at the end of the file, or `past_end`.
+    /// Records that `field` is skipped, with all that it holds, because it starts at the end of the
+    /// file, or `past_end`.
     fn skip(&mut self, field: &FieldSpec, vars: &VarScope, past_end: bool) {
-        if self.last_verify.is_empty() {
+        if self.gap_steps.is_none() {
             return;
+        }
+        self.unverified |= field.verify.is_some();
+        if schema_kind_to_inspector(field.kind).is_some() {
+            // Of two numbers with the same name, later fields would take the first for the second.
+            let outdated = vars.get(&field.var_keys().name).is_some();
+            self.widen_gap(if outdated { Gap::LeftOut } else { Gap::Skipped });
         }
         // An array may end with the file, unless a variable counts its items.
         let may_end = field.count.is_some() && !past_end && self.gap < Gap::EndUnknown;
         let inner = match field.kind {
-            FieldKind::Array if may_end || field.item_count(vars) == 0 => &[],
-            FieldKind::Array => &*field.item_fields,
+            FieldKind::Struct => &field.fields,
             FieldKind::Switch => field.selected_branch(vars).1,
-            _ => &field.fields,
+            FieldKind::Array if !may_end && field.item_count(vars) > 0 => &*field.item_fields,
+            _ => &[],
         };
-        self.unverified |=
-            field.verify.is_some() || self.last_verify.contains_key(&inner.as_ptr().addr());
-        // Of two numbers with the same name, later fields would take the first for the second.
-        let is_number = schema_kind_to_inspector(field.kind).is_some();
-        let outdated = is_number && vars.get(&field.var_keys().name).is_some();
-        self.widen_gap(if outdated { Gap::LeftOut } else { Gap::Skipped });
+        for (idx, field) in inner.iter().enumerate() {
+            let steps_left = self.gap_steps.and_then(|steps| steps.checked_sub(1));
+            if steps_left.is_none() || self.gap_affects(field, vars) {
+                self.leave_out(inner, idx);
+                break;
+            }
+            self.gap_steps = steps_left;
+            self.skip(field, vars, past_end);
+        }
     }
 }
 
@@ -1978,7 +1998,7 @@ pub(crate) fn expand_array(
             depth + 1,
             budget,
         );
-        if budget.gap == Gap::LeftOut && idx + 1 < count {
+        if (budget.gap == Gap::LeftOut || cursor < item_start) && idx + 1 < count {
             budget.leave_out(item_fields, 0);
         }
         let item_len = cursor.saturating_sub(item_start);
@@ -2064,7 +2084,8 @@ fn measure_array_len(
         verified: 0,
         unverified: false,
         last_verify: HashMap::new(),
-        gap: Gap::None,
+        gap: budget.gap,
+        gap_steps: budget.gap_steps,
     };
     // Depth counts from the array itself: where it sits in the displayed tree does not change
     // where it ends, and a validated schema then never reaches the depth limit.
@@ -2080,6 +2101,11 @@ fn measure_array_len(
         &mut pool,
     );
     *pool_steps = pool.steps;
+    budget.gap_steps = pool.gap_steps;
+    if pool.gap == Gap::LeftOut && !restore_cursor {
+        // So the array may end elsewhere, too, and the fields after it start there.
+        budget.widen_gap(Gap::LeftOut);
+    }
     extent
 }
 
@@ -2176,7 +2202,7 @@ fn eval_fields(
             break;
         }
         budget.steps -= 1;
-        if budget.gap == Gap::LeftOut || budget.gap >= Gap::Skipped && field.lacks_variable(vars) {
+        if budget.gap_affects(field, vars) {
             budget.leave_out(fields, idx);
         }
 
@@ -2212,6 +2238,7 @@ fn eval_fields(
 
         let eff_endian = field.endian.unwrap_or(default_endian);
         let is_le = eff_endian.is_le();
+        let field_start = *cursor;
         let node = match field.kind {
             FieldKind::U8 => eval_scalar(
                 source,
@@ -2535,7 +2562,9 @@ fn eval_fields(
                                     {
                                         budget.measure_failure.get_or_insert(reason);
                                     }
-                                    budget.widen_gap(Gap::EndUnknown);
+                                    if !field.restore_cursor {
+                                        budget.widen_gap(Gap::EndUnknown);
+                                    }
                                     note = reason.note();
                                     file_len - *cursor
                                 }
@@ -2609,9 +2638,17 @@ fn eval_fields(
             }
         };
 
-        if let Some(n) = node {
-            out.push(n);
-        } else if field.kind != FieldKind::Array && !budget.measuring {
+        out.extend(node);
+        let can_be_empty = matches!(
+            field.kind,
+            FieldKind::Bytes
+                | FieldKind::Ascii
+                | FieldKind::Utf8
+                | FieldKind::Struct
+                | FieldKind::Array
+                | FieldKind::Switch
+        );
+        if *cursor == field_start && !can_be_empty {
             // The file ends inside the field, or cannot be read there.
             budget.leave_out(fields, idx);
         }
@@ -3234,6 +3271,38 @@ mod tests {
         assert_eq!(doc.roots.len(), 1);
         assert!(spec.fields[0].lookups.get().is_some());
         assert!(spec.fields[1].lookups.get().is_none());
+    }
+
+    #[test]
+    fn looking_through_skipped_fields_is_bounded() {
+        // A thousand items look for 20 fields each past the end of the file, and the footer is
+        // missing. It is not looked through any more, but counts as unverified.
+        let far = vec![r#"{ name = "Far", kind = "u8" }"#; 20].join(", ");
+        let spec = SchemaSpec::from_toml(&format!(
+            r#"
+name = "Far"
+id = "far"
+fields = [
+  {{ name = "Items", kind = "array", count = 1000, item_fields = [
+    {{ name = "Item", kind = "cstring" }},
+    {{ name = "Table", kind = "struct", offset = 5000, restore_cursor = true, fields = [ {far} ] }},
+  ] }},
+  {{ name = "Footer", kind = "struct", fields = [
+    {{ name = "Crc", kind = "u32", verify = {{ algo = "crc32" }} }},
+  ] }},
+]"#
+        ))
+        .unwrap();
+        let mut budget = EvalBudget::default();
+        assert!(budget.track_verify(&spec.fields));
+        parse_top(
+            &SliceSource::from(vec![0; 1000]),
+            &spec,
+            &mut IdGen::new(0),
+            &ParseLimits::default(),
+            &mut budget,
+        );
+        assert_eq!((budget.gap_steps, budget.unverified), (Some(0), true));
     }
 
     #[test]
