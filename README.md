@@ -219,7 +219,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the complete table, cross-platf
 
 ## CLI & CI Pipelines
 
-Most inspection, diff/patch, hashing, and search workflows are also scriptable in CI/shell pipelines (`-` reads stdin for `inspect`, `hash`, `search`, `strings`, `dump`, `slice`, and `split`). Running `nybble` without a subcommand opens the GUI, which needs a graphical session; the subcommands run headless. On Windows, `nybble` in cmd or PowerShell runs the console build `nybble.com` (see [Installation](#installation)).
+Most inspection, diff/patch, hashing, and search workflows are also scriptable in CI/shell pipelines (`-` reads stdin for `inspect`, `diff`, `hash`, `search`, `strings`, `dump`, `slice`, `split`, and the base file of `patch`; stdin and pipes such as `<(command)` may hold up to 256 MiB). Running `nybble` without a subcommand opens the GUI, which needs a graphical session; the subcommands run headless. On Windows, `nybble` in cmd or PowerShell runs the console build `nybble.com` (see [Installation](#installation)).
 
 ```bash
 # Launch GUI with file offsets, firmware base addresses, live build watch mode, or multi-tab diff

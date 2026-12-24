@@ -9,7 +9,9 @@ use std::time::SystemTime;
 
 use tempfile::NamedTempFile;
 
-use crate::paged_file::{DEFAULT_CACHE_PAGES, DEFAULT_PAGE_SIZE, write_file_all_at};
+use crate::paged_file::{
+    DEFAULT_CACHE_PAGES, DEFAULT_PAGE_SIZE, not_a_regular_file, write_file_all_at,
+};
 use crate::{
     BufferKind, ByteSource, ByteTransform, CoreError, FillPattern, MAX_TRANSFORM_BYTES, PagedFile,
     Piece, PieceTable, PieceTableSnapshot, SliceSource, apply_transform_in_place,
@@ -767,10 +769,6 @@ fn process_user() -> std::io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     let (reader, _writer) = std::io::pipe()?;
     Ok(File::from(OwnedFd::from(reader)).metadata()?.uid())
-}
-
-fn not_a_regular_file(path: &Path) -> std::io::Error {
-    std::io::Error::other(format!("{} is not a regular file", path.display()))
 }
 
 /// Returns the number of hard links to the file described by `meta`, or 1 where std cannot

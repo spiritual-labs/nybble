@@ -43,14 +43,25 @@ impl PagedFile {
     }
 
     /// Opens `path` with explicit page size and cache page capacity.
+    ///
+    /// Fails for anything but a regular file: a pipe or a device has no length to page through,
+    /// so its contents would silently read as empty.
     pub fn open_with_config(
         path: impl AsRef<Path>,
         page_size: u64,
         max_pages: usize,
     ) -> Result<Self, CoreError> {
         assert!(page_size > 0, "page_size must be positive");
-        let file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        // Checked before opening it too, which for a FIFO would wait until something writes to it.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(not_a_regular_file(path).into());
+        }
+        let file = File::open(path)?;
         let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(not_a_regular_file(path).into());
+        }
         let len = meta.len();
         let modified = meta.modified().ok();
         let cap = NonZeroUsize::new(max_pages.max(1)).expect("non-zero cache capacity");
@@ -389,6 +400,10 @@ impl ByteSource for PagedFile {
 
         Ok(written)
     }
+}
+
+pub(crate) fn not_a_regular_file(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!("{} is not a regular file", path.display()))
 }
 
 /// Returns the status-change time (`st_ctime`) in `meta`, which, unlike the modification
