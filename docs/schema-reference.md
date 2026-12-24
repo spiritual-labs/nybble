@@ -279,7 +279,7 @@ You can also skip detection and apply a schema to a file yourself:
 
 ### Overriding a built-in parser
 
-A schema without `override_builtin` is only tried when no built-in parser recognizes the file, so a schema for a PNG-based format is ignored for files that start with the PNG signature. Set `override_builtin = true` to try the schema first. Add `extensions` to limit the override to your own files; other PNG files then keep the built-in PNG parser:
+A schema without `override_builtin` is only tried when no built-in parser recognizes the file, so a schema for a PNG-based format is ignored for files that start with the PNG signature. Set `override_builtin = true` to try the schema first. Add `extensions` to limit the override to your own files; other PNG files then keep the built-in PNG parser. A schema also replaces the built-in integrity checks, even if you select it yourself: for a PNG, PE, WAV or TAR file, the integrity check then only compares the schema's own [`verify` fields](#checksums-verify), and reports itself as incomplete.
 
 ```toml
 # png-sprites.toml
@@ -881,7 +881,7 @@ The result is added to the value:
 | `[UNVERIFIED: overlaps checksum field]` | The field shares bytes with a checksum field checked before it that is not the same check (another position, range, algorithm or byte order). |
 | `[UNVERIFIED: budget]` | Checking the range would take the checksums of this parse or expansion past 64 MiB of data, or the search for checksums that depend on each other reached its limit (see [Limits](#limits)). |
 
-For a mismatch, the GUI tree shows a **Fix** button that writes the expected value in the field's byte order, and **Tools > Check / Repair Integrity...** and the Pre-Save Integrity Repair Checklist list the field as `Schema: path/to/field`, including checksum fields inside arrays. Neither is offered for read-only files. The integrity check only passes when it could check every checksum. It reports itself as incomplete when a field is marked `[UNVERIFIED]`, for whatever reason, and when a [limit](#limits) or the end of the file leaves checksum fields out. Only the items of an array with a fixed `count` may be missing at the end of the file, so a large `count` can stand for "up to the end of the file".
+For a mismatch, the GUI tree shows a **Fix** button that writes the expected value in the field's byte order, and **Tools > Check / Repair Integrity...** and the Pre-Save Integrity Repair Checklist list the field as `Schema: path/to/field`, including checksum fields inside arrays. Neither is offered for read-only files. The integrity check only passes when it could check every checksum. It reports itself as incomplete when a field is marked `[UNVERIFIED]`, for whatever reason, and when a [limit](#limits), the end of the file or array items that jump backwards leave checksum fields out. Two kinds of fields may be missing: the items of an array with a fixed `count` at the end of the file, so a large `count` can stand for "up to the end of the file", and fields that are [skipped](#how-fields-are-read) because a variable is not defined or is negative, so a checksum can be optional. A checksum field that is skipped because of a misspelled variable name therefore goes unnoticed; look for it in the tree.
 
 ```toml
 # verify-demo.toml

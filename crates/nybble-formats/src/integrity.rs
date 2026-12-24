@@ -55,10 +55,14 @@ pub struct IntegrityReport {
     pub issues: Vec<IntegrityIssue>,
     /// Number of checksums and size fields compared, right or wrong.
     pub checked: usize,
-    /// What was left unchecked and why, because of the scan's limits or damage to the file. Unless
-    /// this is empty, a file without issues is not known to be intact.
+    /// What was left unchecked and why: because of the scan's limits, damage to the file, or a
+    /// schema that replaces the built-in checks. Unless this is empty, a file without issues is not
+    /// known to be intact.
     pub unchecked: Vec<String>,
 }
+
+/// Compares the checksums and size fields of one format.
+type BuiltInScan = fn(&dyn ByteSource, &mut IntegrityReport);
 
 const CUT_OFF: &str = "cut off by the end of the file";
 const SCAN_LIMIT: &str = "past the scan limit";
@@ -116,22 +120,29 @@ pub fn scan_integrity(
     let overridden_by_schema = explicit_format.is_none()
         && (explicit_schema.is_some()
             || matched_schema.as_ref().is_some_and(|s| s.override_builtin));
-    if !overridden_by_schema {
-        let fmt = explicit_format.unwrap_or_else(|| sniff(source));
-        let matches_ustar_magic = fmt == FormatKind::Unknown
-            && source.len() >= 512
-            && matches!(
-                read_bytes::<8>(source, 257),
-                Some([b'u', b's', b't', b'a', b'r', 0, b'0', b'0'])
-                    | Some([b'u', b's', b't', b'a', b'r', b' ', b' ', 0])
-            );
-        match fmt {
-            FormatKind::Png => scan_png_issues(source, &mut report),
-            FormatKind::Pe => scan_pe_issues(source, &mut report),
-            FormatKind::Wav => scan_wav_issues(source, &mut report),
-            FormatKind::Tar => scan_tar_issues(source, &mut report),
-            FormatKind::Unknown if matches_ustar_magic => scan_tar_issues(source, &mut report),
-            _ => {}
+    let fmt = explicit_format.unwrap_or_else(|| sniff(source));
+    let matches_ustar_magic = fmt == FormatKind::Unknown
+        && source.len() >= 512
+        && matches!(
+            read_bytes::<8>(source, 257),
+            Some([b'u', b's', b't', b'a', b'r', 0, b'0', b'0'])
+                | Some([b'u', b's', b't', b'a', b'r', b' ', b' ', 0])
+        );
+    let built_in: Option<(&str, BuiltInScan)> = match fmt {
+        FormatKind::Png => Some(("PNG", scan_png_issues)),
+        FormatKind::Pe => Some(("PE", scan_pe_issues)),
+        FormatKind::Wav => Some(("WAV", scan_wav_issues)),
+        FormatKind::Tar => Some(("TAR", scan_tar_issues)),
+        FormatKind::Unknown if matches_ustar_magic => Some(("TAR", scan_tar_issues)),
+        _ => None,
+    };
+    if let Some((name, scan)) = built_in {
+        if overridden_by_schema {
+            report.unchecked.push(format!(
+                "{name} checksums and sizes (a schema replaces the {name} parser)"
+            ));
+        } else {
+            scan(source, &mut report);
         }
     }
 
@@ -625,14 +636,15 @@ fn scan_tar_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
     let started = Instant::now();
     let mut off = 0u64;
     let mut entries = 0usize;
-    let mut zero_blocks = 0usize;
+    let mut after_zeros = false;
     let mut size_from_pax = None;
 
     let why = 'entries: loop {
-        if off == file_len {
-            return;
-        }
         if file_len - off < 512 {
+            // A whole archive ends with blocks of zeros.
+            if after_zeros {
+                return;
+            }
             break CUT_OFF;
         }
         if started.elapsed() >= MAX_SCAN_TIME {
@@ -641,15 +653,15 @@ fn scan_tar_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
         let Some(hdr) = read_bytes::<512>(source, off) else {
             break UNREADABLE;
         };
-        if hdr == [0; 512] {
-            zero_blocks += 1;
+        after_zeros = hdr == [0; 512];
+        if after_zeros {
+            // Another archive can follow the end of one, and zeros in an archive can be a hole.
             off += 512;
             continue;
         }
         if &hdr[257..262] != b"ustar" {
             break "not a ustar header";
         }
-        zero_blocks = 0;
         if report.issues.len() >= MAX_ISSUES {
             break ISSUE_LIMIT;
         }
@@ -732,10 +744,6 @@ fn scan_tar_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
         }
         off = next_off;
     };
-    if zero_blocks >= 2 {
-        // They end the archive: whatever follows is not part of it.
-        return;
-    }
     report
         .unchecked
         .push(format!("TAR entries from #{entries} at 0x{off:X} ({why})"));
