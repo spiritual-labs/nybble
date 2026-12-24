@@ -10846,6 +10846,8 @@ impl NybbleApp {
         let doc_len = snap.len();
         let match_len = query.match_byte_len();
         let start = start_offset.min(doc_len);
+        #[cfg(test)]
+        tests::SEARCH_START.set(Some((dir, start)));
         self.active_progress = Some(OpProgress {
             label: "Searching".to_owned(),
             current: 0,
@@ -12095,6 +12097,30 @@ impl NybbleApp {
         }
     }
 
+    /// Returns the match of `query` that starts at `start`, as the range a search selects.
+    fn match_at(&self, query: &SearchQuery, start: u64) -> Option<(u64, u64)> {
+        let max_len = match query {
+            SearchQuery::Regex { .. } => nybble_core::MAX_REGEX_MATCH_BYTES,
+            // Ignoring case, a character can take up to four bytes where the query has one.
+            SearchQuery::Utf8 {
+                case_sensitive: false,
+                ..
+            } => query.match_byte_len().saturating_mul(4),
+            _ => query.match_byte_len(),
+        };
+        let window = SliceSource::from(self.doc.read_vec(start, max_len).ok()?);
+        let hit = search_next_match(&window, query, 0, &AtomicBool::new(false), |_| {})
+            .ok()
+            .flatten()
+            .filter(|hit| hit.offset == 0 && hit.len > 0)?;
+        let end = start.saturating_add(hit.len as u64 - 1);
+        Some((start, end.min(self.doc.len() - 1)))
+    }
+
+    /// Replaces the selection if it is exactly a match of the search text, or a match that starts
+    /// at the cursor if nothing is selected, and searches for the next one. Otherwise changes
+    /// nothing and searches from there, so that the match it finds is selected for the next call.
+    /// Without a search text, replaces the selection or overwrites at the cursor.
     fn perform_replace_current(&mut self) -> Task<Message> {
         if self.doc.read_only() {
             self.status_message = "Read-only mode: replace disabled".to_owned();
@@ -12109,17 +12135,9 @@ impl NybbleApp {
         };
 
         let search_active = !self.search_input.is_empty();
-        let next_search_from;
-
-        if let Some((a, b)) = self.selection {
-            let (s, e) = if a <= b { (a, b) } else { (b, a) };
-            if let Err(err) = self.doc.replace_range(s, e, &replacement) {
-                self.status_message = format!("Replace failed: {err}");
-                return Task::none();
-            }
-            next_search_from = s.saturating_add(replacement.len() as u64);
-            self.cursor = next_search_from.min(self.doc.len().saturating_sub(1));
-        } else if search_active {
+        let selected = self.selection.map(|(a, b)| (a.min(b), a.max(b)));
+        let start = selected.map_or(self.cursor, |(start, _)| start);
+        let target = if search_active {
             let query = match self.build_search_query() {
                 Ok(q) => q,
                 Err(e) => {
@@ -12127,48 +12145,27 @@ impl NybbleApp {
                     return Task::none();
                 }
             };
-            let query_probe_len = if matches!(query, SearchQuery::Regex { .. }) {
-                nybble_core::MAX_REGEX_MATCH_BYTES
-            } else {
-                query.match_byte_len().saturating_add(8)
-            };
-            let window = self
-                .doc
-                .read_vec(self.cursor, query_probe_len)
-                .unwrap_or_default();
-            let matched = if query_probe_len > 0 {
-                search_next_match(
-                    &SliceSource::from(window),
-                    &query,
-                    0,
-                    &AtomicBool::new(false),
-                    |_| {},
-                )
-                .ok()
-                .flatten()
-                .filter(|hit| hit.offset == 0 && hit.len > 0)
-            } else {
-                None
-            };
-            let Some(hit) = matched else {
-                return self.start_search_from(SearchDirection::Forward, self.cursor);
-            };
-            let start = self.cursor;
-            let end = start + hit.len as u64 - 1;
-            if let Err(err) = self.doc.replace_range(start, end, &replacement) {
-                self.status_message = format!("Replace failed: {err}");
-                return Task::none();
+            let found = self
+                .match_at(&query, start)
+                .filter(|&found| selected.is_none_or(|sel| sel == found));
+            if found.is_none() {
+                return self.start_search_from(SearchDirection::Forward, start);
             }
-            next_search_from = start.saturating_add(replacement.len() as u64);
-            self.cursor = next_search_from.min(self.doc.len().saturating_sub(1));
+            found
         } else {
-            if let Err(err) = self.doc.overwrite(self.cursor, &replacement) {
-                self.status_message = format!("Replace failed: {err}");
-                return Task::none();
-            }
-            next_search_from = self.cursor.saturating_add(replacement.len() as u64);
-            self.cursor = next_search_from.min(self.doc.len().saturating_sub(1));
+            selected
+        };
+
+        let edit = match target {
+            Some((start, end)) => self.doc.replace_range(start, end, &replacement),
+            None => self.doc.overwrite(start, &replacement),
+        };
+        if let Err(err) = edit {
+            self.status_message = format!("Replace failed: {err}");
+            return Task::none();
         }
+        let next_search_from = start.saturating_add(replacement.len() as u64);
+        self.cursor = next_search_from.min(self.doc.len().saturating_sub(1));
 
         self.inspector_edit = None;
         self.selection = None;
@@ -16981,6 +16978,12 @@ mod tests {
     use crate::hex_grid::ActivePane;
     use crate::theme::ThemeMode;
 
+    thread_local! {
+        /// Direction and offset of the last search (see `NybbleApp::start_search_from`).
+        pub(super) static SEARCH_START: std::cell::Cell<Option<(super::SearchDirection, u64)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     fn test_app() -> NybbleApp {
         let (app, _) = NybbleApp::boot(LaunchConfig {
             bytes_per_row: Some(16),
@@ -18500,6 +18503,107 @@ color = "signature"
         let _ = app.update(Message::ReplaceCurrent);
         assert_eq!(app.doc.read_vec(0, 16).unwrap(), b"XX__AA_YY");
         assert_eq!(app.cursor, 3);
+    }
+
+    #[test]
+    fn replace_changes_a_selection_only_if_it_is_a_match() {
+        for (find, selection, expected, search_start) in [
+            // Not in the file, elsewhere, across the start, and longer or shorter than a match.
+            ("none", Some((2, 9)), "0123456789AB", Some(2)),
+            (" ", Some((2, 9)), "0123456789AB", Some(2)),
+            ("AB", Some((2, 9)), "0123456789AB", Some(2)),
+            ("12", Some((2, 9)), "0123456789AB", Some(2)),
+            ("23", Some((2, 9)), "0123456789AB", Some(2)),
+            ("AB", Some((10, 10)), "0123456789AB", Some(10)),
+            // Exactly the match, selected in either direction, or a match at the cursor.
+            ("AB", Some((10, 11)), "0123456789___", Some(13)),
+            ("AB", Some((11, 10)), "0123456789___", Some(13)),
+            ("01", None, "___23456789AB", Some(3)),
+            // Nothing to search for: the selection, or the bytes at the cursor.
+            ("", Some((2, 9)), "01___AB", None),
+            ("", None, "___3456789AB", None),
+        ] {
+            let mut app = test_app();
+            app.doc = nybble_core::Document::from_bytes(b"0123456789AB".to_vec(), false);
+            app.search_mode = super::SearchMode::Utf8;
+            app.selection = selection;
+            let _ = app.update(Message::SearchInputChanged(find.to_owned()));
+            let _ = app.update(Message::ReplaceInputChanged("___".to_owned()));
+            let _ = app.update(Message::ReplaceCurrent);
+
+            let case = format!("{find:?} with {selection:?} selected");
+            let bytes = app.doc.read_vec(0, 32).unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes), expected, "{case}");
+            // The selection stays only if nothing was replaced.
+            let kept = selection.filter(|_| !app.doc.is_dirty());
+            assert_eq!(app.selection, kept, "{case}");
+            // Where the search for the match to replace, or for the next one, started.
+            let search = search_start.map(|at| (super::SearchDirection::Forward, at));
+            assert_eq!(SEARCH_START.take(), search, "{case}");
+        }
+    }
+
+    #[test]
+    fn replace_selects_a_match_before_replacing_it() {
+        let mut app = test_app();
+        app.doc = nybble_core::Document::from_bytes(b"x ID=12 ID=345".to_vec(), false);
+        app.search_mode = super::SearchMode::Regex;
+        let _ = app.update(Message::ReplaceInputChanged("_".to_owned()));
+
+        // A search text that is not complete yet changes nothing.
+        app.selection = Some((0, 1));
+        let _ = app.update(Message::SearchInputChanged("ID=[0-9".to_owned()));
+        let _ = app.update(Message::ReplaceCurrent);
+        assert!(!app.doc.is_dirty());
+        assert!(app.status_message.starts_with("Regex error: "));
+
+        let _ = app.update(Message::SearchInputChanged("ID=[0-9]+".to_owned()));
+        for (offset, match_len, expected) in [(2, 5, "x _ ID=345"), (4, 6, "x _ _")] {
+            app.selection = Some((0, 1));
+            let before = app.doc.edit_epoch();
+            let _ = app.update(Message::ReplaceCurrent);
+            assert_eq!(app.doc.edit_epoch(), before);
+            let _ = app.update(Message::SearchCompleted {
+                generation: app.op_gen,
+                match_len,
+                wrapped: false,
+                result: Ok(Some(offset)),
+            });
+            let end = offset + match_len as u64 - 1;
+            assert_eq!(app.selection, Some((offset, end)));
+            let _ = app.update(Message::ReplaceCurrent);
+            let bytes = app.doc.read_vec(0, 32).unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes), expected);
+        }
+
+        // Each match is one undo step.
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"x _ ID=345");
+    }
+
+    #[test]
+    fn replace_sees_matches_that_take_more_or_fewer_bytes_than_the_search_text() {
+        let mut app = test_app();
+        app.search_mode = super::SearchMode::Utf8;
+        // Ignoring case, a 3-byte "ẞ" matches a 2-byte "ß", and "å" the 3-byte Angstrom sign.
+        for (find, bytes) in [("ß", "ẞ".repeat(20)), ("\u{212B}", "å".repeat(20))] {
+            let _ = app.update(Message::SearchInputChanged(find.repeat(19)));
+            let query = app.build_search_query().unwrap();
+            app.doc = nybble_core::Document::from_bytes(bytes.into_bytes(), false);
+            assert!(
+                app.match_at(&query, 0)
+                    .is_some_and(|(_, end)| end < app.doc.len())
+            );
+            assert_eq!(app.match_at(&query, 1), None);
+        }
+
+        // The longest match that a regex search selects.
+        let query = super::SearchQuery::Regex {
+            pattern: "a+".to_owned(),
+            case_sensitive: true,
+        };
+        app.doc = nybble_core::Document::from_bytes(vec![b'a'; 5000], false);
+        assert_eq!(app.match_at(&query, 1), Some((1, 4096)));
     }
 
     #[test]
