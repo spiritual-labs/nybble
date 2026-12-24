@@ -240,6 +240,8 @@ pub(crate) enum ExpandToken {
     SchemaArray {
         offset: u64,
         count: u64,
+        /// Whether `count` comes from the file, which should then hold that many items.
+        counted: bool,
         default_endian: SchemaEndian,
         item_fields: Arc<[FieldSpec]>,
         vars: Option<Arc<schema::VarLayer>>,
@@ -966,6 +968,7 @@ fn expand_in_slice(
                 ExpandToken::SchemaArray {
                     offset,
                     count,
+                    counted,
                     default_endian,
                     item_fields,
                     vars,
@@ -975,6 +978,7 @@ fn expand_in_slice(
                     limits,
                     offset,
                     count,
+                    counted,
                     default_endian,
                     &item_fields,
                     vars.as_ref(),

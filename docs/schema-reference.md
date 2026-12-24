@@ -881,7 +881,7 @@ The result is added to the value:
 | `[UNVERIFIED: overlaps checksum field]` | The field shares bytes with a checksum field checked before it that is not the same check (another position, range, algorithm or byte order). |
 | `[UNVERIFIED: budget]` | Checking the range would take the checksums of this parse or expansion past 64 MiB of data, or the search for checksums that depend on each other reached its limit (see [Limits](#limits)). |
 
-For a mismatch, the GUI tree shows a **Fix** button that writes the expected value in the field's byte order, and **Tools > Check / Repair Integrity...** and the Pre-Save Integrity Repair Checklist list the field as `Schema: path/to/field`, including checksum fields inside arrays. Neither is offered for read-only files.
+For a mismatch, the GUI tree shows a **Fix** button that writes the expected value in the field's byte order, and **Tools > Check / Repair Integrity...** and the Pre-Save Integrity Repair Checklist list the field as `Schema: path/to/field`, including checksum fields inside arrays. Neither is offered for read-only files. The integrity check only passes when it could check every checksum. It reports itself as incomplete when a field is marked `[UNVERIFIED]`, for whatever reason, and when a [limit](#limits) or the end of the file leaves checksum fields out. Only the items of an array with a fixed `count` may be missing at the end of the file, so a large `count` can stand for "up to the end of the file".
 
 ```toml
 # verify-demo.toml
@@ -1071,7 +1071,7 @@ Nybble opens untrusted files, so schemas run within fixed limits. Some limits ar
 | Text preview | `max_len` up to 1,024 bytes | The rest of the text is not shown. |
 | `nybble inspect --depth` | at most 8; at most 8,192 nodes in total | Deeper arrays stay collapsed, and expanding stops at 8,192 nodes. |
 
-`nybble inspect --depth` shares its checksum and measuring budgets across all of its expansions. The integrity check shares them between its parse and all the arrays it expands, and checks at most 4,096 nodes, with at most 65,536 field reads in arrays. Each expansion still gets its own field reads and bitfield nodes. In the GUI tree, every expansion starts with fresh budgets, so checksums that depend on each other are only found within one parse or expansion there.
+`nybble inspect --depth` shares its checksum and measuring budgets across all of its expansions. The integrity check shares them between its parse and all the arrays it expands. It expands no more arrays after 4,096 nodes or 65,536 field reads in arrays, and reports itself as incomplete when a limit leaves out fields that can hold a `verify` checksum. Each expansion still gets its own field reads and bitfield nodes. In the GUI tree, every expansion starts with fresh budgets, so checksums that depend on each other are only found within one parse or expansion there.
 
 ## Testing a schema
 
