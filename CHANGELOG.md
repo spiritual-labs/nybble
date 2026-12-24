@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **CLI**: `diff` (for either file) and `patch` (for the base file) read stdin for `-`, as `inspect`, `hash`, `search`, `strings`, `dump`, `slice` and `split` already did; they used to look for a file named `-`.
+- **Library API**: `PagedFile::open` and `Document::open` fail with `<path> is not a regular file` for a pipe, device or directory instead of opening it as an empty or unreadable document.
+
+### Fixed
+- **CLI**: pipes (such as `<(command)` in a shell), FIFOs, devices and `/proc` files were read as empty files, so `diff` called any two of them identical and passed `--max-delta-bytes 0`, and `hash`, `inspect`, `search` and `strings` reported on 0 bytes. They are now read into memory like stdin, up to 256 MiB; beyond that the command fails with `<path> input exceeds 268435456 byte CLI cap`.
+
 ## [0.9.1] - 2026-12-17
 
 The Linux release binaries needed glibc 2.43 and so failed to start on most distributions; they now need glibc 2.28 or newer. This release also fixes many ways in which crafted files, schemas, patches and workspace files could crash Nybble, hang it or exhaust its memory, escapes text taken from files in terminal and export output, and makes saving safer: saves detect files changed on disk and, on Unix, keep symbolic and hard links intact and no longer write through most links that another user could have placed (see Security for the ones still followed).

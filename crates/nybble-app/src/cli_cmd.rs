@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nybble_core::{
-    ByteSource, CompiledRegex, CrcParams, DiffKind, DiffMode, DiffOptions, DiffResult, Document,
-    Endianness, HexDumpOptions, MAX_PATCH_OUTPUT_BYTES, PatchFormat, SearchQuery,
+    ByteSource, CompiledRegex, CoreError, CrcParams, DiffKind, DiffMode, DiffOptions, DiffResult,
+    Document, Endianness, HexDumpOptions, MAX_PATCH_OUTPUT_BYTES, PatchFormat, SearchQuery,
     StringExtractOptions, TypedSearchKind, apply_patch, compute_custom_crc,
     compute_selection_stats, concatenate_files, diff_sources, export_patch_from_diff,
     extract_strings, parse_hex_wildcard_pattern, parse_typed_search_bytes, search_all_matches,
@@ -25,23 +25,42 @@ use crate::config::{default_config_dir, user_schemas_dir};
 
 const MAX_STDIN_CLI_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Opens the input of a command: a file, or stdin for `-`.
+///
+/// A pipe (`/dev/stdin`, or the `/dev/fd/63` that a shell passes for `<(command)`) or a device has
+/// no length to page through, and files in `/proc` report one of 0. Paged, these would read as
+/// empty files, so they are read into memory like stdin.
 fn open_cli_source(path: &Path) -> Result<Document, String> {
     if path.as_os_str() == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .lock()
-            .take(MAX_STDIN_CLI_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("failed to read stdin: {e}"))?;
-        if (buf.len() as u64) > MAX_STDIN_CLI_BYTES {
-            return Err(format!(
-                "stdin input exceeds {MAX_STDIN_CLI_BYTES} byte CLI cap"
-            ));
-        }
-        Ok(Document::from_bytes(buf, true))
-    } else {
-        Document::open(path, true).map_err(|e| format!("failed to open {}: {e}", path.display()))
+        return read_cli_stream(std::io::stdin().lock(), "stdin");
     }
+    let open_error = |e: CoreError| format!("failed to open {}: {e}", path.display());
+    if let Ok(meta) = std::fs::metadata(path)
+        && (!meta.is_file() || meta.len() == 0)
+    {
+        let file = std::fs::File::open(path).map_err(|e| open_error(e.into()))?;
+        let doc = read_cli_stream(file, &path.to_string_lossy())?;
+        // A file that really is empty is still opened as one, so that it keeps its path.
+        if !meta.is_file() || !doc.is_empty() {
+            return Ok(doc);
+        }
+    }
+    Document::open(path, true).map_err(open_error)
+}
+
+/// Reads all of `stream` into memory, up to [`MAX_STDIN_CLI_BYTES`].
+fn read_cli_stream(stream: impl Read, name: &str) -> Result<Document, String> {
+    let mut buf = Vec::new();
+    stream
+        .take(MAX_STDIN_CLI_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {name}: {e}"))?;
+    if (buf.len() as u64) > MAX_STDIN_CLI_BYTES {
+        return Err(format!(
+            "{name} input exceeds {MAX_STDIN_CLI_BYTES} byte CLI cap"
+        ));
+    }
+    Ok(Document::from_bytes(buf, true))
 }
 
 /// User schema directory for a real CLI run: `<config dir>/schemas`, where the config dir
@@ -544,10 +563,15 @@ fn diff_with_user_schemas(
         }
     };
 
-    let left_doc = Document::open(left, true)
-        .map_err(|e| format!("failed to open {}: {e}", left.display()))?;
-    let right_doc = Document::open(right, true)
-        .map_err(|e| format!("failed to open {}: {e}", right.display()))?;
+    if left.as_os_str() == "-" && right.as_os_str() == "-" {
+        return Err("only one of the two files can be read from stdin (`-`)".to_owned());
+    }
+    // Both are read at the same time: a process that writes to both, as `tee` can, only goes on
+    // while both are read.
+    let right_path = right.to_path_buf();
+    let right_doc = std::thread::spawn(move || open_cli_source(&right_path));
+    let left_doc = open_cli_source(left)?;
+    let right_doc = right_doc.join().expect("the reader panicked")?;
     let cancel = AtomicBool::new(false);
     let result = diff_sources(
         &left_doc,
@@ -1265,8 +1289,7 @@ pub fn patch_to_writer(
     format: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let base_doc = Document::open(base, true)
-        .map_err(|e| format!("failed to open {}: {e}", base.display()))?;
+    let base_doc = open_cli_source(base)?;
     let meta = std::fs::metadata(patch)
         .map_err(|e| format!("failed to stat patch {}: {e}", patch.display()))?;
     if meta.len() > MAX_PATCH_OUTPUT_BYTES {
@@ -2542,6 +2565,98 @@ mod tests {
         let mut patch_out = Vec::new();
         patch_to_writer(&left, &patch, &patched, None, &mut patch_out).unwrap();
         assert_eq!(std::fs::read(&patched).unwrap(), b"HELLO_NYBBLE_9999");
+    }
+
+    /// A pipe that holds `bytes`, and the path a shell passes for it as `<(command)`.
+    #[cfg(unix)]
+    fn pipe_holding(bytes: &[u8]) -> (std::io::PipeReader, PathBuf) {
+        use std::io::Write as _;
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        // Few enough bytes for the pipe's buffer: this does not wait for them to be read.
+        writer.write_all(bytes).unwrap();
+        let path = path_of_pipe(&reader);
+        (reader, path)
+    }
+
+    #[cfg(unix)]
+    fn path_of_pipe(reader: &std::io::PipeReader) -> PathBuf {
+        use std::os::fd::AsRawFd as _;
+
+        PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_compares_the_contents_of_pipes() {
+        // Pipes were taken for empty files, so any two of them were identical and passed the gate.
+        let (_left, left) = pipe_holding(b"FIRMWARE-1");
+        let (_right, right) = pipe_holding(b"FIRMWARE-2");
+        let opts = DiffCliOptions {
+            max_delta_bytes: Some(0),
+            ..DiffCliOptions::default()
+        };
+        let mut out = Vec::new();
+        let err =
+            diff_to_writer_with_options(&left, &right, "auto", None, None, false, opts, &mut out)
+                .unwrap_err();
+        assert!(err.starts_with("diff gate failed"), "{err}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("Status: different (1 differing byte(s), 1 hunk(s))"),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_reads_both_files_at_the_same_time() {
+        use std::io::Write as _;
+
+        let (left, mut left_writer) = std::io::pipe().unwrap();
+        let (right, mut right_writer) = std::io::pipe().unwrap();
+        // `tee` writes to its outputs in turn, here more than the pipes' buffers hold.
+        std::thread::spawn(move || {
+            for _ in 0..64 {
+                left_writer.write_all(&[7; 16 * 1024]).unwrap();
+                right_writer.write_all(&[7; 16 * 1024]).unwrap();
+            }
+        });
+        let (left_path, right_path) = (path_of_pipe(&left), path_of_pipe(&right));
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            diff_to_writer(&left_path, &right_path, "auto", None, None, false, &mut out).unwrap();
+            done.send(String::from_utf8(out).unwrap()).unwrap();
+        });
+        let out = result
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("diff did not finish");
+        assert!(out.contains("Status: identical"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inputs_that_report_no_length_are_read_up_to_the_stdin_cap() {
+        use nybble_core::ByteSource as _;
+
+        use super::{MAX_STDIN_CLI_BYTES, open_cli_source};
+
+        let (_reader, pipe) = pipe_holding(b"FIRMWARE-1");
+        let doc = open_cli_source(&pipe).unwrap();
+        assert_eq!(doc.read_vec(0, 64).unwrap(), b"FIRMWARE-1");
+        assert!(open_cli_source("/dev/null".as_ref()).unwrap().is_empty());
+        // An empty file keeps its path, as schemas can match its extension.
+        let dir = tempdir().unwrap();
+        let empty = dir.path().join("empty.tga");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(open_cli_source(&empty).unwrap().path(), Some(&*empty));
+
+        let err = open_cli_source("/dev/zero".as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            format!("/dev/zero input exceeds {MAX_STDIN_CLI_BYTES} byte CLI cap")
+        );
     }
 
     #[cfg(unix)]

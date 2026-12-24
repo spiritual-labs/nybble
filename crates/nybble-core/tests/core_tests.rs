@@ -186,6 +186,21 @@ fn skip_big_file_test(test: &str) -> bool {
     false
 }
 
+/// These have no length to page through, and used to open as empty documents.
+#[cfg(unix)]
+#[test]
+fn only_regular_files_open_as_documents() {
+    let dir = tempdir().unwrap();
+    // Opening one waits for a writer, which never comes here.
+    let fifo = dir.path().join("fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.expect("run mkfifo").success());
+    for path in [std::path::Path::new("/dev/null"), dir.path(), &fifo] {
+        let err = Document::open(path, true).unwrap_err().to_string();
+        assert!(err.ends_with("is not a regular file"), "{err}");
+    }
+}
+
 #[test]
 fn ten_gib_sparse_file_opens_under_50ms_and_supports_inplace_patch() {
     if skip_big_file_test("ten_gib_sparse_file_opens_under_50ms_and_supports_inplace_patch") {

@@ -95,9 +95,9 @@ pub enum Command {
     },
     /// Compare two binary files headlessly and optionally export a patch.
     Diff {
-        /// Base / left binary file path.
+        /// Base / left binary file path (`-` reads stdin).
         left: PathBuf,
-        /// Target / right binary file path.
+        /// Target / right binary file path (`-` reads stdin).
         right: PathBuf,
         /// Comparison algorithm (`auto`, `aligned`, or `structural`).
         #[arg(long, default_value = "auto")]
@@ -132,7 +132,7 @@ pub enum Command {
     },
     /// Apply a BPS (verified binary), IPS (legacy <=16 MiB), or Unified-Hex (readable text) patch to a base file.
     Patch {
-        /// Original base binary file path.
+        /// Original base binary file path (`-` reads stdin).
         base: PathBuf,
         /// Patch file path (`.bps` verified binary, `.ips` legacy overwrite, or `.hexpatch`/`.patch` readable text diff).
         patch: PathBuf,
