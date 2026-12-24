@@ -49,7 +49,7 @@ pub mod zstd;
 
 pub use export::{LayoutExportFormat, export_layout, export_parsed_layout, export_schema};
 pub use integrity::{
-    IntegrityIssue, compute_pe_checksum, scan_integrity_issues, scan_integrity_issues_for_path,
+    IntegrityIssue, IntegrityReport, compute_pe_checksum, scan_integrity, scan_integrity_issues,
 };
 pub use ksy::{KsyError, KsyImportReport, import_ksy_file, import_ksy_to_toml};
 pub use parser::{ColorTag, NodeEditHint, ParseLimits, ParsedDocument, RegionSpan, StructureNode};

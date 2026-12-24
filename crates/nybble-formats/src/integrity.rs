@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use nybble_core::{ByteSource, CrcParams};
 
@@ -15,9 +16,16 @@ use crate::tar::{format_tar_name, parse_tar_size, round_up_512};
 
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 const MAX_PE_CHECKSUM_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PNG_CHUNK_CRC_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PNG_CHUNKS_SCAN: usize = 512;
-const MAX_TAR_ENTRIES_SCAN: usize = 512;
+/// Time after which the scan of a PNG or TAR file stops, as the window waits for it. Reading takes
+/// long from a slow disk, and from a document with very many edits.
+const MAX_SCAN_TIME: Duration = Duration::from_secs(2);
+/// Bytes of PNG chunks one scan may read, as a chunk is read to its end whatever time that takes.
+const MAX_PNG_BYTES: u64 = 256 * 1024 * 1024;
+/// The most that is read of a TAR entry's pax records: they rarely take more than a few KiB.
+const MAX_PAX_BYTES: usize = 1024 * 1024;
+/// Issues at which the scan of a PNG or TAR file stops: the checklist lays out a row for each, which
+/// takes seconds and over a gigabyte of memory for tens of thousands.
+const MAX_ISSUES: usize = 4096;
 const MAX_WAV_CHUNKS_SCAN: usize = 512;
 const MAX_SCHEMA_NODES_SCAN: usize = 4096;
 /// Field evaluations all array expansions of one schema scan may spend together. Each expansion
@@ -40,27 +48,46 @@ pub struct IntegrityIssue {
     pub expected_bytes: Vec<u8>,
 }
 
-/// Scans `source` for stale CRCs, checksums, container size fields, and schema `verify` failures.
-///
-/// Bounded by strict per-format size and node limits so multi-gigabyte files stay responsive.
+/// What [`scan_integrity`] found, and how much of the file that covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntegrityReport {
+    /// The mismatches found.
+    pub issues: Vec<IntegrityIssue>,
+    /// Number of checksums and size fields compared, right or wrong.
+    pub checked: usize,
+    /// What was left unchecked and why, because of the scan's limits or damage to the file. Unless
+    /// this is empty, a file without issues is not known to be intact.
+    pub unchecked: Vec<String>,
+}
+
+const CUT_OFF: &str = "cut off by the end of the file";
+const SCAN_LIMIT: &str = "past the scan limit";
+const ISSUE_LIMIT: &str = "past the limit of 4,096 issues";
+const UNREADABLE: &str = "could not be read";
+
+/// The issues found by [`scan_integrity`] in a source without a path. An empty list does not mean
+/// that everything was checked: for that, see [`IntegrityReport::unchecked`].
 pub fn scan_integrity_issues(
     source: &dyn ByteSource,
     explicit_format: Option<FormatKind>,
     explicit_schema: Option<&SchemaSpec>,
     registry: &SchemaRegistry,
 ) -> Vec<IntegrityIssue> {
-    scan_integrity_issues_for_path(source, None, explicit_format, explicit_schema, registry)
+    scan_integrity(source, None, explicit_format, explicit_schema, registry).issues
 }
 
-/// Path-aware variant of [`scan_integrity_issues`] supporting schema `extensions` and `override_builtin`.
-pub fn scan_integrity_issues_for_path(
+/// Scans `source` for stale CRCs, checksums, container size fields, and schema `verify` failures.
+/// `path` lets schemas match by `extensions`.
+///
+/// Bounded by strict per-format size and node limits so multi-gigabyte files stay responsive.
+pub fn scan_integrity(
     source: &dyn ByteSource,
     path: Option<&Path>,
     explicit_format: Option<FormatKind>,
     explicit_schema: Option<&SchemaSpec>,
     registry: &SchemaRegistry,
-) -> Vec<IntegrityIssue> {
-    let mut issues = Vec::new();
+) -> IntegrityReport {
+    let mut report = IntegrityReport::default();
 
     // 1. Declarative TOML schema verify fields (explicit, override_builtin, or fallback auto-matched).
     let matched_schema = if explicit_schema.is_none() && explicit_format.is_none() {
@@ -81,7 +108,7 @@ pub fn scan_integrity_issues_for_path(
             spec,
             EvalBudget::default(),
             MAX_SCHEMA_SCAN_STEPS,
-            &mut issues,
+            &mut report,
         );
     }
 
@@ -99,11 +126,11 @@ pub fn scan_integrity_issues_for_path(
                     | Some([b'u', b's', b't', b'a', b'r', b' ', b' ', 0])
             );
         match fmt {
-            FormatKind::Png => scan_png_issues(source, &mut issues),
-            FormatKind::Pe => scan_pe_issues(source, &mut issues),
-            FormatKind::Wav => scan_wav_issues(source, &mut issues),
-            FormatKind::Tar => scan_tar_issues(source, &mut issues),
-            FormatKind::Unknown if matches_ustar_magic => scan_tar_issues(source, &mut issues),
+            FormatKind::Png => scan_png_issues(source, &mut report),
+            FormatKind::Pe => scan_pe_issues(source, &mut report),
+            FormatKind::Wav => scan_wav_issues(source, &mut report),
+            FormatKind::Tar => scan_tar_issues(source, &mut report),
+            FormatKind::Unknown if matches_ustar_magic => scan_tar_issues(source, &mut report),
             _ => {}
         }
     }
@@ -111,7 +138,7 @@ pub fn scan_integrity_issues_for_path(
     // Ensure unique non-overlapping, in-bounds repair spans before handing to overwrite_spans.
     let source_len = source.len();
     let mut accepted_ranges: Vec<(u64, u64)> = Vec::new();
-    issues.retain(|issue| {
+    report.issues.retain(|issue| {
         if issue.expected_bytes.is_empty() {
             return false;
         }
@@ -130,12 +157,13 @@ pub fn scan_integrity_issues_for_path(
         accepted_ranges.push((issue.offset, end));
         true
     });
-    issues
+    report
 }
 
 /// Collects schema `verify` mismatches. Arrays stay lazy in the parsed tree, so they are expanded
 /// here to reach `verify` fields in their items: only once the nodes around them have been scanned,
-/// so array items never crowd out fields the tree shows directly.
+/// so array items never crowd out fields the tree shows directly. Past [`MAX_SCHEMA_NODES_SCAN`]
+/// nodes, no more arrays are expanded.
 ///
 /// The parse and every expansion share the verify and measure pools of `budget`. Each expansion
 /// gets its own field evaluations, as it would in the tree, drawn from `array_steps` in all.
@@ -144,8 +172,11 @@ fn collect_schema_issues(
     spec: &SchemaSpec,
     mut budget: EvalBudget,
     mut array_steps: usize,
-    out: &mut Vec<IntegrityIssue>,
+    report: &mut IntegrityReport,
 ) {
+    if !budget.track_verify(&spec.fields) {
+        return;
+    }
     let limits = ParseLimits::default();
     let mut ids = IdGen::new(0);
     let roots = schema::parse_top(source, spec, &mut ids, &limits, &mut budget);
@@ -162,11 +193,16 @@ fn collect_schema_issues(
             if let ExpandToken::SchemaArray {
                 offset,
                 count,
+                counted,
                 default_endian,
                 item_fields,
                 vars,
             } = token
             {
+                if visited >= MAX_SCHEMA_NODES_SCAN {
+                    budget.leave_out(&item_fields, 0);
+                    continue;
+                }
                 budget.refill_steps();
                 budget.steps = budget.steps.min(array_steps);
                 let given = budget.steps;
@@ -176,6 +212,7 @@ fn collect_schema_issues(
                     &limits,
                     offset,
                     count,
+                    counted,
                     default_endian,
                     &item_fields,
                     vars.as_ref(),
@@ -190,9 +227,6 @@ fn collect_schema_issues(
             continue;
         };
         visited += 1;
-        if visited > MAX_SCHEMA_NODES_SCAN {
-            break;
-        }
         let path: Rc<str> = match parent {
             Some(parent) => format!("{parent}/{}", node.name).into(),
             None => node.name.as_str().into(),
@@ -200,7 +234,7 @@ fn collect_schema_issues(
         if let Some(expected_bytes) = node.repair_bytes.take() {
             let current_bytes =
                 read_vec_bounded(source, node.offset, expected_bytes.len()).unwrap_or_default();
-            out.push(IntegrityIssue {
+            report.issues.push(IntegrityIssue {
                 label: format!("Schema: {path}"),
                 detail: node.summary.clone(),
                 offset: node.offset,
@@ -208,84 +242,96 @@ fn collect_schema_issues(
                 expected_bytes,
             });
         }
-        if let Some(token @ ExpandToken::SchemaArray { .. }) = node.expand_token.take()
-            && node.depth < limits.max_depth
-        {
+        if let Some(token @ ExpandToken::SchemaArray { .. }) = node.expand_token.take() {
             arrays.push_back((token, node.depth, Rc::clone(&path)));
         }
         for child in node.children.into_iter().rev() {
             stack.push((child, Some(Rc::clone(&path))));
         }
     }
+
+    report.checked += budget.verified;
+    if budget.unverified {
+        report
+            .unchecked
+            .push("schema checksums that are marked UNVERIFIED or could not be reached".to_owned());
+    }
 }
 
-fn scan_png_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
+fn scan_png_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
     let file_len = source.len();
     if file_len < 8 || read_bytes::<8>(source, 0) != Some(PNG_MAGIC) {
         return;
     }
 
     let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let mut budget = MAX_PNG_BYTES;
     let mut offset = 8u64;
     let mut chunks = 0usize;
 
-    while offset < file_len && chunks < MAX_PNG_CHUNKS_SCAN {
+    let why = loop {
+        if report.issues.len() >= MAX_ISSUES {
+            break ISSUE_LIMIT;
+        }
+        // A whole file ends with an IEND chunk.
+        if file_len - offset < 12 {
+            break CUT_OFF;
+        }
         let Some(header) = read_bytes::<8>(source, offset) else {
-            break;
+            break UNREADABLE;
         };
         let payload_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         let chunk_type = [header[4], header[5], header[6], header[7]];
         let type_str = format_ascii_fixed(&chunk_type);
 
-        let Some(data_offset) = offset.checked_add(8) else {
-            break;
-        };
-        let Some(crc_offset) = data_offset.checked_add(payload_len as u64) else {
-            break;
-        };
-        let Some(total_end) = crc_offset.checked_add(4) else {
-            break;
-        };
-        if total_end > file_len {
-            break;
+        let crc_span_len = 4 + u64::from(payload_len);
+        if file_len - offset < crc_span_len + 8 {
+            break CUT_OFF;
         }
+        let crc_offset = offset + 4 + crc_span_len;
+        if crc_span_len > budget || started.elapsed() >= MAX_SCAN_TIME {
+            break SCAN_LIMIT;
+        }
+        budget -= crc_span_len;
 
-        let crc_span_len = 4u64.saturating_add(payload_len as u64);
-        if crc_span_len <= MAX_PNG_CHUNK_CRC_BYTES
-            && let Some(stored) = read_u32_be(source, crc_offset)
-            && let Ok(expected_u64) = nybble_core::compute_custom_crc(
-                source,
-                offset + 4,
-                crc_span_len,
-                CrcParams::CRC32_IEEE,
-                &cancel,
-            )
-        {
-            let expected = expected_u64 as u32;
-            if stored != expected {
-                out.push(IntegrityIssue {
-                    label: format!("PNG {type_str} chunk #{chunks} CRC32"),
-                    detail: format!("0x{stored:08X} -> 0x{expected:08X}"),
-                    offset: crc_offset,
-                    current_bytes: stored.to_be_bytes().to_vec(),
-                    expected_bytes: expected.to_be_bytes().to_vec(),
-                });
-            }
+        let Some(stored) = read_u32_be(source, crc_offset) else {
+            break UNREADABLE;
+        };
+        let Ok(expected_u64) = nybble_core::compute_custom_crc(
+            source,
+            offset + 4,
+            crc_span_len,
+            CrcParams::CRC32_IEEE,
+            &cancel,
+        ) else {
+            break UNREADABLE;
+        };
+        report.checked += 1;
+        let expected = expected_u64 as u32;
+        if stored != expected {
+            report.issues.push(IntegrityIssue {
+                label: format!("PNG {type_str} chunk #{chunks} CRC32"),
+                detail: format!("0x{stored:08X} -> 0x{expected:08X}"),
+                offset: crc_offset,
+                current_bytes: stored.to_be_bytes().to_vec(),
+                expected_bytes: expected.to_be_bytes().to_vec(),
+            });
         }
 
         chunks += 1;
         if &chunk_type == b"IEND" {
-            break;
+            return;
         }
-        offset = total_end;
-    }
+        offset = crc_offset + 4;
+    };
+    report
+        .unchecked
+        .push(format!("PNG chunks from #{chunks} at 0x{offset:X} ({why})"));
 }
 
-fn scan_pe_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
+fn scan_pe_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
     let file_len = source.len();
-    if !(64..=MAX_PE_CHECKSUM_BYTES).contains(&file_len) {
-        return;
-    }
     let Some(dos) = read_bytes::<64>(source, 0) else {
         return;
     };
@@ -332,11 +378,19 @@ fn scan_pe_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
         return;
     }
 
+    if file_len > MAX_PE_CHECKSUM_BYTES {
+        report
+            .unchecked
+            .push("PE checksum (the file is over 64 MiB)".to_owned());
+        return;
+    }
     let Some(expected) = compute_pe_checksum(source, checksum_offset) else {
+        report.unchecked.push(format!("PE checksum ({UNREADABLE})"));
         return;
     };
+    report.checked += 1;
     if stored != expected {
-        out.push(IntegrityIssue {
+        report.issues.push(IntegrityIssue {
             label: "PE Optional Header CheckSum".to_owned(),
             detail: format!("0x{stored:08X} -> 0x{expected:08X}"),
             offset: checksum_offset,
@@ -389,11 +443,8 @@ pub fn compute_pe_checksum(source: &dyn ByteSource, checksum_offset: u64) -> Opt
     Some((sum as u32).wrapping_add(file_len as u32))
 }
 
-fn scan_wav_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
+fn scan_wav_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
     let file_len = source.len();
-    if file_len < 12 || file_len > u32::MAX as u64 + 8 {
-        return;
-    }
     let Some(hdr) = read_bytes::<12>(source, 0) else {
         return;
     };
@@ -401,14 +452,21 @@ fn scan_wav_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
         return;
     }
     let stored = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    let covers_file = (file_len - 8) as u32;
+    // `riff_size == 0` marks streamed / unknown-length WAV capture headers.
+    if stored == 0 {
+        return;
+    }
+    let Ok(covers_file) = u32::try_from(file_len - 8) else {
+        report
+            .unchecked
+            .push("WAV RIFF size (the file is over 4 GiB)".to_owned());
+        return;
+    };
+    report.checked += 1;
     let riff_end = 8 + u64::from(stored);
-    // `riff_size == 0` marks streamed / unknown-length WAV capture headers. A RIFF chunk that ends
-    // before EOF may be followed by trailing data rather than have a stale size.
-    if stored == 0
-        || stored == covers_file
-        || (riff_end <= file_len && !riff_size_is_stale(source, riff_end))
-    {
+    // A RIFF chunk that ends before EOF may be followed by trailing data rather than have a stale
+    // size.
+    if stored == covers_file || (riff_end <= file_len && !riff_size_is_stale(source, riff_end)) {
         return;
     }
     // A stale size is repaired to cover the chunks, which is the whole file unless trailing data
@@ -418,7 +476,7 @@ fn scan_wav_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
     if expected == stored {
         return;
     }
-    out.push(IntegrityIssue {
+    report.issues.push(IntegrityIssue {
         label: "WAV RIFF Chunk Size".to_owned(),
         detail: format!("{stored} B (0x{stored:08X}) -> {expected} B (0x{expected:08X})"),
         offset: 4,
@@ -562,24 +620,42 @@ fn starts_wav_chunk(source: &dyn ByteSource, offset: u64) -> bool {
     })
 }
 
-fn scan_tar_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
+fn scan_tar_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
     let file_len = source.len();
+    let started = Instant::now();
     let mut off = 0u64;
     let mut entries = 0usize;
+    let mut zero_blocks = 0usize;
+    let mut size_from_pax = None;
 
-    while off.saturating_add(512) <= file_len && entries < MAX_TAR_ENTRIES_SCAN {
+    let why = 'entries: loop {
+        if off == file_len {
+            return;
+        }
+        if file_len - off < 512 {
+            break CUT_OFF;
+        }
+        if started.elapsed() >= MAX_SCAN_TIME {
+            break SCAN_LIMIT;
+        }
         let Some(hdr) = read_bytes::<512>(source, off) else {
-            break;
+            break UNREADABLE;
         };
-        if hdr.iter().all(|&b| b == 0) {
-            break;
+        if hdr == [0; 512] {
+            zero_blocks += 1;
+            off += 512;
+            continue;
         }
         if &hdr[257..262] != b"ustar" {
-            break;
+            break "not a ustar header";
+        }
+        zero_blocks = 0;
+        if report.issues.len() >= MAX_ISSUES {
+            break ISSUE_LIMIT;
         }
 
         let Some(stored_sum) = parse_tar_octal_u32(&hdr[148..156]) else {
-            break;
+            break "invalid checksum field";
         };
         let expected_sum: u32 = hdr
             .iter()
@@ -593,6 +669,7 @@ fn scan_tar_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
             })
             .sum();
 
+        report.checked += 1;
         if stored_sum != expected_sum && expected_sum <= 0o777_777 {
             let expected_bytes = format!("{expected_sum:06o}\0 ").into_bytes();
             if expected_bytes.len() == 8 {
@@ -602,7 +679,7 @@ fn scan_tar_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
                 } else {
                     format!("TAR Header Checksum ({name})")
                 };
-                out.push(IntegrityIssue {
+                report.issues.push(IntegrityIssue {
                     label,
                     detail: format!("0{stored_sum:06o} -> 0{expected_sum:06o}"),
                     offset: off + 148,
@@ -612,19 +689,75 @@ fn scan_tar_issues(source: &dyn ByteSource, out: &mut Vec<IntegrityIssue>) {
             }
         }
 
-        let Some(payload_len) = parse_tar_size(&hdr[124..136]) else {
-            break;
+        entries += 1;
+        let kind = hdr[156];
+        let mut payload_off = off + 512;
+        // The map of a GNU sparse file can go on in blocks of its own, which the size leaves out.
+        let mut more_map = kind == b'S' && &hdr[257..265] == b"ustar  \0" && hdr[482] != 0;
+        while more_map {
+            let map = read_bytes::<512>(source, payload_off);
+            let Some(map) = map.filter(|_| started.elapsed() < MAX_SCAN_TIME) else {
+                off = payload_off;
+                break 'entries "the map of the sparse file before could not be read";
+            };
+            more_map = map[504] != 0;
+            payload_off += 512;
+        }
+        let mut size = parse_tar_size(&hdr[124..136]);
+        // Pax records are about the next file, not about the headers that can come before it.
+        if !matches!(kind, b'x' | b'X' | b'g' | b'L' | b'K') {
+            size = size_from_pax.take().or(size);
+        }
+        // Links, devices and directories have no data, whatever their size.
+        if matches!(kind, b'1'..=b'6') {
+            size = Some(0);
+        }
+        let next_off = size.and_then(|size| payload_off.checked_add(round_up_512(size)));
+        let (Some(size), Some(next_off)) = (size, next_off) else {
+            off = payload_off;
+            break "the entry before has an invalid size";
         };
-        let padded_len = round_up_512(payload_len);
-        let Some(next_off) = off.checked_add(512).and_then(|v| v.checked_add(padded_len)) else {
-            break;
-        };
-        if next_off <= off {
-            break;
+        if next_off > file_len {
+            off = payload_off;
+            break "the entry before runs past the end of the file";
+        }
+        if matches!(kind, b'x' | b'X') {
+            let len = size.min(MAX_PAX_BYTES as u64) as usize;
+            let records = read_vec_bounded(source, payload_off, len);
+            let Some(given) = records.as_deref().and_then(pax_size) else {
+                off = payload_off;
+                break "the pax records before could not be read";
+            };
+            size_from_pax = given;
         }
         off = next_off;
-        entries += 1;
+    };
+    if zero_blocks >= 2 {
+        // They end the archive: whatever follows is not part of it.
+        return;
     }
+    report
+        .unchecked
+        .push(format!("TAR entries from #{entries} at 0x{off:X} ({why})"));
+}
+
+/// The size of the next file, if the `records` of a pax extended header give it, as for files over
+/// 8 GiB. `None` if a record is damaged: that one could be the size. A record is
+/// `<length> <key>=<value>\n`, and the length is that of all of it. Zeros can follow the last one.
+fn pax_size(mut records: &[u8]) -> Option<Option<u64>> {
+    fn number<T: std::str::FromStr>(digits: &[u8]) -> Option<T> {
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    }
+    let mut size = None;
+    while records.first().is_some_and(|&b| b != 0) {
+        let space = records.iter().position(|&b| b == b' ')?;
+        let (record, rest) = records.split_at_checked(number(&records[..space])?)?;
+        if let Some(value) = record.get(space + 1..)?.strip_prefix(b"size=") {
+            size = Some(number(value.strip_suffix(b"\n")?)?);
+        }
+        records = rest;
+    }
+    Some(size)
 }
 
 fn parse_tar_octal_u32(field: &[u8]) -> Option<u32> {
@@ -704,9 +837,9 @@ item_fields = {records}
         // rest instead of each expansion (or the parse) getting a budget of its own.
         let mut budget = EvalBudget::default();
         budget.verify_bytes = 4 * 1024;
-        let mut issues = Vec::new();
-        collect_schema_issues(&src, &spec, budget, MAX_SCHEMA_SCAN_STEPS, &mut issues);
-        let labels: Vec<_> = issues.iter().map(|i| i.label.as_str()).collect();
+        let mut report = IntegrityReport::default();
+        collect_schema_issues(&src, &spec, budget, MAX_SCHEMA_SCAN_STEPS, &mut report);
+        let labels: Vec<_> = report.issues.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(
             labels,
             [
@@ -716,16 +849,18 @@ item_fields = {records}
                 "Schema: A/Item #2/Crc",
             ]
         );
+        assert_eq!((report.checked, report.unchecked.len()), (4, 1));
 
-        let mut issues = Vec::new();
+        let mut report = IntegrityReport::default();
         collect_schema_issues(
             &src,
             &spec,
             EvalBudget::default(),
             MAX_SCHEMA_SCAN_STEPS,
-            &mut issues,
+            &mut report,
         );
-        assert_eq!(issues.len(), 7);
+        assert_eq!(report.issues.len(), 7);
+        assert_eq!((report.checked, report.unchecked.len()), (7, 0));
     }
 
     #[test]
@@ -753,12 +888,10 @@ item_fields = [ {{ name = "Crc", kind = "u32", verify = {{ algo = "crc32", start
         .unwrap();
         let src = SliceSource::from(b"\x41\x78\x56\x34\x12".to_vec());
         let scan = |array_steps| {
-            let mut issues = Vec::new();
-            collect_schema_issues(&src, &spec, EvalBudget::default(), array_steps, &mut issues);
-            issues
-                .iter()
-                .map(|i| (i.label.clone(), i.detail.clone()))
-                .collect::<Vec<_>>()
+            let mut report = IntegrityReport::default();
+            collect_schema_issues(&src, &spec, EvalBudget::default(), array_steps, &mut report);
+            let issues = report.issues.into_iter().map(|i| (i.label, i.detail));
+            (issues.collect::<Vec<_>>(), report.unchecked.is_empty())
         };
         let stale = vec![(
             "Schema: B/Item #0/Crc".to_owned(),
@@ -766,9 +899,9 @@ item_fields = [ {{ name = "Crc", kind = "u32", verify = {{ algo = "crc32", start
         )];
 
         // A spends all 4,096 of its expansion's evaluations; B still gets its own.
-        assert_eq!(scan(MAX_SCHEMA_SCAN_STEPS), stale);
+        assert_eq!(scan(MAX_SCHEMA_SCAN_STEPS), (stale.clone(), true));
         // The scan's total still caps them: none left for B, then one, enough for its checksum.
-        assert_eq!(scan(schema::MAX_EVAL_STEPS), []);
-        assert_eq!(scan(schema::MAX_EVAL_STEPS + 1), stale);
+        assert_eq!(scan(schema::MAX_EVAL_STEPS), (vec![], false));
+        assert_eq!(scan(schema::MAX_EVAL_STEPS + 1), (stale, true));
     }
 }

@@ -8,10 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **CLI**: `diff` (for either file) and `patch` (for the base file) read stdin for `-`, as `inspect`, `hash`, `search`, `strings`, `dump`, `slice` and `split` already did; they used to look for a file named `-`.
-- **Library API**: `PagedFile::open` and `Document::open` fail with `<path> is not a regular file` for a pipe, device or directory instead of opening it as an empty or unreadable document.
+- **Library API**: `scan_integrity` replaces `scan_integrity_issues_for_path` and returns an `IntegrityReport`: the issues, how many checksums and sizes were compared, and what was left unchecked. `PagedFile::open` and `Document::open` fail with `<path> is not a regular file` for a pipe, device or directory instead of opening it as an empty or unreadable document.
 
 ### Fixed
 - **CLI**: pipes (such as `<(command)` in a shell), FIFOs, devices and `/proc` files were read as empty files, so `diff` called any two of them identical and passed `--max-delta-bytes 0`, and `hash`, `inspect`, `search` and `strings` reported on 0 bytes. They are now read into memory like stdin, up to 256 MiB; beyond that the command fails with `<path> input exceeds 268435456 byte CLI cap`.
+- **Integrity check**: "Integrity check passed" was also shown for files that were not checked, or only in part. The check stopped after 512 PNG chunks or TAR entries, at cut-off or damaged data and after some TAR entries (such as sparse files and files over 8 GiB), skipped PNG chunks over 32 MiB and PE files over 64 MiB, and has nothing to compare in formats such as ZIP; the pre-save check missed the same stale checksums. PNG and TAR files are now checked to their end, within limits of two seconds, 256 MiB of PNG chunks and 4,096 issues. The check passes only if it compared something and left nothing out; otherwise it reports "Integrity check incomplete — no issues found so far | Not checked: ...", for example "PNG chunks from #22 at 0x189 (cut off by the end of the file)", or "Nothing to check — no checksum or size field that Nybble verifies". Schema `verify` fields that show `[UNVERIFIED]`, or that are missing because of a limit or the end of the file, count as not checked. After a save, the status also names what the pre-save check left out.
 
 ## [0.9.1] - 2026-12-17
 

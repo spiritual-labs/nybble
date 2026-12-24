@@ -329,6 +329,40 @@ impl FieldSpec {
             .map(Vec::as_slice)
     }
 
+    /// `true` if this field needs a variable that is not defined to find its place, size or fields.
+    fn lacks_variable(&self, vars: &VarScope) -> bool {
+        let keys = self.var_keys();
+        let needed = [
+            &keys.offset_from,
+            &keys.len_from,
+            &keys.count_from,
+            &keys.switch_on,
+        ];
+        needed
+            .into_iter()
+            .flatten()
+            .any(|key| vars.get(key).is_none())
+    }
+
+    /// How many items this array has.
+    fn item_count(&self, vars: &VarScope) -> u64 {
+        match (self.count, &self.var_keys().count_from) {
+            (Some(count), _) => count,
+            (None, Some(key)) => vars
+                .get(key)
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0),
+            (None, None) => 0,
+        }
+    }
+
+    /// The value this switch depends on, and the fields it reads for that value.
+    fn selected_branch(&self, vars: &VarScope) -> (Option<i128>, &[FieldSpec]) {
+        let val = (self.var_keys().switch_on.as_ref()).and_then(|key| vars.get(key));
+        let branch = val.and_then(|val| self.case_branch(val));
+        (val, branch.unwrap_or(&self.default))
+    }
+
     /// Bytes each item of this array spans wherever it is placed, if that does not depend on the
     /// data. Depth counts from the array (see `measure_array_len`), so items deep in the displayed
     /// tree still get their fixed width.
@@ -1579,6 +1613,30 @@ pub(crate) struct EvalBudget {
     restoring: usize,
     /// The `verify` fields checked so far.
     checked_sums: CheckedSums,
+    /// Number of `verify` fields checked so far, for the integrity scan to report.
+    pub(crate) verified: usize,
+    /// Set once a `verify` field could not be checked. That includes those that are not even
+    /// reached, if [`Self::track_verify`] was told about them.
+    pub(crate) unverified: bool,
+    /// The last field that is or holds a `verify` field, for each field list that has any, by the
+    /// address of the list.
+    last_verify: HashMap<usize, usize>,
+    /// What is missing so far in the current parse or expansion.
+    gap: Gap,
+}
+
+/// What the fields read so far lack, and what that means for the fields after them. Each kind of
+/// gap includes those before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    None,
+    /// The file has no bytes for a field: its variables are missing.
+    Skipped,
+    /// The end of an array is unknown: it claims the rest of the file, as if that ended there.
+    EndUnknown,
+    /// A field was left out by a limit or could not be read, or a variable is outdated: the next
+    /// fields may be read at the wrong place.
+    LeftOut,
 }
 
 impl Default for EvalBudget {
@@ -1593,6 +1651,10 @@ impl Default for EvalBudget {
             measure_failure: None,
             restoring: 0,
             checked_sums: CheckedSums::default(),
+            verified: 0,
+            unverified: false,
+            last_verify: HashMap::new(),
+            gap: Gap::None,
         }
     }
 }
@@ -1788,6 +1850,64 @@ impl EvalBudget {
     pub(crate) fn refill_steps(&mut self) {
         self.steps = MAX_EVAL_STEPS;
         self.bitfield_nodes = MAX_BITFIELD_NODES;
+        // Variables that were missing before an array are also missing in its items.
+        self.gap = self.gap.min(Gap::Skipped);
+    }
+
+    /// Makes [`Self::unverified`] tell when `verify` fields in `fields`, or anywhere inside them,
+    /// are not reached. Returns `false` if there are none.
+    pub(crate) fn track_verify(&mut self, fields: &[FieldSpec]) -> bool {
+        let mut last = None;
+        for (idx, field) in fields.iter().enumerate() {
+            let mut has_verify = field.verify.is_some();
+            let lists = field.cases.values().chain([&field.fields, &field.default]);
+            for list in lists.map(Vec::as_slice).chain([&*field.item_fields]) {
+                has_verify |= self.track_verify(list);
+            }
+            if has_verify {
+                last = Some(idx);
+            }
+        }
+        if let Some(last) = last {
+            self.last_verify.insert(fields.as_ptr().addr(), last);
+        }
+        last.is_some()
+    }
+
+    /// Notes what the fields read so far lack, if `verify` fields are tracked: nothing else asks.
+    fn widen_gap(&mut self, gap: Gap) {
+        if !self.last_verify.is_empty() {
+            self.gap = self.gap.max(gap);
+        }
+    }
+
+    /// Records that the fields of the list `fields` are left out from number `from` on, or may be
+    /// read at the wrong place.
+    pub(crate) fn leave_out(&mut self, fields: &[FieldSpec], from: usize) {
+        let last = self.last_verify.get(&fields.as_ptr().addr());
+        self.unverified |= last.is_some_and(|&last| last >= from);
+        self.widen_gap(Gap::LeftOut);
+    }
+
+    /// Records that `field` is skipped because it starts at the end of the file, or `past_end`.
+    fn skip(&mut self, field: &FieldSpec, vars: &VarScope, past_end: bool) {
+        if self.last_verify.is_empty() {
+            return;
+        }
+        // An array may end with the file, unless a variable counts its items.
+        let may_end = field.count.is_some() && !past_end && self.gap < Gap::EndUnknown;
+        let inner = match field.kind {
+            FieldKind::Array if may_end || field.item_count(vars) == 0 => &[],
+            FieldKind::Array => &*field.item_fields,
+            FieldKind::Switch => field.selected_branch(vars).1,
+            _ => &field.fields,
+        };
+        self.unverified |=
+            field.verify.is_some() || self.last_verify.contains_key(&inner.as_ptr().addr());
+        // Of two numbers with the same name, later fields would take the first for the second.
+        let is_number = schema_kind_to_inspector(field.kind).is_some();
+        let outdated = is_number && vars.get(&field.var_keys().name).is_some();
+        self.widen_gap(if outdated { Gap::LeftOut } else { Gap::Skipped });
     }
 }
 
@@ -1820,6 +1940,7 @@ pub(crate) fn expand_array(
     limits: &ParseLimits,
     start_offset: u64,
     count: u64,
+    counted: bool,
     default_endian: SchemaEndian,
     item_fields: &[FieldSpec],
     base_vars: Option<&Arc<VarLayer>>,
@@ -1833,8 +1954,15 @@ pub(crate) fn expand_array(
     let mut cursor = start_offset;
     let mut out = Vec::with_capacity(max_items);
 
-    for idx in 0..max_items {
-        if cursor >= file_len || budget.steps == 0 {
+    for idx in 0..count {
+        if cursor >= file_len {
+            if counted || budget.gap >= Gap::EndUnknown {
+                budget.leave_out(item_fields, 0);
+            }
+            break;
+        }
+        if idx >= max_items as u64 || budget.steps == 0 {
+            budget.leave_out(item_fields, 0);
             break;
         }
         let item_start = cursor;
@@ -1850,6 +1978,9 @@ pub(crate) fn expand_array(
             depth + 1,
             budget,
         );
+        if budget.gap == Gap::LeftOut && idx + 1 < count {
+            budget.leave_out(item_fields, 0);
+        }
         let item_len = cursor.saturating_sub(item_start);
         if item_len == 0 && children.is_empty() {
             break;
@@ -1930,6 +2061,10 @@ fn measure_array_len(
         measure_failure: None,
         restoring: 0,
         checked_sums: CheckedSums::default(),
+        verified: 0,
+        unverified: false,
+        last_verify: HashMap::new(),
+        gap: Gap::None,
     };
     // Depth counts from the array itself: where it sits in the displayed tree does not change
     // where it ends, and a validated schema then never reaches the depth limit.
@@ -2016,10 +2151,13 @@ fn eval_fields(
             // Skipped fields would make the measured length wrong: report it as unknown instead.
             budget.measure_failure.get_or_insert(ExtentUnknown::Layout);
         }
+        if !fields.is_empty() {
+            budget.leave_out(fields, 0);
+        }
         return out;
     }
 
-    for field in fields {
+    for (idx, field) in fields.iter().enumerate() {
         if budget.measuring && budget.measure_failure.is_some() {
             break;
         }
@@ -2028,14 +2166,19 @@ fn eval_fields(
                 // A field is left unwalked, so the measured length would come out short.
                 budget.measure_failure.get_or_insert(ExtentUnknown::Budget);
             }
+            budget.leave_out(fields, idx);
             break;
         }
         // The node cap bounds what is displayed; a measurement must see every field (its pool
         // bounds the work instead).
         if out.len() >= limits.max_nodes_per_expand && !budget.measuring {
+            budget.leave_out(fields, idx);
             break;
         }
         budget.steps -= 1;
+        if budget.gap == Gap::LeftOut || budget.gap >= Gap::Skipped && field.lacks_variable(vars) {
+            budget.leave_out(fields, idx);
+        }
 
         let saved_cursor = *cursor;
         if let Some(abs_off) = field.offset {
@@ -2060,6 +2203,7 @@ fn eval_fields(
         }
 
         if *cursor >= file_len {
+            budget.skip(field, vars, *cursor > file_len);
             if field.restore_cursor {
                 *cursor = saved_cursor;
             }
@@ -2352,15 +2496,7 @@ fn eval_fields(
             // variables its items set stay in their own scopes, so there is nothing to walk.
             FieldKind::Array if budget.measuring && field.restore_cursor => None,
             FieldKind::Array => {
-                let count = if let Some(c) = field.count {
-                    c
-                } else if let Some(key) = &field.var_keys().count_from {
-                    vars.get(key)
-                        .and_then(|v| u64::try_from(v).ok())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
+                let count = field.item_count(vars);
                 if count > 0 {
                     let scope = vars.snapshot();
                     let mut note = "";
@@ -2399,6 +2535,7 @@ fn eval_fields(
                                     {
                                         budget.measure_failure.get_or_insert(reason);
                                     }
+                                    budget.widen_gap(Gap::EndUnknown);
                                     note = reason.note();
                                     file_len - *cursor
                                 }
@@ -2418,6 +2555,7 @@ fn eval_fields(
                             ExpandToken::SchemaArray {
                                 offset: *cursor,
                                 count,
+                                counted: field.count.is_none(),
                                 default_endian: eff_endian,
                                 item_fields: Arc::clone(&field.item_fields),
                                 vars: scope,
@@ -2431,15 +2569,7 @@ fn eval_fields(
                 }
             }
             FieldKind::Switch => {
-                let disc = field
-                    .var_keys()
-                    .switch_on
-                    .as_ref()
-                    .and_then(|k| vars.get(k));
-                let selected_branch = disc
-                    .and_then(|val| field.case_branch(val))
-                    .unwrap_or(field.default.as_slice());
-
+                let (disc, selected_branch) = field.selected_branch(vars);
                 let start = *cursor;
                 budget.restoring += usize::from(field.restore_cursor);
                 let children = eval_fields(
@@ -2481,6 +2611,9 @@ fn eval_fields(
 
         if let Some(n) = node {
             out.push(n);
+        } else if field.kind != FieldKind::Array && !budget.measuring {
+            // The file ends inside the field, or cannot be read there.
+            budget.leave_out(fields, idx);
         }
         if field.restore_cursor {
             *cursor = saved_cursor;
@@ -2599,6 +2732,7 @@ where
             }
         };
         if let Some(expected) = expected {
+            budget.verified += 1;
             let actual = val as u32;
             if actual == expected {
                 formatted.push_str(" [OK]");
@@ -2610,6 +2744,8 @@ where
                     expected.to_be_bytes().to_vec()
                 });
             }
+        } else {
+            budget.unverified = true;
         }
     }
 
@@ -3256,6 +3392,7 @@ item_fields = [
         let Some(ExpandToken::SchemaArray {
             offset,
             count,
+            counted,
             default_endian,
             item_fields,
             vars,
@@ -3269,6 +3406,7 @@ item_fields = [
             &ParseLimits::default(),
             *offset,
             *count,
+            *counted,
             *default_endian,
             item_fields,
             vars.as_ref(),

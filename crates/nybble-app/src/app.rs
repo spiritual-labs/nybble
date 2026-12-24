@@ -31,9 +31,9 @@ use nybble_core::{
     search_prev_match, split_file_chunks, write_hex_dump_cancellable,
 };
 use nybble_formats::{
-    FormatKind, IntegrityIssue, LayoutExportFormat, NodeEditHint, ParseLimits, ParsedDocument,
-    RegionSpan, SchemaEndian, SchemaRegistry, SchemaSpec, StructureNode, export_layout,
-    generate_starter_schema_toml, import_ksy_file, scan_integrity_issues_for_path,
+    FormatKind, IntegrityIssue, IntegrityReport, LayoutExportFormat, NodeEditHint, ParseLimits,
+    ParsedDocument, RegionSpan, SchemaEndian, SchemaRegistry, SchemaSpec, StructureNode,
+    export_layout, generate_starter_schema_toml, import_ksy_file, scan_integrity,
 };
 
 use crate::builtin_schemas::{append_builtin_schemas, is_builtin};
@@ -1275,6 +1275,8 @@ pub struct NybbleApp {
     pending_confirm: Option<PendingAction>,
     after_save_action: Option<PendingAction>,
     integrity_checklist: Option<IntegrityChecklistState>,
+    /// What the check before the last save left unchecked, for the status once the file is saved.
+    save_not_checked: Option<String>,
     schema_manager_open: bool,
     settings_open: bool,
     installed_schemas: Vec<InstalledSchemaEntry>,
@@ -1636,6 +1638,7 @@ impl NybbleApp {
             pending_confirm: None,
             after_save_action: None,
             integrity_checklist: None,
+            save_not_checked: None,
             schema_manager_open: false,
             settings_open: false,
             installed_schemas,
@@ -2310,21 +2313,8 @@ impl NybbleApp {
             }
             Message::RequestSaveAs => pick_save_file_task(),
             Message::SaveAsDialogPicked(Some(path)) => {
-                if self.config.pre_save_integrity_check
-                    && !self.doc.read_only()
-                    && self.doc.is_dirty()
-                {
-                    let issues = self.scan_active_integrity_issues();
-                    if !issues.is_empty() {
-                        let count = issues.len();
-                        self.open_integrity_checklist(
-                            issues,
-                            IntegrityChecklistTarget::SaveAs(path),
-                        );
-                        self.status_message =
-                            format!("Pre-save check found {count} integrity issue(s)");
-                        return Task::none();
-                    }
+                if self.pre_save_check_stops(IntegrityChecklistTarget::SaveAs(path.clone())) {
+                    return Task::none();
                 }
                 self.start_streaming_save(path)
             }
@@ -2424,6 +2414,11 @@ impl NybbleApp {
                                 self.recompute_grid_layout();
                                 self.refresh_grid();
                                 self.status_message = format!("Saved {}", path.display());
+                                let not_checked = self.save_not_checked.take();
+                                append_status_note(
+                                    &mut self.status_message,
+                                    not_checked.as_deref(),
+                                );
                                 self.persist_last_session();
                                 if let Some(action) = self.after_save_action.take() {
                                     return self.execute_pending_action(action);
@@ -4345,16 +4340,25 @@ impl NybbleApp {
                 self.open_menu = None;
                 self.context_menu = None;
                 self.command_palette_open = false;
-                let issues = self.scan_active_integrity_issues();
-                if issues.is_empty() {
-                    self.clear_integrity_checklist();
-                    self.status_message =
-                        "Integrity check passed — no broken checksums or headers found".to_owned();
-                } else {
-                    let count = issues.len();
-                    self.open_integrity_checklist(issues, IntegrityChecklistTarget::ManualOnly);
+                let report = self.scan_active_integrity();
+                let not_checked = not_checked_note(&report);
+                if !report.issues.is_empty() {
+                    let count = report.issues.len();
+                    let target = IntegrityChecklistTarget::ManualOnly;
+                    self.open_integrity_checklist(report.issues, target);
                     self.status_message = format!("Found {count} integrity issue(s)");
+                } else {
+                    self.clear_integrity_checklist();
+                    self.status_message = if not_checked.is_some() {
+                        "Integrity check incomplete — no issues found so far"
+                    } else if report.checked == 0 {
+                        "Nothing to check — no checksum or size field that Nybble verifies"
+                    } else {
+                        "Integrity check passed — no broken checksums or headers found"
+                    }
+                    .to_owned();
                 }
+                append_status_note(&mut self.status_message, not_checked.as_deref());
                 Task::none()
             }
             Message::IntegrityToggleItem(idx) => {
@@ -12904,14 +12908,33 @@ impl NybbleApp {
         ))
     }
 
-    fn scan_active_integrity_issues(&self) -> Vec<IntegrityIssue> {
-        scan_integrity_issues_for_path(
+    fn scan_active_integrity(&self) -> IntegrityReport {
+        scan_integrity(
             &self.doc,
             self.doc.path(),
             self.explicit_format,
             self.explicit_schema.as_deref(),
             &self.schema_registry,
         )
+    }
+
+    /// Runs the pre-save integrity check, if it is on and there are edits to save. If it finds
+    /// issues, opens the checklist, which goes on with the save to `target`, and returns `true`.
+    fn pre_save_check_stops(&mut self, target: IntegrityChecklistTarget) -> bool {
+        self.save_not_checked = None;
+        if !self.config.pre_save_integrity_check || self.doc.read_only() || !self.doc.is_dirty() {
+            return false;
+        }
+        let report = self.scan_active_integrity();
+        self.save_not_checked = not_checked_note(&report);
+        if report.issues.is_empty() {
+            return false;
+        }
+        let count = report.issues.len();
+        self.open_integrity_checklist(report.issues, target);
+        self.status_message = format!("Pre-save check found {count} integrity issue(s)");
+        append_status_note(&mut self.status_message, self.save_not_checked.as_deref());
+        true
     }
 
     fn open_integrity_checklist(
@@ -12945,14 +12968,8 @@ impl NybbleApp {
             return pick_save_file_task();
         };
 
-        if self.config.pre_save_integrity_check && self.doc.is_dirty() {
-            let issues = self.scan_active_integrity_issues();
-            if !issues.is_empty() {
-                let count = issues.len();
-                self.open_integrity_checklist(issues, IntegrityChecklistTarget::SaveExisting);
-                self.status_message = format!("Pre-save check found {count} integrity issue(s)");
-                return Task::none();
-            }
+        if self.pre_save_check_stops(IntegrityChecklistTarget::SaveExisting) {
+            return Task::none();
         }
 
         self.perform_save_direct()
@@ -12999,6 +13016,8 @@ impl NybbleApp {
                     self.recompute_grid_layout();
                     self.refresh_grid();
                     self.status_message = format!("Saved ({strategy:?})");
+                    let not_checked = self.save_not_checked.take();
+                    append_status_note(&mut self.status_message, not_checked.as_deref());
                     if let Some(action) = self.after_save_action.take() {
                         return self.execute_pending_action(action);
                     }
@@ -15871,6 +15890,11 @@ fn append_status_note(status: &mut String, note: Option<&str>) {
         status.push_str(" | ");
         status.push_str(note);
     }
+}
+
+/// What an integrity check left unchecked, if anything, as a note for the status line.
+fn not_checked_note(report: &IntegrityReport) -> Option<String> {
+    (!report.unchecked.is_empty()).then(|| format!("Not checked: {}", report.unchecked.join("; ")))
 }
 
 /// `path` made absolute against the current directory (unchanged if that fails).
@@ -20924,12 +20948,163 @@ verify = { algo = "crc32", start = 0, len = 4 }
         // Repair & Save applies expected CRC in 1 undoable step and closes checklist
         let _ = app.update(Message::IntegrityRepairAndContinue);
         assert!(app.integrity_checklist.is_none());
-        assert!(app.scan_active_integrity_issues().is_empty());
+        assert!(app.scan_active_integrity().issues.is_empty());
         assert_ne!(app.doc.read_vec(29, 4).unwrap(), broken_crc);
 
         // Single undo reverts repaired CRC bytes back to stale value
         let _ = app.update(Message::Undo);
         assert_eq!(app.doc.read_vec(29, 4).unwrap(), broken_crc);
+    }
+
+    #[test]
+    fn integrity_check_covers_every_png_chunk_and_only_passes_files_it_checked() {
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        for i in 0..=600u32 {
+            let tag = if i < 600 { b"tEXt" } else { b"IEND" };
+            png.extend_from_slice(&0u32.to_be_bytes());
+            png.extend_from_slice(tag);
+            png.extend_from_slice(&nybble_core::crc32_bytes(tag).to_be_bytes());
+        }
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("chunks.png");
+        std::fs::write(&path, &png).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path],
+            config_dir: Some(dir.path().to_path_buf()),
+            ..LaunchConfig::default()
+        });
+        let check = |app: &mut NybbleApp| {
+            let _ = app.update(Message::RunIntegrityCheck);
+            app.status_message.clone()
+        };
+        assert!(check(&mut app).starts_with("Integrity check passed"));
+
+        // A stale CRC in a chunk past the 512th is found, before a save too.
+        let bad_crc = 8 + 590 * 12 + 8;
+        app.doc.overwrite(bad_crc, &[0; 4]).unwrap();
+        assert_eq!(check(&mut app), "Found 1 integrity issue(s)");
+        let _ = app.update(Message::Save);
+        assert_eq!(
+            app.status_message,
+            "Pre-save check found 1 integrity issue(s)"
+        );
+        assert_eq!(
+            app.integrity_checklist.as_ref().unwrap().issues[0].offset,
+            bad_crc
+        );
+
+        // Cut off in its last chunk, the file is only checked up to there.
+        let len = app.doc.len();
+        app.doc.delete(len - 1, 1).unwrap();
+        let not_checked =
+            " | Not checked: PNG chunks from #600 at 0x1C28 (cut off by the end of the file)";
+        assert_eq!(
+            check(&mut app),
+            format!("Found 1 integrity issue(s){not_checked}")
+        );
+        let _ = app.update(Message::IntegrityRepairAndContinue);
+        assert_eq!(
+            check(&mut app),
+            format!("Integrity check incomplete — no issues found so far{not_checked}")
+        );
+
+        // Without its signature, it is a file that Nybble has nothing to check in.
+        app.doc.overwrite(0, &[0; 8]).unwrap();
+        assert!(check(&mut app).starts_with("Nothing to check"));
+        assert!(app.integrity_checklist.is_none());
+    }
+
+    #[test]
+    fn saves_are_checked_first_and_say_what_was_not_checked() {
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+
+        /// Does what the thread of a save in progress does.
+        fn finish_save(app: &mut NybbleApp, path: &Path) {
+            assert_eq!(app.status_message, format!("Saving {}...", path.display()));
+            let (generation, saved_epoch) = (app.save_in_flight.unwrap(), app.doc.edit_epoch());
+            (app.doc.snapshot())
+                .write_atomic_to_path(path, &AtomicBool::new(false), |_| {})
+                .unwrap();
+            let _ = app.update(Message::SaveCompleted {
+                generation,
+                path: path.to_path_buf(),
+                saved_epoch,
+                result: Ok(()),
+            });
+        }
+
+        const NOT_CHECKED: &str =
+            " | Not checked: PNG chunks from #1 at 0x14 (cut off by the end of the file)";
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cut-off.png");
+        let copy = dir.path().join("copy.png");
+        let boot = || {
+            // A stale CRC in a file that ends before its last chunk.
+            std::fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\0tEXt\0\0\0\0").unwrap();
+            let (mut app, _) = NybbleApp::boot(LaunchConfig {
+                files: vec![path.clone()],
+                ..LaunchConfig::default()
+            });
+            app.doc.overwrite(0, &[0x89]).unwrap();
+            app
+        };
+
+        for (save, target) in [
+            (Message::Save, &path),
+            (Message::SaveAsDialogPicked(Some(copy.clone())), &copy),
+        ] {
+            for (go_on, issues_left) in [
+                (Message::IntegrityRepairAndContinue, 0),
+                (Message::IntegritySaveAnyway, 1),
+            ] {
+                let mut app = boot();
+                let _ = app.update(save.clone());
+                assert_eq!(app.integrity_checklist.as_ref().unwrap().issues.len(), 1);
+                assert_eq!(
+                    app.status_message,
+                    format!("Pre-save check found 1 integrity issue(s){NOT_CHECKED}")
+                );
+                let _ = app.update(go_on);
+                finish_save(&mut app, target);
+                assert_eq!(
+                    app.status_message,
+                    format!("Saved {}{NOT_CHECKED}", target.display())
+                );
+                assert_eq!(app.scan_active_integrity().issues.len(), issues_left);
+            }
+
+            // With the check off, nothing is left of an earlier one.
+            let mut app = boot();
+            let _ = app.update(save.clone());
+            let _ = app.update(Message::IntegrityDismiss);
+            app.config.pre_save_integrity_check = false;
+            let _ = app.update(save);
+            assert!(app.integrity_checklist.is_none());
+            finish_save(&mut app, target);
+            assert_eq!(app.status_message, format!("Saved {}", target.display()));
+        }
+
+        // A file without edits is copied as it is.
+        let mut app = boot();
+        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::SaveAsDialogPicked(Some(copy.clone())));
+        assert!(app.integrity_checklist.is_none());
+        finish_save(&mut app, &copy);
+        assert_eq!(app.status_message, format!("Saved {}", copy.display()));
+
+        // A file with another hard link is patched in place, at once.
+        #[cfg(unix)]
+        {
+            let mut app = boot();
+            std::fs::hard_link(&path, dir.path().join("link.png")).unwrap();
+            let _ = app.update(Message::Save);
+            let _ = app.update(Message::IntegrityRepairAndContinue);
+            assert_eq!(
+                app.status_message,
+                format!("Saved (InPlaceOverwrite){NOT_CHECKED}")
+            );
+        }
     }
 
     #[test]

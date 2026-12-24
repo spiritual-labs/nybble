@@ -1986,13 +1986,8 @@ verify = { algo = "crc32", start = 4, len = 4 }
     assert_eq!(custom_spec.id, "self-id");
     assert_eq!(custom_spec.name, "self");
 
-    let explicit_issues = nybble_formats::scan_integrity_issues_for_path(
-        &png_src,
-        None,
-        None,
-        Some(&custom_spec),
-        &reg,
-    );
+    let explicit_issues =
+        nybble_formats::scan_integrity_issues(&png_src, None, Some(&custom_spec), &reg);
     // Built-in PNG IHDR CRC error is NOT mixed in when an explicit schema is active
     assert!(!explicit_issues.iter().any(|i| i.offset == 29));
 
