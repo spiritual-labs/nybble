@@ -112,20 +112,6 @@ impl PagedFile {
             .resize(cap);
     }
 
-    /// Drops cached pages intersecting `[offset, offset + len)`.
-    pub fn invalidate_range(&self, offset: u64, len: u64) {
-        if len == 0 {
-            return;
-        }
-        let first_page = offset / self.page_size;
-        let last_byte = offset.saturating_add(len - 1);
-        let last_page = last_byte / self.page_size;
-        let mut cache = self.cache.lock().expect("paged file cache poisoned");
-        for page_idx in first_page..=last_page {
-            cache.pop(&page_idx);
-        }
-    }
-
     /// Clears all cached pages.
     pub fn clear_cache(&self) {
         self.cache

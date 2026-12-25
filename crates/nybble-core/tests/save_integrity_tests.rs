@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use nybble_core::document::ExternalChange;
-use nybble_core::{ByteSource, CoreError, Document, SaveStrategy};
+use nybble_core::{ByteSource, CoreError, Document, MatchRuns, SaveStrategy, SearchMatch};
 use tempfile::tempdir;
 
 /// Returns the permission bits (including set-ID bits) of `path`.
@@ -417,6 +417,64 @@ fn smart_save_still_patches_unchanged_file_in_place() {
     expected[10..14].copy_from_slice(b"EDIT");
     assert_eq!(std::fs::read(&path).unwrap(), expected);
     assert!(!doc.is_dirty());
+}
+
+#[test]
+fn in_place_save_writes_close_edits_together_if_there_are_very_many() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("many.bin");
+    let mut bytes: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut doc = Document::open(&path, false).unwrap();
+
+    // 9,999 edits close together, one that starts a block after them, and one a byte closer.
+    let edits: Vec<u64> = (0..9_999)
+        .map(|i| i * 125)
+        .chain([1_253_848, 1_257_945])
+        .collect();
+    let mut save = |edits: &[u64], replacement: &[u8; 2]| {
+        let slice = doc.slice_document(0, 10, true).unwrap();
+        let mut matches = MatchRuns::default();
+        for &offset in edits {
+            matches.push(SearchMatch { offset, len: 2 });
+            bytes[offset as usize..][..2].copy_from_slice(replacement);
+        }
+        doc.replace_occurrences(&matches, replacement).unwrap();
+        let mut steps = Vec::new();
+        doc.save(SaveStrategy::InPlaceOverwrite, |progress| {
+            steps.push(progress.bytes_written);
+        })
+        .unwrap();
+        assert!(std::fs::read(&path).unwrap() == bytes);
+        assert_eq!(slice.read_vec(0, 10).unwrap(), bytes[..10]);
+        steps
+    };
+
+    // Each on its own, since another program may be changing the bytes between them.
+    let steps = save(&edits[..10_000], b"##");
+    assert!(steps.into_iter().eq((1..=10_000).map(|i| i * 2)));
+    // The first 1,249,752 bytes take two steps because one writes at most 1 MiB.
+    assert_eq!(save(&edits, b"++"), [1_048_576, 1_249_752, 1_253_851]);
+}
+
+#[test]
+fn document_shows_what_the_file_holds_after_an_in_place_save_failed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("cut.bin");
+    std::fs::write(&path, vec![b'a'; 1_100_000]).unwrap();
+    let mut doc = Document::open(&path, false).unwrap();
+    let mut matches = MatchRuns::default();
+    for offset in (0..11_000).map(|i| i * 100) {
+        matches.push(SearchMatch { offset, len: 1 });
+    }
+    doc.replace_occurrences(&matches, b"b").unwrap();
+
+    // Once the first MiB is written, the file is cut off there, so the next cannot be read.
+    let file = File::options().write(true).open(&path).unwrap();
+    let cut_off = |_| file.set_len(1 << 20).unwrap();
+    assert!(doc.save(SaveStrategy::InPlaceOverwrite, cut_off).is_err());
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.read_vec(0, 2).unwrap(), b"ba");
 }
 
 #[cfg(unix)]
