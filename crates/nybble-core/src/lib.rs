@@ -39,13 +39,13 @@ pub use patch::{
     MAX_EXPORT_PATCH_PAYLOAD_BYTES, MAX_PATCH_OUTPUT_BYTES, PatchFormat, apply_patch,
     apply_patch_auto, crc32_bytes, crc32_source, export_patch, export_patch_from_diff,
 };
-pub use piece_table::{BufferKind, Piece, PieceTable, PieceTableSnapshot};
+pub use piece_table::{BufferKind, Piece, PieceList, PieceTable, PieceTableSnapshot};
 pub use regex::{CompiledRegex, MAX_REGEX_MATCH_BYTES, MAX_REGEX_REPEAT, MAX_REGEX_STATES};
 pub use search::{
-    ExtractedString, MaskedByte, SearchMatch, SearchProgress, SearchQuery, StringEncoding,
-    StringExtractOptions, TypedSearchKind, extract_strings, parse_hex_pattern,
-    parse_hex_wildcard_pattern, parse_typed_search_bytes, search_all, search_all_matches,
-    search_next, search_next_match, search_prev, search_prev_match,
+    ExtractedString, MaskedByte, MatchRuns, SearchMatch, SearchProgress, SearchQuery,
+    StringEncoding, StringExtractOptions, TypedSearchKind, extract_strings, for_each_match,
+    parse_hex_pattern, parse_hex_wildcard_pattern, parse_typed_search_bytes, search_all,
+    search_all_matches, search_next, search_next_match, search_prev, search_prev_match,
 };
 pub use stats::{
     Adler32, Blake3, ByteStats, CrcParams, CustomCrc, Md5, MinimapBucket, Sha1, Sha256, Sha512,
