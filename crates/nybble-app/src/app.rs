@@ -12081,6 +12081,7 @@ impl NybbleApp {
     }
 
     fn after_doc_edit_tasks(&mut self) -> Task<Message> {
+        self.clear_integrity_checklist();
         self.find_results = None;
         self.extracted_strings = None;
         self.crc_result = None;
@@ -18606,10 +18607,14 @@ color = "signature"
         }
         assert_eq!(app.op_gen, generation);
 
+        // The checklist would write what it found before the replacement.
+        let _ = app.update(Message::RunIntegrityCheck);
+        assert!(app.integrity_checklist.is_some());
         // The comparison would start again after the replacement, and its progress would hide
         // that of Replace All if it was left behind.
         app.close_diff_session();
         finish_replace_all(&mut app, 2);
+        assert!(app.integrity_checklist.is_none());
         assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"RIFF....WAVE-yy yy");
 
         let _ = app.update(Message::Save);
