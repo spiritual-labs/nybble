@@ -3113,11 +3113,16 @@ impl NybbleApp {
                 width,
                 result,
             } => {
-                if generation != self.op_gen || !self.doc_epoch_is_current(revision) {
+                if generation != self.op_gen {
                     return Task::none();
                 }
                 self.active_cancel = None;
                 self.active_progress = None;
+                if !self.doc_epoch_is_current(revision) {
+                    self.status_message =
+                        "Document changed during the calculation; CRC discarded".to_owned();
+                    return Task::none();
+                }
                 match result {
                     Ok(val) => {
                         let w = width.clamp(1, 64);
@@ -19699,6 +19704,23 @@ color = "signature"
             result: Ok(0xBB3D),
         });
         assert_eq!(app.crc_result.as_deref(), Some("0xBB3D"));
+
+        // The CRC of bytes that were edited meanwhile is not shown, but its progress ends.
+        let _ = app.update(Message::ComputeCustomCrc);
+        let revision = app.doc.edit_epoch();
+        app.doc.overwrite(0, b"0").unwrap();
+        let _ = app.update(Message::CustomCrcComputed {
+            generation: app.op_gen,
+            revision,
+            width: 16,
+            result: Ok(0x1234),
+        });
+        assert_eq!(
+            app.status_message,
+            "Document changed during the calculation; CRC discarded"
+        );
+        assert_ne!(app.crc_result.as_deref(), Some("0x1234"));
+        assert!(app.active_cancel.is_none() && app.active_progress.is_none());
     }
 
     #[test]
