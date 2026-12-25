@@ -19,6 +19,10 @@ use crate::{
 };
 
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+/// Size of the blocks in which file systems usually write to a disk.
+const BLOCK_BYTES: u64 = 4096;
+/// An in-place save writes each edited range on its own, unless there are more than this.
+const MAX_SEPARATE_WRITES: usize = 10_000;
 const INPLACE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_PAGE_CACHE_BYTES: usize = DEFAULT_CACHE_PAGES * DEFAULT_PAGE_SIZE as usize;
 
@@ -52,7 +56,8 @@ pub enum SaveStrategy {
     /// Stream full output to a temporary sibling file, fsync, and atomically rename.
     AtomicSibling,
     /// Patch only modified spans in place on disk (requires overwrite-only edits and a path
-    /// that still names the open file).
+    /// that still names the open file). If there are more than 10,000, the bytes between those
+    /// less than 4 KiB apart are written again along with them.
     InPlaceOverwrite,
 }
 
@@ -1903,31 +1908,27 @@ impl Document {
             };
             if let Some(write_file) = write_file {
                 paged.verify_unchanged()?;
-                let add_spans = self.piece_table.add_spans();
-                let total_bytes: u64 = add_spans.iter().map(|&(_, _, len)| len).sum();
-
-                let mut written = 0u64;
-                let mut buf = Vec::new();
-                for (doc_offset, add_start, span_len) in add_spans {
-                    let mut remaining = span_len;
-                    let mut cur_doc = doc_offset;
-                    let mut cur_add = add_start;
-                    while remaining > 0 {
-                        let chunk = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
-                        buf.resize(chunk, 0);
-                        let n = self.piece_table.read_add_buffer_at(cur_add, &mut buf);
-                        write_file_all_at(&write_file, cur_doc, &buf[..n])?;
-                        written += n as u64;
-                        cur_doc += n as u64;
-                        cur_add += n as u64;
-                        remaining -= n as u64;
-                        on_progress(SaveProgress {
-                            bytes_written: written,
-                            total_bytes,
-                        });
-                    }
-                    paged.invalidate_range(doc_offset, span_len);
+                let mut ranges = self.dirty_ranges_in(0, self.len());
+                if ranges.len() > MAX_SEPARATE_WRITES {
+                    // One write for each of millions of replaced matches can take seconds, so
+                    // those less than a block apart are written together with the bytes between
+                    // them. Fewer edits are not, since another program may be changing those
+                    // bytes.
+                    ranges.dedup_by(|next, previous| {
+                        let is_close = next.0 - previous.1 < BLOCK_BYTES;
+                        if is_close {
+                            previous.1 = next.1;
+                        }
+                        is_close
+                    });
+                    // The file may hold newer bytes between the edits than the cached pages.
+                    paged.clear_cache();
                 }
+                let result = self.write_ranges(&write_file, &ranges, on_progress);
+                // Slices and snapshots of this file read through the same cache, and so does
+                // this document if a write failed after others had changed the file.
+                paged.clear_cache();
+                result?;
                 write_file.sync_data()?;
                 drop(write_file);
 
@@ -1942,6 +1943,33 @@ impl Document {
         self.write_atomic_to_path(&path, &mut on_progress)?;
         self.rebind_saved_file(path)?;
         Ok(SaveStrategy::AtomicSibling)
+    }
+
+    /// Writes `ranges` of this document to the same offsets of `file`.
+    fn write_ranges(
+        &self,
+        file: &File,
+        ranges: &[(u64, u64)],
+        mut on_progress: impl FnMut(SaveProgress),
+    ) -> Result<(), CoreError> {
+        let total_bytes = ranges.iter().map(|(start, end)| end - start).sum();
+        let mut bytes_written = 0;
+        let mut buf = Vec::new();
+        for &(mut start, end) in ranges {
+            while start < end {
+                let chunk = (end - start).min(STREAM_CHUNK_BYTES as u64);
+                buf.resize(chunk as usize, 0);
+                self.read_exact_at(start, &mut buf)?;
+                write_file_all_at(file, start, &buf)?;
+                start += chunk;
+                bytes_written += chunk;
+                on_progress(SaveProgress {
+                    bytes_written,
+                    total_bytes,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Streams the full document to a new path atomically via a temporary sibling file

@@ -551,19 +551,6 @@ impl PieceTable {
         doc_offset == original_len
     }
 
-    /// Returns `(doc_offset, add_start, len)` tuples for every [`BufferKind::Add`] piece.
-    pub fn add_spans(&self) -> Vec<(u64, u64, u64)> {
-        let mut spans = Vec::new();
-        let mut doc_offset = 0u64;
-        for piece in self.pieces.iter() {
-            if piece.buffer == BufferKind::Add {
-                spans.push((doc_offset, piece.start, piece.len));
-            }
-            doc_offset += piece.len;
-        }
-        spans
-    }
-
     /// Returns sorted, coalesced half-open `[start, end)` doc-offset ranges overlapping `[start, end)`
     /// backed by edited [`BufferKind::Add`] pieces.
     pub fn dirty_ranges_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
@@ -597,11 +584,6 @@ impl PieceTable {
             doc_offset = piece_end;
         }
         out
-    }
-
-    /// Reads bytes from [`BufferKind::Add`] directly by add-buffer offset (used by in-place save).
-    pub(crate) fn read_add_buffer_at(&self, add_start: u64, buf: &mut [u8]) -> usize {
-        self.add_buffer.read_at(add_start, buf)
     }
 
     /// Reads up to `buf.len()` logical bytes starting at `offset`.
