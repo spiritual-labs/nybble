@@ -13,8 +13,8 @@ use crate::paged_file::{
     DEFAULT_CACHE_PAGES, DEFAULT_PAGE_SIZE, not_a_regular_file, write_file_all_at,
 };
 use crate::{
-    BufferKind, ByteSource, ByteTransform, CoreError, FillPattern, MAX_TRANSFORM_BYTES, PagedFile,
-    Piece, PieceTable, PieceTableSnapshot, SliceSource, apply_transform_in_place,
+    BufferKind, ByteSource, ByteTransform, CoreError, FillPattern, MAX_TRANSFORM_BYTES, MatchRuns,
+    PagedFile, PieceList, PieceTable, PieceTableSnapshot, SliceSource, apply_transform_in_place,
     generate_fill_bytes,
 };
 
@@ -132,7 +132,7 @@ impl Backing {
 
 #[derive(Debug, Clone)]
 struct UndoRecord {
-    pieces: Arc<[Piece]>,
+    pieces: PieceList,
     total_len: u64,
     revision: u64,
     cursor_hint: u64,
@@ -290,7 +290,7 @@ impl PathEntry {
 /// Fails with [`CoreError::ExternalModification`] if reading `pieces` over `backing` could mix
 /// contents of its file from before and after the file was modified on disk; see
 /// [`ByteSource::verify_consistent`].
-fn verify_reads_consistent(backing: &Backing, pieces: &[Piece]) -> Result<(), CoreError> {
+fn verify_reads_consistent(backing: &Backing, pieces: &PieceList) -> Result<(), CoreError> {
     let Some(file) = backing.underlying_paged_file() else {
         return Ok(());
     };
@@ -308,7 +308,7 @@ fn verify_reads_consistent(backing: &Backing, pieces: &[Piece]) -> Result<(), Co
 
 /// Returns `true` if `pieces` read all of `backing`, each byte at its own offset, and so does
 /// every snapshot below a slice window: nothing was edited.
-fn reads_file_unedited(backing: &Backing, pieces: &[Piece]) -> bool {
+fn reads_file_unedited(backing: &Backing, pieces: &PieceList) -> bool {
     let mut offset = 0u64;
     let in_place = pieces.iter().all(|piece| {
         let at_own_offset = piece.buffer == BufferKind::Original && piece.start == offset;
@@ -1612,45 +1612,21 @@ impl Document {
         Ok(())
     }
 
-    /// Replaces non-overlapping occurrences of `match_len` bytes at `offsets` with
-    /// `replacement` as a single undoable step, returning how many occurrences were replaced.
+    /// Replaces all `matches` with `replacement` as a single undoable step, returning how many
+    /// were replaced.
     pub fn replace_occurrences(
         &mut self,
-        offsets: &[u64],
-        match_len: u64,
+        matches: &MatchRuns,
         replacement: &[u8],
-    ) -> Result<usize, CoreError> {
+    ) -> Result<u64, CoreError> {
         self.ensure_writable()?;
-        if match_len == 0 || offsets.is_empty() {
+        let Some(first) = matches.runs().first() else {
             return Ok(0);
-        }
-
-        let doc_len = self.len();
-        let mut sorted = offsets.to_vec();
-        sorted.sort_unstable();
-
-        let mut filtered = Vec::with_capacity(sorted.len());
-        let mut prev_end = 0u64;
-        for off in sorted {
-            let Some(end) = off.checked_add(match_len) else {
-                continue;
-            };
-            if end > doc_len || off < prev_end {
-                continue;
-            }
-            filtered.push(off);
-            prev_end = end;
-        }
-
-        if filtered.is_empty() {
-            return Ok(0);
-        }
-
-        let prev = self.capture_record(filtered[0]);
-        self.piece_table
-            .replace_sorted_non_overlapping(&filtered, match_len, replacement)?;
+        };
+        let prev = self.capture_record(first.start);
+        self.piece_table.replace_matches(matches, replacement)?;
         self.commit_edit(prev);
-        Ok(filtered.len())
+        Ok(matches.count())
     }
 
     /// Returns sorted, coalesced half-open `[start, end)` doc-offset ranges overlapping `[start, end)`
@@ -1785,7 +1761,7 @@ impl Document {
     pub fn undo(&mut self) -> Option<u64> {
         let prev = self.undo_stack.pop()?;
         let current = UndoRecord {
-            pieces: self.piece_table.pieces_arc(),
+            pieces: self.piece_table.pieces().clone(),
             total_len: self.piece_table.len(),
             revision: self.revision,
             cursor_hint: prev.cursor_hint,
@@ -1802,7 +1778,7 @@ impl Document {
     pub fn redo(&mut self) -> Option<u64> {
         let next = self.redo_stack.pop()?;
         let current = UndoRecord {
-            pieces: self.piece_table.pieces_arc(),
+            pieces: self.piece_table.pieces().clone(),
             total_len: self.piece_table.len(),
             revision: self.revision,
             cursor_hint: next.cursor_hint,
@@ -2111,7 +2087,7 @@ impl Document {
 
     fn capture_record(&self, cursor_hint: u64) -> UndoRecord {
         UndoRecord {
-            pieces: self.piece_table.pieces_arc(),
+            pieces: self.piece_table.pieces().clone(),
             total_len: self.piece_table.len(),
             revision: self.revision,
             cursor_hint,

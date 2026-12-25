@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use memchr::memmem;
@@ -7,6 +8,12 @@ use crate::regex::{CompiledRegex, MAX_REGEX_MATCH_BYTES};
 use crate::{ByteSource, CoreError, DataInspector, Endianness, InspectorField};
 
 const SEARCH_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// How many matches [`for_each_match`] collects before it hands them on.
+#[cfg(not(test))]
+const MATCH_BATCH: usize = 1024 * 1024;
+#[cfg(test)]
+const MATCH_BATCH: usize = 3;
 
 /// Single byte predicate with a bitmask (`(byte & mask) == (value & mask)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +81,57 @@ pub struct SearchMatch {
     pub offset: u64,
     /// Matched byte length (variable for [`SearchQuery::Regex`]).
     pub len: usize,
+}
+
+/// Matches of the same length that do not overlap, in ascending order.
+///
+/// Adjacent matches are stored as one run, so the millions of matches that fill a blank area
+/// take up no more memory than a single match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchRuns {
+    match_len: u64,
+    runs: Vec<Range<u64>>,
+}
+
+impl MatchRuns {
+    /// Adds `hit`, or ignores it if it starts before the end of the match added last. Returns
+    /// `false`, and adds nothing, if `hit` is empty or not as long as the matches added before.
+    pub fn push(&mut self, hit: SearchMatch) -> bool {
+        let len = hit.len as u64;
+        let Some(end) = hit.offset.checked_add(len).filter(|&end| end > hit.offset) else {
+            return false;
+        };
+        match self.runs.last_mut() {
+            Some(_) if len != self.match_len => return false,
+            Some(run) if hit.offset < run.end => {}
+            Some(run) if hit.offset == run.end => run.end = end,
+            _ => {
+                self.match_len = len;
+                self.runs.push(hit.offset..end);
+            }
+        }
+        true
+    }
+
+    /// Length of each match in bytes, or `0` without any matches.
+    pub fn match_len(&self) -> u64 {
+        self.match_len
+    }
+
+    /// Ranges of adjacent matches, each a multiple of [`MatchRuns::match_len`] long.
+    pub fn runs(&self) -> &[Range<u64>] {
+        &self.runs
+    }
+
+    /// Number of bytes that all matches cover.
+    pub fn byte_len(&self) -> u64 {
+        self.runs.iter().map(|run| run.end - run.start).sum()
+    }
+
+    /// Number of matches.
+    pub fn count(&self) -> u64 {
+        self.byte_len().checked_div(self.match_len).unwrap_or(0)
+    }
 }
 
 impl SearchQuery {
@@ -366,8 +424,14 @@ fn search_next_non_regex(
                     &mut on_progress,
                 )
             } else {
-                let mut matches =
-                    search_masked_all(source, pattern, start_offset, 1, cancel, &mut on_progress)?;
+                let mut matches = search_masked_all(
+                    source,
+                    pattern,
+                    start_offset,
+                    HitLimits::FIRST,
+                    cancel,
+                    &mut on_progress,
+                )?;
                 Ok(matches.pop())
             }
         }
@@ -396,7 +460,7 @@ fn search_next_non_regex(
                     text,
                     start_offset,
                     None,
-                    Some(1),
+                    HitLimits::FIRST,
                     cancel,
                     &mut on_progress,
                 )
@@ -427,7 +491,7 @@ fn search_next_non_regex(
                     text,
                     *endian,
                     start_offset,
-                    Some(1),
+                    HitLimits::FIRST,
                     cancel,
                     &mut on_progress,
                 )?;
@@ -528,7 +592,7 @@ fn search_prev_non_regex(
                     text,
                     0,
                     Some(scan_end),
-                    None,
+                    HitLimits::ALL,
                     cancel,
                     &mut on_progress,
                 )?;
@@ -561,12 +625,96 @@ fn search_prev_non_regex(
     }
 }
 
+/// Which hits a search for several of them collects.
+#[derive(Debug, Clone, Copy)]
+struct HitLimits {
+    /// Number of hits that ends the search.
+    max_hits: usize,
+    /// Least distance between the starts of two hits: `1` also collects hits that overlap, the
+    /// length of a match only those that do not.
+    spacing: usize,
+}
+
+impl HitLimits {
+    const FIRST: Self = Self {
+        max_hits: 1,
+        spacing: 1,
+    };
+    const ALL: Self = Self {
+        max_hits: usize::MAX,
+        spacing: 1,
+    };
+}
+
 /// Collects up to `max_matches` [`SearchMatch`] spans matching `query` starting at `start_offset`.
 pub fn search_all_matches(
     source: &dyn ByteSource,
     query: &SearchQuery,
     start_offset: u64,
     max_matches: usize,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(SearchProgress),
+) -> Result<Vec<SearchMatch>, CoreError> {
+    let limits = HitLimits {
+        max_hits: max_matches,
+        ..HitLimits::ALL
+    };
+    search_matches(source, query, start_offset, limits, cancel, on_progress)
+}
+
+/// Calls `on_match` for the matches that Replace All changes: every match of `query` from the
+/// start of `source` on, except those that overlap the match reported before. Ends early if
+/// `on_match` returns `false`.
+pub fn for_each_match(
+    source: &dyn ByteSource,
+    query: &SearchQuery,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(SearchProgress),
+    mut on_match: impl FnMut(SearchMatch) -> bool,
+) -> Result<(), CoreError> {
+    let limits = HitLimits {
+        max_hits: MATCH_BATCH,
+        spacing: query.match_byte_len(),
+    };
+    let mut start_offset = 0u64;
+    loop {
+        let on_batch_progress = |progress: SearchProgress| {
+            on_progress(SearchProgress {
+                scanned_bytes: start_offset + progress.scanned_bytes,
+                total_bytes: source.len(),
+            });
+        };
+        let hits = search_matches(
+            source,
+            query,
+            start_offset,
+            limits,
+            cancel,
+            on_batch_progress,
+        )?;
+        let is_last_batch = hits.len() < limits.max_hits;
+        for hit in hits {
+            if !on_match(hit) {
+                return Ok(());
+            }
+            start_offset = hit.offset + hit.len as u64;
+        }
+        if is_last_batch {
+            return Ok(());
+        }
+        // A batch that ends within one chunk, as in blank areas, reported no progress yet.
+        on_progress(SearchProgress {
+            scanned_bytes: start_offset.min(source.len()),
+            total_bytes: source.len(),
+        });
+    }
+}
+
+fn search_matches(
+    source: &dyn ByteSource,
+    query: &SearchQuery,
+    start_offset: u64,
+    limits: HitLimits,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(SearchProgress),
 ) -> Result<Vec<SearchMatch>, CoreError> {
@@ -576,28 +724,20 @@ pub fn search_all_matches(
     } = query
     {
         let compiled = CompiledRegex::compile(pattern, *case_sensitive)?;
-        if max_matches == 0 || start_offset >= source.len() {
+        if limits.max_hits == 0 || start_offset >= source.len() {
             return Ok(Vec::new());
         }
         return search_regex_forward(
             source,
             &compiled,
             start_offset,
-            Some(max_matches),
+            Some(limits.max_hits),
             cancel,
             &mut on_progress,
         );
     }
     let len = query.match_byte_len();
-    search_all_non_regex(
-        source,
-        query,
-        start_offset,
-        max_matches,
-        cancel,
-        on_progress,
-    )
-    .map(|offs| {
+    search_all_non_regex(source, query, start_offset, limits, cancel, on_progress).map(|offs| {
         offs.into_iter()
             .map(|offset| SearchMatch { offset, len })
             .collect()
@@ -628,12 +768,12 @@ fn search_all_non_regex(
     source: &dyn ByteSource,
     query: &SearchQuery,
     start_offset: u64,
-    max_matches: usize,
+    limits: HitLimits,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(SearchProgress),
 ) -> Result<Vec<u64>, CoreError> {
     let total_len = source.len();
-    if start_offset >= total_len || max_matches == 0 {
+    if start_offset >= total_len || limits.max_hits == 0 {
         return Ok(Vec::new());
     }
 
@@ -643,7 +783,7 @@ fn search_all_non_regex(
             needle,
             false,
             start_offset,
-            max_matches,
+            limits,
             cancel,
             &mut on_progress,
         ),
@@ -655,7 +795,7 @@ fn search_all_non_regex(
                     &exact,
                     false,
                     start_offset,
-                    max_matches,
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
@@ -664,7 +804,7 @@ fn search_all_non_regex(
                     source,
                     pattern,
                     start_offset,
-                    max_matches,
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
@@ -683,7 +823,7 @@ fn search_all_non_regex(
                     text.as_bytes(),
                     false,
                     start_offset,
-                    max_matches,
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
@@ -694,7 +834,7 @@ fn search_all_non_regex(
                     &lower,
                     true,
                     start_offset,
-                    max_matches,
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
@@ -704,7 +844,7 @@ fn search_all_non_regex(
                     text,
                     start_offset,
                     None,
-                    Some(max_matches),
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
@@ -725,7 +865,7 @@ fn search_all_non_regex(
                     &needle,
                     false,
                     start_offset,
-                    max_matches,
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
@@ -735,13 +875,13 @@ fn search_all_non_regex(
                     text,
                     *endian,
                     start_offset,
-                    Some(max_matches),
+                    limits,
                     cancel,
                     &mut on_progress,
                 )
             }
         }
-        SearchQuery::Regex { .. } => unreachable!("handled by search_all_matches"),
+        SearchQuery::Regex { .. } => unreachable!("handled by search_matches"),
     }
 }
 
@@ -987,7 +1127,7 @@ fn search_bytes_first(
         needle,
         ascii_lowercase,
         start_offset,
-        1,
+        HitLimits::FIRST,
         cancel,
         on_progress,
     )?;
@@ -999,11 +1139,11 @@ fn search_bytes_all(
     needle: &[u8],
     ascii_lowercase: bool,
     start_offset: u64,
-    max_matches: usize,
+    limits: HitLimits,
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(SearchProgress),
 ) -> Result<Vec<u64>, CoreError> {
-    if needle.is_empty() || max_matches == 0 {
+    if needle.is_empty() || limits.max_hits == 0 {
         return Ok(Vec::new());
     }
 
@@ -1021,7 +1161,7 @@ fn search_bytes_all(
     let mut read_buf = vec![0u8; chunk_size];
     let mut cursor = start_offset;
     let mut matches = Vec::new();
-    let mut last_reported_match = None;
+    let mut next_start = start_offset;
 
     while cursor < total_len {
         if cancel.load(Ordering::Relaxed) {
@@ -1041,17 +1181,15 @@ fn search_bytes_all(
             window[prev_overlap_len..].make_ascii_lowercase();
         }
 
-        let mut search_pos = 0usize;
+        let mut search_pos = next_start.saturating_sub(window_start_offset) as usize;
         while let Some(rel) = finder.find(&window[search_pos..]) {
             let abs = window_start_offset + (search_pos + rel) as u64;
-            if last_reported_match.is_none_or(|prev| abs > prev) {
-                matches.push(abs);
-                last_reported_match = Some(abs);
-                if matches.len() >= max_matches {
-                    return Ok(matches);
-                }
+            matches.push(abs);
+            if matches.len() >= limits.max_hits {
+                return Ok(matches);
             }
-            search_pos += rel + 1;
+            next_start = abs + limits.spacing as u64;
+            search_pos += rel + limits.spacing;
         }
 
         cursor += n as u64;
@@ -1077,7 +1215,7 @@ fn search_unicode_case_insensitive(
     needle: &str,
     start_offset: u64,
     end_limit: Option<u64>,
-    max_matches: Option<usize>,
+    limits: HitLimits,
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(SearchProgress),
 ) -> Result<Vec<u64>, CoreError> {
@@ -1091,7 +1229,7 @@ fn search_unicode_case_insensitive(
     let mut read_buf = vec![0u8; chunk_size];
     let mut cursor = start_offset;
     let mut matches = Vec::new();
-    let mut last_match = None;
+    let mut next_start = start_offset;
 
     while cursor < effective_end {
         if cancel.load(Ordering::Relaxed) {
@@ -1116,8 +1254,8 @@ fn search_unicode_case_insensitive(
                         valid,
                         window_start_offset + idx as u64,
                         &needle_lower,
-                        max_matches,
-                        &mut last_match,
+                        limits,
+                        &mut next_start,
                         &mut matches,
                     );
                     break;
@@ -1131,8 +1269,8 @@ fn search_unicode_case_insensitive(
                             valid,
                             window_start_offset + idx as u64,
                             &needle_lower,
-                            max_matches,
-                            &mut last_match,
+                            limits,
+                            &mut next_start,
                             &mut matches,
                         );
                     }
@@ -1144,12 +1282,12 @@ fn search_unicode_case_insensitive(
                     }
                 }
             }
-            if max_matches.is_some_and(|m| matches.len() >= m) {
+            if matches.len() >= limits.max_hits {
                 return Ok(matches);
             }
         }
 
-        if max_matches.is_some_and(|m| matches.len() >= m) {
+        if matches.len() >= limits.max_hits {
             return Ok(matches);
         }
 
@@ -1210,11 +1348,11 @@ fn search_masked_all(
     source: &dyn ByteSource,
     pattern: &[MaskedByte],
     start_offset: u64,
-    max_matches: usize,
+    limits: HitLimits,
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(SearchProgress),
 ) -> Result<Vec<u64>, CoreError> {
-    if pattern.is_empty() || max_matches == 0 {
+    if pattern.is_empty() || limits.max_hits == 0 {
         return Ok(Vec::new());
     }
 
@@ -1233,7 +1371,7 @@ fn search_masked_all(
     let mut read_buf = vec![0u8; chunk_size];
     let mut cursor = start_offset;
     let mut matches = Vec::new();
-    let mut last_reported_match = None;
+    let mut next_start = start_offset;
 
     while cursor < total_len {
         if cancel.load(Ordering::Relaxed) {
@@ -1251,8 +1389,8 @@ fn search_masked_all(
 
         if window.len() >= pattern.len() {
             let max_cand = window.len() - pattern.len();
+            let mut cand_pos = next_start.saturating_sub(window_start_offset) as usize;
             if let (Some((anchor_off, anchor_bytes)), Some(anchor_finder)) = (&anchor, &finder) {
-                let mut cand_pos = 0usize;
                 let max_anchor_slice_end = max_cand + anchor_off + anchor_bytes.len();
                 while cand_pos <= max_cand {
                     let slice_start = cand_pos + anchor_off;
@@ -1268,27 +1406,28 @@ fn search_masked_all(
                         && matches_masked(&window[cand..cand + pattern.len()], pattern)
                     {
                         let abs = window_start_offset + cand as u64;
-                        if last_reported_match.is_none_or(|prev| abs > prev) {
-                            matches.push(abs);
-                            last_reported_match = Some(abs);
-                            if matches.len() >= max_matches {
-                                return Ok(matches);
-                            }
+                        matches.push(abs);
+                        if matches.len() >= limits.max_hits {
+                            return Ok(matches);
                         }
+                        next_start = abs + limits.spacing as u64;
+                        cand_pos = cand + limits.spacing;
+                    } else {
+                        cand_pos = cand + 1;
                     }
-                    cand_pos = cand + 1;
                 }
             } else {
-                for cand in 0..=max_cand {
-                    if matches_masked(&window[cand..cand + pattern.len()], pattern) {
-                        let abs = window_start_offset + cand as u64;
-                        if last_reported_match.is_none_or(|prev| abs > prev) {
-                            matches.push(abs);
-                            last_reported_match = Some(abs);
-                            if matches.len() >= max_matches {
-                                return Ok(matches);
-                            }
+                while cand_pos <= max_cand {
+                    if matches_masked(&window[cand_pos..cand_pos + pattern.len()], pattern) {
+                        let abs = window_start_offset + cand_pos as u64;
+                        matches.push(abs);
+                        if matches.len() >= limits.max_hits {
+                            return Ok(matches);
                         }
+                        next_start = abs + limits.spacing as u64;
+                        cand_pos += limits.spacing;
+                    } else {
+                        cand_pos += 1;
                     }
                 }
             }
@@ -1419,8 +1558,8 @@ fn collect_str_matches(
     haystack: &str,
     base_offset: u64,
     needle_lower: &[char],
-    max_matches: Option<usize>,
-    last_match: &mut Option<u64>,
+    limits: HitLimits,
+    next_start: &mut u64,
     out: &mut Vec<u64>,
 ) {
     if needle_lower.is_empty() {
@@ -1449,10 +1588,10 @@ fn collect_str_matches(
         }
         if matched {
             let abs = base_offset + byte_idx as u64;
-            if last_match.is_none_or(|prev| abs > prev) {
+            if abs >= *next_start {
                 out.push(abs);
-                *last_match = Some(abs);
-                if max_matches.is_some_and(|m| out.len() >= m) {
+                *next_start = abs + limits.spacing as u64;
+                if out.len() >= limits.max_hits {
                     return;
                 }
             }
@@ -1508,7 +1647,7 @@ fn search_utf16_case_insensitive(
     needle: &str,
     endian: Endianness,
     start_offset: u64,
-    max_matches: Option<usize>,
+    limits: HitLimits,
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(SearchProgress),
 ) -> Result<Vec<u64>, CoreError> {
@@ -1530,7 +1669,7 @@ fn search_utf16_case_insensitive(
     let mut read_buf = vec![0u8; chunk_size];
     let mut cursor = start_offset;
     let mut matches = Vec::new();
-    let mut last_match = None;
+    let mut next_start = start_offset;
 
     while cursor < total_len {
         if cancel.load(Ordering::Relaxed) {
@@ -1548,20 +1687,22 @@ fn search_utf16_case_insensitive(
 
         if window.len() >= needle_bytes_len {
             let max_cand = window.len() - needle_bytes_len;
-            for cand in 0..=max_cand {
+            let mut cand = next_start.saturating_sub(window_start_offset) as usize;
+            while cand <= max_cand {
                 if utf16_case_insensitive_matches(
                     &window[cand..cand + needle_bytes_len],
                     &needle_lower,
                     endian,
                 ) {
                     let abs = window_start_offset + cand as u64;
-                    if last_match.is_none_or(|prev| abs > prev) {
-                        matches.push(abs);
-                        last_match = Some(abs);
-                        if max_matches.is_some_and(|m| matches.len() >= m) {
-                            return Ok(matches);
-                        }
+                    matches.push(abs);
+                    if matches.len() >= limits.max_hits {
+                        return Ok(matches);
                     }
+                    next_start = abs + limits.spacing as u64;
+                    cand += limits.spacing;
+                } else {
+                    cand += 1;
                 }
             }
         }
@@ -1976,4 +2117,71 @@ pub fn extract_strings(
         out.truncate(opts.max_results);
     }
     Ok((out, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SliceSource;
+
+    #[test]
+    fn match_runs_join_adjacent_matches_and_skip_overlapping_ones() {
+        let mut matches = MatchRuns::default();
+        assert_eq!((matches.count(), matches.match_len()), (0, 0));
+        assert!(!matches.push(SearchMatch { offset: 0, len: 0 }));
+
+        for offset in [2, 4, 5, 6, 9, 3, 11] {
+            assert!(matches.push(SearchMatch { offset, len: 2 }));
+        }
+        assert!(!matches.push(SearchMatch { offset: 20, len: 3 }));
+        assert_eq!(matches.runs(), [2..8, 9..13]);
+        assert_eq!((matches.count(), matches.byte_len()), (5, 10));
+    }
+
+    #[test]
+    fn for_each_match_continues_after_each_batch() {
+        let src = SliceSource::from(b"aaaaaaa-aaa-aa--aaaa".as_slice());
+        let cancel = AtomicBool::new(false);
+        let text = SearchQuery::Utf8 {
+            text: "AA".to_owned(),
+            case_sensitive: false,
+        };
+        let regex = SearchQuery::Regex {
+            pattern: "aa".to_owned(),
+            case_sensitive: true,
+        };
+        for query in [SearchQuery::Bytes(b"aa".to_vec()), text, regex] {
+            let mut offsets = Vec::new();
+            let mut scanned = Vec::new();
+            for_each_match(
+                &src,
+                &query,
+                &cancel,
+                |progress| scanned.push(progress.scanned_bytes),
+                |hit| {
+                    offsets.push(hit.offset);
+                    hit.len == 2
+                },
+            )
+            .unwrap();
+            assert_eq!(offsets, [0, 2, 4, 8, 12, 16, 18], "{query:?}");
+            // After each batch, however few bytes it takes, and at the end.
+            assert_eq!(scanned, [6, 18, 20], "{query:?}");
+
+            // Stops in the second batch.
+            let mut seen = 0;
+            for_each_match(
+                &src,
+                &query,
+                &cancel,
+                |_| {},
+                |_| {
+                    seen += 1;
+                    seen < 5
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, 5);
+        }
+    }
 }

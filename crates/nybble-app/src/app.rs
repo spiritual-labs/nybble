@@ -22,13 +22,14 @@ use nybble_core::{
     ByteSource, ByteStats, ByteTransform, CompiledRegex, CopyFormat, CrcParams, DataInspector,
     DiffMode, DiffOptions, DiffResult, Document, DocumentSnapshot, EditMode, Endianness,
     ExtractedString, FillPattern, HexDumpOptions, InspectorField, MAX_PATCH_OUTPUT_BYTES,
-    MaskedByte, MinimapBucket, PatchFormat, SaveStrategy, SearchMatch, SearchQuery, SliceSource,
-    StringEncoding, StringExtractOptions, TypedSearchKind, apply_patch, compute_custom_crc,
-    compute_minimap_profile, compute_selection_stats, concatenate_files, diff_sources,
-    export_patch, export_patch_from_diff, extract_strings, format_bytes, format_bytes_at,
-    format_hex_dump, inspector::format_display_char, parse_hex_pattern, parse_hex_wildcard_pattern,
-    parse_smart_paste, parse_typed_search_bytes, search_all_matches, search_next_match,
-    search_prev_match, split_file_chunks, write_hex_dump_cancellable,
+    MaskedByte, MatchRuns, MinimapBucket, PatchFormat, SaveStrategy, SearchMatch, SearchProgress,
+    SearchQuery, SliceSource, StringEncoding, StringExtractOptions, TypedSearchKind, apply_patch,
+    compute_custom_crc, compute_minimap_profile, compute_selection_stats, concatenate_files,
+    diff_sources, export_patch, export_patch_from_diff, extract_strings, for_each_match,
+    format_bytes, format_bytes_at, format_hex_dump, inspector::format_display_char,
+    parse_hex_pattern, parse_hex_wildcard_pattern, parse_smart_paste, parse_typed_search_bytes,
+    search_all_matches, search_next_match, search_prev_match, split_file_chunks,
+    write_hex_dump_cancellable,
 };
 use nybble_formats::{
     FormatKind, IntegrityIssue, IntegrityReport, LayoutExportFormat, NodeEditHint, ParseLimits,
@@ -63,7 +64,10 @@ const NODE_EDIT_INPUT_ID: &str = "node-edit-input";
 const PALETTE_INPUT_ID: &str = "command-palette-input";
 const SELECT_LEN_INPUT_ID: &str = "select-range-len-input";
 const MAX_JUMP_HISTORY: usize = 64;
-const MAX_REPLACE_ALL_MATCHES: usize = 100_000;
+/// Replace All changes nothing if it would have to change more places than this. Adjacent
+/// matches are one place. Each place takes up to 48 bytes of memory, or more if it inserts over
+/// 64 KiB, which the undo history keeps until the document is saved.
+const MAX_REPLACE_ALL_PLACES: usize = 5_000_000;
 const MAX_FIND_ALL_RESULTS: usize = 20_000;
 const SYNC_WATCH_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESULTS_RENDERED: usize = 500;
@@ -676,9 +680,8 @@ pub enum Message {
     ReplaceAllMatchesFound {
         generation: u64,
         revision: u64,
-        match_len: usize,
         replacement: Vec<u8>,
-        offsets: Result<Vec<u64>, String>,
+        matches: Result<MatchRuns, String>,
     },
     BeginInspectorEdit(InspectorField, String),
     InspectorInputChanged(String),
@@ -2548,9 +2551,11 @@ impl NybbleApp {
                 total,
                 hunks,
             } => {
-                // Diffs rerun after every edit, also while a save runs, whose progress stays.
+                // Diffs rerun after every edit, also while a save or another operation runs,
+                // whose progress stays.
                 if self.diff.as_ref().is_some_and(|d| d.diff_gen == generation)
                     && !self.save_in_progress()
+                    && self.active_cancel.is_none()
                 {
                     self.active_progress = Some(OpProgress {
                         label: format!("Diffing ({hunks} hunks)"),
@@ -2789,37 +2794,31 @@ impl NybbleApp {
             Message::ReplaceAllMatchesFound {
                 generation,
                 revision,
-                match_len,
                 replacement,
-                offsets,
+                matches,
             } => {
                 if generation != self.op_gen {
                     return Task::none();
                 }
                 self.active_cancel = None;
                 self.active_progress = None;
-                match offsets {
-                    Ok(found) => {
+                match matches {
+                    Ok(matches) => {
                         if !self.doc_epoch_is_current(revision) {
                             self.status_message =
                                 "Document changed during search; Replace All aborted".to_owned();
                             return Task::none();
                         }
-                        if found.is_empty() {
+                        let Some(first) = matches.runs().first().map(|run| run.start) else {
                             self.status_message = "No matches to replace".to_owned();
                             return Task::none();
-                        }
-                        match self
-                            .doc
-                            .replace_occurrences(&found, match_len as u64, &replacement)
-                        {
+                        };
+                        match self.doc.replace_occurrences(&matches, &replacement) {
                             Ok(count) => {
                                 self.selection = None;
                                 self.selection_anchor = None;
                                 self.nibble_low = false;
-                                if let Some(&first) = found.first() {
-                                    self.cursor = first.min(self.doc.len().saturating_sub(1));
-                                }
+                                self.cursor = first.min(self.doc.len().saturating_sub(1));
                                 self.top_row = self.top_row.min(self.max_top_row());
                                 self.ensure_cursor_visible();
                                 self.refresh_grid();
@@ -3135,7 +3134,7 @@ impl NybbleApp {
                 Task::none()
             }
             Message::ReloadExternalFile => {
-                if self.refuse_while_saving("reloading") {
+                if self.refuse_while_saving_or_replacing("reloading") {
                     return Task::none();
                 }
                 let Some(path) = self.doc.path().map(|p| p.to_path_buf()) else {
@@ -3428,7 +3427,7 @@ impl NybbleApp {
                 };
                 let (start, end_inclusive) = if a <= b { (a, b) } else { (b, a) };
                 let total = end_inclusive.saturating_sub(start).saturating_add(1);
-                if self.refuse_while_saving("saving the selection") {
+                if self.refuse_while_saving_or_replacing("saving the selection") {
                     return Task::none();
                 }
                 if let Some(flag) = self.active_cancel.take() {
@@ -3585,7 +3584,7 @@ impl NybbleApp {
                         return Task::none();
                     }
                 };
-                if self.refuse_while_saving("splitting the file") {
+                if self.refuse_while_saving_or_replacing("splitting the file") {
                     return Task::none();
                 }
                 if let Some(flag) = self.active_cancel.take() {
@@ -3690,7 +3689,7 @@ impl NybbleApp {
             }
             Message::ConcatInputsPicked(None) => Task::none(),
             Message::ConcatDestPicked(inputs, Some(dest)) => {
-                if self.refuse_while_saving("concatenating files") {
+                if self.refuse_while_saving_or_replacing("concatenating files") {
                     return Task::none();
                 }
                 if let Some(flag) = self.active_cancel.take() {
@@ -10832,7 +10831,7 @@ impl NybbleApp {
             }
         };
 
-        if self.refuse_while_saving("searching") {
+        if self.refuse_while_saving_or_replacing("searching") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -11195,7 +11194,7 @@ impl NybbleApp {
     }
 
     fn perform_revert_to_saved(&mut self) -> Task<Message> {
-        if self.refuse_while_saving("reverting") {
+        if self.refuse_while_saving_or_replacing("reverting") {
             return Task::none();
         }
         self.pending_confirm = None;
@@ -11356,7 +11355,7 @@ impl NybbleApp {
     }
 
     fn load_file_now(&mut self, path: PathBuf, read_only: bool) -> Task<Message> {
-        if self.refuse_while_saving("opening a file") {
+        if self.refuse_while_saving_or_replacing("opening a file") {
             return Task::none();
         }
         let doc = match self.open_doc_with_budget(&path, read_only) {
@@ -11711,7 +11710,7 @@ impl NybbleApp {
             markdown,
         };
 
-        if self.refuse_while_saving("exporting a hex dump") {
+        if self.refuse_while_saving_or_replacing("exporting a hex dump") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -12202,13 +12201,12 @@ impl NybbleApp {
                 return Task::none();
             }
         };
-        let mut match_len = query.match_byte_len();
-        if match_len == 0 {
+        if query.match_byte_len() == 0 {
             self.status_message = "Search pattern must be non-empty".to_owned();
             return Task::none();
         }
 
-        if self.refuse_while_saving("replacing") {
+        if self.refuse_while_saving_or_replacing("replacing") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -12234,13 +12232,8 @@ impl NybbleApp {
 
             std::thread::spawn(move || {
                 let mut last_sent = Instant::now() - Duration::from_secs(1);
-                let offsets = match search_all_matches(
-                    &snap,
-                    &query,
-                    0,
-                    MAX_REPLACE_ALL_MATCHES,
-                    &cancel,
-                    |p| {
+                let matches =
+                    find_matches_to_replace(&snap, &query, MAX_REPLACE_ALL_PLACES, &cancel, |p| {
                         if last_sent.elapsed() >= Duration::from_millis(40) {
                             last_sent = Instant::now();
                             let _ = progress_tx.try_send(Message::SearchProgress(
@@ -12249,35 +12242,26 @@ impl NybbleApp {
                                 total,
                             ));
                         }
-                    },
-                ) {
-                    Ok(hits) => {
-                        if let Some(first) = hits.first() {
-                            match_len = first.len;
-                            if hits.iter().any(|h| h.len != first.len) {
-                                Err("Regex Replace All requires fixed-length matches (use Replace step-by-step for variable-length matches)".to_owned())
-                            } else {
-                                Ok(hits.into_iter().map(|h| h.offset).collect())
-                            }
-                        } else {
-                            Ok(Vec::new())
-                        }
-                    }
-                    Err(e) => Err(format!("Replace All stopped: {e}")),
-                };
+                    });
 
                 let _ = done_tx.send(Message::ReplaceAllMatchesFound {
                     generation,
                     revision,
-                    match_len,
                     replacement,
-                    offsets,
+                    matches,
                 });
             });
 
-            if let Ok(done_msg) = done_rx.await {
-                let _ = sender.send(done_msg).await;
-            }
+            // Saves wait for it, so a search that died without reporting must not go on for ever.
+            let done_msg = done_rx
+                .await
+                .unwrap_or_else(|_| Message::ReplaceAllMatchesFound {
+                    generation,
+                    revision,
+                    replacement: Vec::new(),
+                    matches: Err("Replace All stopped unexpectedly".to_owned()),
+                });
+            let _ = sender.send(done_msg).await;
         }))
     }
 
@@ -12458,7 +12442,7 @@ impl NybbleApp {
         let right_snap = diff.right_doc.snapshot();
         let total = left_snap.len().max(right_snap.len());
 
-        if !self.save_in_progress() {
+        if !self.save_in_progress() && self.active_cancel.is_none() {
             self.active_progress = Some(OpProgress {
                 label: "Diffing".to_owned(),
                 current: 0,
@@ -12737,7 +12721,7 @@ impl NybbleApp {
             _ => (self.doc.original_snapshot(), self.doc.snapshot(), None),
         };
 
-        if self.refuse_while_saving("exporting a patch") {
+        if self.refuse_while_saving_or_replacing("exporting a patch") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -12915,10 +12899,17 @@ impl NybbleApp {
         )
     }
 
-    /// Runs the pre-save integrity check, if it is on and there are edits to save. If it finds
-    /// issues, opens the checklist, which goes on with the save to `target`, and returns `true`.
+    /// Returns `true`, saying so in the status bar, if a save must not start because Replace All
+    /// is running. Otherwise runs the pre-save integrity check, if it is on and there are edits
+    /// to save. If it finds issues, opens the checklist, which goes on with the save to `target`,
+    /// and returns `true`.
     fn pre_save_check_stops(&mut self, target: IntegrityChecklistTarget) -> bool {
         self.save_not_checked = None;
+        if self.replace_all_in_progress() {
+            self.after_save_action = None;
+            self.status_message = "Wait for Replace All to finish before saving".to_owned();
+            return true;
+        }
         if !self.config.pre_save_integrity_check || self.doc.read_only() || !self.doc.is_dirty() {
             return false;
         }
@@ -13064,13 +13055,25 @@ impl NybbleApp {
         self.save_in_flight.is_some()
     }
 
+    /// Returns `true` while Replace All is running. A save or another operation could cancel it,
+    /// and its own result ("Saved ...") would then hide that nothing was replaced.
+    fn replace_all_in_progress(&self) -> bool {
+        self.active_progress
+            .as_ref()
+            .is_some_and(|p| p.label == "Replacing")
+    }
+
     /// Returns `true`, saying so in the status bar, if an operation must not start because a
-    /// save is in progress; `action` names the operation ("searching").
-    fn refuse_while_saving(&mut self, action: &str) -> bool {
-        if !self.save_in_progress() {
+    /// save or Replace All is in progress; `action` names the operation ("searching").
+    fn refuse_while_saving_or_replacing(&mut self, action: &str) -> bool {
+        let running = if self.save_in_progress() {
+            "active save"
+        } else if self.replace_all_in_progress() {
+            "Replace All"
+        } else {
             return false;
-        }
-        self.status_message = format!("Wait for active save to finish before {action}");
+        };
+        self.status_message = format!("Wait for {running} to finish before {action}");
         true
     }
 
@@ -13688,6 +13691,8 @@ impl NybbleApp {
         self.save_in_flight = None;
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
+            // A tab that is left keeps this message; it said that the operation is running.
+            self.status_message = "Operation cancelled".to_owned();
         }
         if let Some(cancel) = self.stats_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -14918,7 +14923,7 @@ impl NybbleApp {
                 return Task::none();
             }
         };
-        if self.refuse_while_saving("finding all matches") {
+        if self.refuse_while_saving_or_replacing("finding all matches") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -14980,7 +14985,7 @@ impl NybbleApp {
             self.status_message = "Enable at least one string encoding".to_owned();
             return Task::none();
         }
-        if self.refuse_while_saving("extracting strings") {
+        if self.refuse_while_saving_or_replacing("extracting strings") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -15300,7 +15305,7 @@ impl NybbleApp {
             );
             return Task::none();
         }
-        if self.refuse_while_saving("computing the CRC") {
+        if self.refuse_while_saving_or_replacing("computing the CRC") {
             return Task::none();
         }
         if let Some(prev) = self.active_cancel.take() {
@@ -15576,6 +15581,31 @@ impl NybbleApp {
                 .into(),
         )
     }
+}
+
+/// Finds the matches that Replace All changes, or says why it changes nothing. It never changes
+/// only some of them: a second run would then replace parts of the first replacements.
+fn find_matches_to_replace(
+    source: &dyn ByteSource,
+    query: &SearchQuery,
+    max_places: usize,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(SearchProgress),
+) -> Result<MatchRuns, String> {
+    let mut matches = MatchRuns::default();
+    let mut refusal = None;
+    for_each_match(source, query, cancel, on_progress, |hit| {
+        if !matches.push(hit) {
+            refusal = Some("Regex Replace All requires fixed-length matches (use Replace step-by-step for variable-length matches)".to_owned());
+        } else if matches.runs().len() > max_places {
+            refusal = Some(format!(
+                "Nothing replaced: Replace All changes at most {max_places} separate matches"
+            ));
+        }
+        refusal.is_none()
+    })
+    .map_err(|e| format!("Replace All stopped: {e}"))?;
+    refusal.map_or(Ok(matches), Err)
 }
 
 fn total_rows_for(doc_len: u64, bytes_per_row: usize) -> u64 {
@@ -17560,27 +17590,8 @@ color = "signature"
         assert_eq!(app.doc.read_vec(0, 4).unwrap(), [0xAA, 0xBB, 0xCC, 0xDD]);
 
         // Now ReplaceAll remaining matches (5 and 10)
-        let query = app.build_search_query().unwrap();
-        let offsets = nybble_core::search_all(
-            &app.doc.snapshot(),
-            &query,
-            0,
-            100,
-            &std::sync::atomic::AtomicBool::new(false),
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(offsets, vec![5, 10]);
-
-        app.op_gen = app.op_gen.saturating_add(1);
-        let gen_id = app.op_gen;
-        let _ = app.update(Message::ReplaceAllMatchesFound {
-            generation: gen_id,
-            revision: app.doc.edit_epoch(),
-            match_len: 4,
-            replacement: vec![0xDE, 0xAD],
-            offsets: Ok(offsets),
-        });
+        let _ = app.update(Message::ReplaceInputChanged("DE AD".to_owned()));
+        finish_replace_all(&mut app, 2);
         assert_eq!(
             app.doc.read_vec(0, 32).unwrap(),
             vec![0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0xDE, 0xAD, 0x00, 0xDE, 0xAD]
@@ -18503,6 +18514,167 @@ color = "signature"
         let _ = app.update(Message::ReplaceCurrent);
         assert_eq!(app.doc.read_vec(0, 16).unwrap(), b"XX__AA_YY");
         assert_eq!(app.cursor, 3);
+    }
+
+    /// Finds and replaces all matches as [`Message::StartReplaceAll`] does, except that it does
+    /// not search in a thread and changes at most `max_places` separate matches.
+    fn finish_replace_all(app: &mut NybbleApp, max_places: usize) {
+        let query = app.build_search_query().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let snapshot = app.doc.snapshot();
+        let matches =
+            super::find_matches_to_replace(&snapshot, &query, max_places, &cancel, |_| {});
+        let _ = app.update(Message::ReplaceAllMatchesFound {
+            generation: app.op_gen,
+            revision: app.doc.edit_epoch(),
+            replacement: app.parse_replace_bytes().unwrap(),
+            matches,
+        });
+    }
+
+    #[test]
+    fn replace_all_replaces_every_match_as_one_undo_step() {
+        let mut app = test_app();
+        let _ = app.update(Message::SearchInputChanged("0A".to_owned()));
+        let _ = app.update(Message::ReplaceInputChanged("0D 0A".to_owned()));
+        // Replace All used to stop after 100,000 matches. Adjacent ones count as one place.
+        for (before, after, count) in [
+            (b"line\n".as_slice(), b"line\r\n".as_slice(), 150_000),
+            (b"\n", b"\r\n", 6_000_000),
+        ] {
+            app.doc = nybble_core::Document::from_bytes(before.repeat(count), false);
+            finish_replace_all(&mut app, super::MAX_REPLACE_ALL_PLACES);
+            let shown = format!("Replaced {count} occurrence(s) (1 undo step)");
+            assert_eq!(app.status_message, shown);
+            assert!(app.doc.read_vec(0, usize::MAX).unwrap() == after.repeat(count));
+
+            let _ = app.update(Message::Undo);
+            assert!(!app.doc.is_dirty() && !app.doc.can_undo());
+            assert!(app.doc.read_vec(0, usize::MAX).unwrap() == before.repeat(count));
+        }
+    }
+
+    #[test]
+    fn saves_and_other_operations_wait_for_a_running_replace_all() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        // The size in the header is wrong, which the check before a save reports.
+        std::fs::write(&path, b"RIFF....WAVE x x").unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.clone()],
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app.doc.set_in_place_threshold_for_tests(0);
+        app.doc.overwrite(12, b"-").unwrap();
+        let other = nybble_core::Document::from_bytes(b"other".to_vec(), true);
+        app.init_diff_session(other, "Other".to_owned(), false);
+        app.search_mode = super::SearchMode::Utf8;
+        let _ = app.update(Message::SearchInputChanged("x".to_owned()));
+        let _ = app.update(Message::ReplaceInputChanged("yy".to_owned()));
+        let _ = app.update(Message::StartReplaceAll);
+        let generation = app.op_gen;
+
+        // A comparison that runs at the same time does not hide it.
+        let _ = app.spawn_diff_task();
+        let _ = app.update(Message::DiffProgressUpdate {
+            generation: app.diff.as_ref().unwrap().diff_gen,
+            scanned: 1,
+            total: 16,
+            hunks: 1,
+        });
+        for save in [
+            Message::Save,
+            Message::SaveAsDialogPicked(Some(dir.path().join("b.wav"))),
+        ] {
+            app.after_save_action = Some(super::PendingAction::CloseTab(0));
+            let _ = app.update(save);
+            let shown = "Wait for Replace All to finish before saving";
+            assert_eq!(app.status_message, shown);
+            assert!(app.after_save_action.is_none() && app.integrity_checklist.is_none());
+            assert!(!app.save_in_progress() && app.doc.is_dirty());
+        }
+        app.selection = Some((0, 3));
+        for operation in [
+            Message::StartFindAll,
+            Message::SaveSelectionPicked(Some(dir.path().join("selection.bin"))),
+        ] {
+            app.status_message.clear();
+            let _ = app.update(operation);
+            let shown = "Wait for Replace All to finish before ";
+            assert!(app.status_message.starts_with(shown));
+        }
+        assert_eq!(app.op_gen, generation);
+
+        // The comparison would start again after the replacement, and its progress would hide
+        // that of Replace All if it was left behind.
+        app.close_diff_session();
+        finish_replace_all(&mut app, 2);
+        assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"RIFF....WAVE-yy yy");
+
+        let _ = app.update(Message::Save);
+        let _ = app.update(Message::IntegritySaveAnyway);
+        assert!(app.save_in_progress());
+    }
+
+    #[test]
+    fn a_tab_that_is_left_says_that_its_replace_all_was_cancelled() {
+        let mut app = test_app();
+        let _ = app.update(Message::SearchInputChanged("0A".to_owned()));
+        let _ = app.update(Message::ReplaceInputChanged("0D 0A".to_owned()));
+        let _ = app.update(Message::StartReplaceAll);
+        let _ = app.update(Message::NewFile);
+        let _ = app.update(Message::SwitchTab(0));
+        assert_eq!(app.status_message, "Operation cancelled");
+    }
+
+    #[test]
+    fn replace_all_changes_nothing_if_it_cannot_replace_every_match() {
+        let mut app = test_app();
+        app.search_mode = super::SearchMode::Regex;
+        let _ = app.update(Message::SearchInputChanged("[0-9]+".to_owned()));
+        let _ = app.update(Message::ReplaceInputChanged("_".to_owned()));
+        for (before, after, shown) in [
+            ("a 12 34", "a _ _", "Replaced 2 occurrence(s) (1 undo step)"),
+            (
+                "a 12 34 5",
+                "a 12 34 5",
+                "Regex Replace All requires fixed-length matches",
+            ),
+            (
+                "a 12 34 56 7",
+                "a 12 34 56 7",
+                "Nothing replaced: Replace All changes at most 2 ",
+            ),
+            ("a b", "a b", "No matches to replace"),
+        ] {
+            app.doc = nybble_core::Document::from_bytes(before.as_bytes().to_vec(), false);
+            finish_replace_all(&mut app, 2);
+            assert!(
+                app.status_message.starts_with(shown),
+                "{}",
+                app.status_message
+            );
+            assert_eq!(app.doc.read_vec(0, 32).unwrap(), after.as_bytes());
+            assert_eq!(app.doc.can_undo(), before != after);
+        }
+
+        // Matches that were found before an edit may lie elsewhere now.
+        let revision = app.doc.edit_epoch();
+        app.doc.insert(0, b"1").unwrap();
+        let mut matches = nybble_core::MatchRuns::default();
+        matches.push(nybble_core::SearchMatch { offset: 0, len: 1 });
+        let _ = app.update(Message::ReplaceAllMatchesFound {
+            generation: app.op_gen,
+            revision,
+            replacement: b"_".to_vec(),
+            matches: Ok(matches),
+        });
+        assert_eq!(
+            app.status_message,
+            "Document changed during search; Replace All aborted"
+        );
+        assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"1a b");
     }
 
     #[test]

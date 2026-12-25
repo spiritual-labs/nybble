@@ -7,16 +7,26 @@ use nybble_core::document::create_sparse_file;
 use nybble_core::{
     Adler32, ByteSource, ByteTransform, CompiledRegex, CopyFormat, CoreError, CrcParams, CustomCrc,
     DataInspector, Document, EditMode, Endianness, FillPattern, HexDumpOptions, InspectorField,
-    MAX_REGEX_MATCH_BYTES, MAX_TRANSFORM_BYTES, Md5, PagedFile, PieceTable, SaveStrategy,
-    SearchMatch, SearchQuery, Sha1, Sha512, SliceSource, StringEncoding, StringExtractOptions,
-    TypedSearchKind, adler32_bytes, compute_custom_crc, compute_minimap_profile,
-    compute_selection_stats, concatenate_files, extract_strings, format_bytes, format_bytes_at,
-    format_hex_dump, format_hex_lower, format_sha256_hex, md5_bytes, parse_hex_pattern,
-    parse_hex_wildcard_pattern, parse_typed_search_bytes, search_all, search_all_matches,
-    search_next, search_next_match, search_prev, search_prev_match, sha1_bytes, sha256_bytes,
-    sha512_bytes, split_file_chunks, write_hex_dump, write_hex_dump_cancellable,
+    MAX_REGEX_MATCH_BYTES, MAX_TRANSFORM_BYTES, MatchRuns, Md5, PagedFile, PieceTable,
+    SaveStrategy, SearchMatch, SearchQuery, Sha1, Sha512, SliceSource, StringEncoding,
+    StringExtractOptions, TypedSearchKind, adler32_bytes, compute_custom_crc,
+    compute_minimap_profile, compute_selection_stats, concatenate_files, extract_strings,
+    for_each_match, format_bytes, format_bytes_at, format_hex_dump, format_hex_lower,
+    format_sha256_hex, md5_bytes, parse_hex_pattern, parse_hex_wildcard_pattern,
+    parse_typed_search_bytes, search_all, search_all_matches, search_next, search_next_match,
+    search_prev, search_prev_match, sha1_bytes, sha256_bytes, sha512_bytes, split_file_chunks,
+    write_hex_dump, write_hex_dump_cancellable,
 };
 use tempfile::tempdir;
+
+/// Matches of `len` bytes at `offsets`, as a search reports them.
+fn matches_at(offsets: &[u64], len: usize) -> MatchRuns {
+    let mut matches = MatchRuns::default();
+    for &offset in offsets {
+        assert!(matches.push(SearchMatch { offset, len }));
+    }
+    matches
+}
 
 #[test]
 fn piece_table_matches_oracle_across_random_edits() {
@@ -547,7 +557,9 @@ fn dirty_ranges_and_replace_occurrences_single_undo() {
     let mut doc = Document::from_bytes(b"aa__aa__aa".to_vec(), false);
     assert!(doc.dirty_ranges_in(0, doc.len()).is_empty());
 
-    let count = doc.replace_occurrences(&[0, 4, 8], 2, b"XYZ").unwrap();
+    let count = doc
+        .replace_occurrences(&matches_at(&[0, 4, 8], 2), b"XYZ")
+        .unwrap();
     assert_eq!(count, 3);
     assert_eq!(doc.read_vec(0, 32).unwrap(), b"XYZ__XYZ__XYZ");
 
@@ -588,14 +600,20 @@ fn replace_occurrences_handles_multi_piece_adjacent_and_large_counts() {
     assert!(doc.piece_count() >= 3);
 
     // Replace "XXBC" (spans pieces [3..5] and [5..7]) AND adjacent "CD" at 7..9 -> single undo
-    let replaced = doc.replace_occurrences(&[3, 7], 2, b"!").unwrap();
+    let replaced = doc
+        .replace_occurrences(&matches_at(&[3, 7], 2), b"!")
+        .unwrap();
     // [3..5)="XX", [7..9)="CD"
     assert_eq!(replaced, 2);
     assert_eq!(doc.read_vec(0, 32).unwrap(), b"AAB!BC!DEE");
 
     // Empty replacement deletion of adjacent 2-byte spans "!!" after creating adjacent matches
     let mut adj = Document::from_bytes(b"AAAA__".to_vec(), false);
-    assert_eq!(adj.replace_occurrences(&[0, 2], 2, b"").unwrap(), 2);
+    assert_eq!(
+        adj.replace_occurrences(&matches_at(&[0, 2], 2), b"")
+            .unwrap(),
+        2
+    );
     assert_eq!(adj.read_vec(0, 16).unwrap(), b"__");
     assert!(adj.undo().is_some());
     assert_eq!(adj.read_vec(0, 16).unwrap(), b"AAAA__");
@@ -609,7 +627,9 @@ fn replace_occurrences_handles_multi_piece_adjacent_and_large_counts() {
     }
     let mut big_doc = Document::from_bytes(large, false);
     let start = Instant::now();
-    let count = big_doc.replace_occurrences(&offsets, 2, b"XYZ").unwrap();
+    let count = big_doc
+        .replace_occurrences(&matches_at(&offsets, 2), b"XYZ")
+        .unwrap();
     assert_eq!(count, 5_000);
     assert_eq!(big_doc.len(), 5_000 * 5);
     assert!(
@@ -620,6 +640,98 @@ fn replace_occurrences_handles_multi_piece_adjacent_and_large_counts() {
     assert_eq!(big_doc.read_vec(0, 10).unwrap(), b"XYZCDXYZCD");
     assert!(big_doc.undo().is_some());
     assert_eq!(big_doc.read_vec(0, 8).unwrap(), b"ABCDABCD");
+}
+
+#[test]
+fn replace_occurrences_fills_blank_areas_and_saves_in_place() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("blank.bin");
+    let mut bytes = vec![0u8; 300_000];
+    bytes[1_000] = 7;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut doc = Document::open(&path, false).unwrap();
+    let zeros: Vec<u64> = (0..300_000).filter(|&offset| offset != 1_000).collect();
+    let count = doc
+        .replace_occurrences(&matches_at(&zeros, 1), &[0xFF])
+        .unwrap();
+    assert_eq!(count, 299_999);
+    assert_eq!(
+        doc.dirty_ranges_in(990, 1_010),
+        [(990, 1_000), (1_001, 1_010)]
+    );
+
+    bytes.fill(0xFF);
+    bytes[1_000] = 7;
+    assert_eq!(doc.read_vec(0, 300_000).unwrap(), bytes);
+    doc.save(SaveStrategy::InPlaceOverwrite, |_| {}).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // Nothing changes if a match lies outside of the document.
+    let outside = matches_at(&[0, 299_999], 2);
+    assert!(matches!(
+        doc.replace_occurrences(&outside, b""),
+        Err(CoreError::OutOfBounds { .. })
+    ));
+    assert!(!doc.is_dirty() && !doc.can_undo());
+}
+
+#[test]
+fn for_each_match_skips_overlapping_matches_across_search_chunks() {
+    let ignoring_case = |text: &str| SearchQuery::Utf8 {
+        text: text.to_owned(),
+        case_sensitive: false,
+    };
+    let utf16 = |text: &str| SearchQuery::Utf16 {
+        text: text.to_owned(),
+        endian: Endianness::Little,
+        case_sensitive: false,
+    };
+    let wildcard =
+        |pattern: &str| SearchQuery::MaskedBytes(parse_hex_wildcard_pattern(pattern).unwrap());
+    // Each source repeats two bytes past the end of the first 1 MiB chunk that is searched.
+    for (unit, query) in [
+        (*b"aa", SearchQuery::Bytes(b"aaaaaa".to_vec())),
+        (*b"aa", wildcard("61 ?? 61 61 ?? 61")),
+        (*b"aa", wildcard("6? 6? 6? 6? 6? 6?")),
+        (*b"aa", ignoring_case("AAAAAA")),
+        (*b"\xC3\xA4", ignoring_case("ÄÄÄ")),
+        (*b"a\0", utf16("AAA")),
+        (*b"aa", utf16("\u{6161}\u{6161}\u{6161}")),
+        (
+            *b"aa",
+            SearchQuery::Regex {
+                pattern: "a{6}".to_owned(),
+                case_sensitive: true,
+            },
+        ),
+    ] {
+        let src = SliceSource::from(unit.repeat(530_000));
+        let mut matches = MatchRuns::default();
+        let cancel = AtomicBool::new(false);
+        for_each_match(
+            &src,
+            &query,
+            &cancel,
+            |_| {},
+            |hit| {
+                assert_eq!((hit.offset % 6, hit.len), (0, 6), "{query:?}");
+                matches.push(hit)
+            },
+        )
+        .unwrap();
+        assert_eq!(matches.count(), 1_060_000 / 6, "{query:?}");
+        assert_eq!(matches.runs().len(), 1, "{query:?}");
+
+        // Find All also lists the matches that overlap, except those of a regular expression.
+        let step = match query {
+            SearchQuery::Regex { .. } => 6,
+            _ if unit == *b"aa" => 1,
+            _ => 2,
+        };
+        let all = search_all(&src, &query, 0, 3, &cancel, |_| {}).unwrap();
+        assert_eq!(all, [0, step, 2 * step], "{query:?}");
+    }
 }
 
 #[test]
