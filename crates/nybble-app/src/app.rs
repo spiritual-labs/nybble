@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
@@ -617,7 +617,8 @@ pub enum Message {
     PrevTab,
     RequestCloseTab(usize),
     RequestSaveAs,
-    SaveAsDialogPicked(Option<PathBuf>),
+    /// The [`NybbleApp::doc_id`] when the dialog was opened, and the file that was picked.
+    SaveAsDialogPicked(u64, Option<PathBuf>),
     ConfirmSaveAndContinue,
     ConfirmDiscardAndContinue,
     ConfirmCancel,
@@ -1071,6 +1072,7 @@ fn file_name_key(path: &Path) -> Option<String> {
 
 struct TabSnapshot {
     doc: Document,
+    doc_id: u64,
     tab_title: Option<String>,
     parsed: ParsedDocument,
     needs_parse: bool,
@@ -1153,6 +1155,9 @@ pub struct DiffSession {
 
 pub struct NybbleApp {
     doc: Document,
+    /// Tells this document from all others that are or were open, for a file dialog that is
+    /// answered later. Reloading or reverting the document keeps it.
+    doc_id: u64,
     parsed: ParsedDocument,
     spans: Vec<RegionSpan>,
     expanded_nodes: HashSet<u64>,
@@ -1527,6 +1532,7 @@ impl NybbleApp {
 
         let mut app = Self {
             doc,
+            doc_id: next_doc_id(),
             parsed: ParsedDocument::empty(),
             spans: Vec::new(),
             expanded_nodes: HashSet::new(),
@@ -2319,15 +2325,18 @@ impl NybbleApp {
                     self.close_tab_now(active_idx)
                 }
             }
-            Message::RequestSaveAs => pick_save_file_task(),
-            Message::SaveAsDialogPicked(Some(path)) => {
+            Message::RequestSaveAs => pick_save_file_task(self.doc_id),
+            Message::SaveAsDialogPicked(doc_id, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Save As") {
+                    return Task::none();
+                }
                 if self.pre_save_check_stops(IntegrityChecklistTarget::SaveAs(path.clone())) {
                     return Task::none();
                 }
                 self.start_streaming_save(path)
             }
-            Message::SaveAsDialogPicked(None) => {
-                if self.after_save_action.take().is_some() {
+            Message::SaveAsDialogPicked(doc_id, None) => {
+                if doc_id == self.doc_id && self.after_save_action.take().is_some() {
                     self.status_message = "Save As cancelled".to_owned();
                 }
                 Task::none()
@@ -10307,7 +10316,7 @@ impl NybbleApp {
                         "y" | "Y" if grid_focused => return self.perform_redo(),
                         "s" | "S" => {
                             if modifiers.shift() {
-                                return pick_save_file_task();
+                                return pick_save_file_task(self.doc_id);
                             }
                             return self.perform_save();
                         }
@@ -11424,6 +11433,7 @@ impl NybbleApp {
         self.recompute_grid_layout();
 
         self.doc = doc;
+        self.doc_id = next_doc_id();
         self.cursor = 0;
         self.top_row = 0;
         self.selection = None;
@@ -12966,7 +12976,7 @@ impl NybbleApp {
             return Task::none();
         }
         let Some(_path) = self.doc.path() else {
-            return pick_save_file_task();
+            return pick_save_file_task(self.doc_id);
         };
 
         if self.pre_save_check_stops(IntegrityChecklistTarget::SaveExisting) {
@@ -12983,7 +12993,7 @@ impl NybbleApp {
             return Task::none();
         }
         let Some(path) = self.doc.path().map(|p| p.to_path_buf()) else {
-            return pick_save_file_task();
+            return pick_save_file_task(self.doc_id);
         };
         if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before saving again".to_owned();
@@ -13087,6 +13097,16 @@ impl NybbleApp {
             return false;
         };
         self.status_message = format!("Wait for {running} to finish before {action}");
+        true
+    }
+
+    /// Whether `action` is refused because its file dialog was opened for another document than
+    /// the active one: the window stays usable while a dialog is open.
+    fn refuse_for_another_document(&mut self, doc_id: u64, action: &str) -> bool {
+        if doc_id == self.doc_id {
+            return false;
+        }
+        self.status_message = format!("{action} cancelled: another document is active now");
         true
     }
 
@@ -13730,6 +13750,7 @@ impl NybbleApp {
     fn swap_active_tab_with(&mut self, incoming: TabSnapshot) -> TabSnapshot {
         TabSnapshot {
             doc: std::mem::replace(&mut self.doc, incoming.doc),
+            doc_id: std::mem::replace(&mut self.doc_id, incoming.doc_id),
             tab_title: std::mem::replace(&mut self.tab_title, incoming.tab_title),
             parsed: std::mem::replace(&mut self.parsed, incoming.parsed),
             needs_parse: std::mem::replace(&mut self.parse_pending, incoming.needs_parse),
@@ -15641,6 +15662,12 @@ fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     )
 }
 
+/// A new [`NybbleApp::doc_id`].
+fn next_doc_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl TabSnapshot {
     fn new_empty(
         doc: Document,
@@ -15649,6 +15676,7 @@ impl TabSnapshot {
     ) -> Self {
         Self {
             doc,
+            doc_id: next_doc_id(),
             tab_title: None,
             parsed: ParsedDocument::empty(),
             needs_parse: true,
@@ -16644,7 +16672,7 @@ fn pick_new_tab_file_task() -> Task<Message> {
     )
 }
 
-fn pick_save_file_task() -> Task<Message> {
+fn pick_save_file_task(doc_id: u64) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16652,7 +16680,7 @@ fn pick_save_file_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::SaveAsDialogPicked,
+        move |path| Message::SaveAsDialogPicked(doc_id, path),
     )
 }
 
@@ -17118,7 +17146,7 @@ mod tests {
         assert!(app.after_save_action.is_some());
 
         // Cancelling Save As must clear after_save_action so it never leaks to a later save
-        let _ = app.update(Message::SaveAsDialogPicked(None));
+        let _ = app.update(Message::SaveAsDialogPicked(app.doc_id, None));
         assert!(app.after_save_action.is_none());
     }
 
@@ -17919,9 +17947,10 @@ color = "signature"
 
         // Save As is refused the same way instead of cancelling the running save.
         app.status_message.clear();
-        let _ = app.update(Message::SaveAsDialogPicked(Some(
-            dir.path().join("copy.bin"),
-        )));
+        let _ = app.update(Message::SaveAsDialogPicked(
+            app.doc_id,
+            Some(dir.path().join("copy.bin")),
+        ));
         assert_eq!(app.op_gen, generation);
         assert!(app.status_message.contains("Wait for active save"));
     }
@@ -18439,7 +18468,7 @@ color = "signature"
 
         // Save As keeps the edits in another file, which the document then edits.
         let copy = dir.path().join("copy.bin");
-        let _ = app.update(Message::SaveAsDialogPicked(Some(copy.clone())));
+        let _ = app.update(Message::SaveAsDialogPicked(app.doc_id, Some(copy.clone())));
         assert!(
             app.active_progress
                 .as_ref()
@@ -18601,7 +18630,7 @@ color = "signature"
         });
         for save in [
             Message::Save,
-            Message::SaveAsDialogPicked(Some(dir.path().join("b.wav"))),
+            Message::SaveAsDialogPicked(app.doc_id, Some(dir.path().join("b.wav"))),
         ] {
             app.after_save_action = Some(super::PendingAction::CloseTab);
             let _ = app.update(save);
@@ -19494,6 +19523,49 @@ color = "signature"
         let _ = app.update(Message::OpenDialogPicked(discarded, Some(picked.clone())));
         assert!(app.pending_confirm.is_none());
         assert_eq!(app.doc.path(), Some(picked.as_path()));
+    }
+
+    #[test]
+    fn save_as_writes_only_the_document_it_was_opened_for() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b", "c"]);
+        let copy = dir.path().join("copy");
+
+        // In another tab, nothing is saved, and cancelling the dialog changes nothing.
+        let _ = app.update(Message::SwitchTab(2));
+        let opened_for = app.doc_id;
+        let _ = app.update(Message::SwitchTab(1));
+        app.after_save_action = Some(super::PendingAction::CloseTab);
+        let _ = app.update(Message::SaveAsDialogPicked(opened_for, None));
+        assert!(app.after_save_action.take().is_some());
+        let _ = app.update(Message::SaveAsDialogPicked(opened_for, Some(copy.clone())));
+        assert_eq!(
+            app.status_message,
+            "Save As cancelled: another document is active now"
+        );
+        assert!(!app.save_in_progress());
+
+        // Nor once another file was opened in the tab.
+        let opened_for = app.doc_id;
+        let _ = app.update(Message::OpenDialogPicked(None, Some(dir.path().join("a"))));
+        let _ = app.update(Message::SaveAsDialogPicked(opened_for, Some(copy.clone())));
+        assert!(!app.save_in_progress());
+
+        // The document may have been in the background, reloaded, edited and reverted meanwhile.
+        let opened_for = app.doc_id;
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(Message::SwitchTab(1));
+        let _ = app.update(Message::ReloadExternalFile);
+        app.doc.overwrite(0, b"y").unwrap();
+        let _ = app.update(Message::RequestRevertToSaved);
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert!(!app.doc.is_dirty());
+        std::fs::write(dir.path().join("a"), b"longer").unwrap();
+        app.watch_mode = true;
+        let _ = app.update(Message::WatchTick);
+        assert_eq!(app.doc.len(), 6);
+        let _ = app.update(Message::SaveAsDialogPicked(opened_for, Some(copy)));
+        assert!(app.save_in_progress());
     }
 
     #[test]
@@ -21453,16 +21525,20 @@ verify = { algo = "crc32", start = 0, len = 4 }
             app
         };
 
-        for (save, target) in [
-            (Message::Save, &path),
-            (Message::SaveAsDialogPicked(Some(copy.clone())), &copy),
-        ] {
+        for target in [&path, &copy] {
+            let save = |app: &NybbleApp| {
+                if target == &path {
+                    Message::Save
+                } else {
+                    Message::SaveAsDialogPicked(app.doc_id, Some(copy.clone()))
+                }
+            };
             for (go_on, issues_left) in [
                 (Message::IntegrityRepairAndContinue, 0),
                 (Message::IntegritySaveAnyway, 1),
             ] {
                 let mut app = boot();
-                let _ = app.update(save.clone());
+                let _ = app.update(save(&app));
                 assert_eq!(app.integrity_checklist.as_ref().unwrap().issues.len(), 1);
                 assert_eq!(
                     app.status_message,
@@ -21479,10 +21555,10 @@ verify = { algo = "crc32", start = 0, len = 4 }
 
             // With the check off, nothing is left of an earlier one.
             let mut app = boot();
-            let _ = app.update(save.clone());
+            let _ = app.update(save(&app));
             let _ = app.update(Message::IntegrityDismiss);
             app.config.pre_save_integrity_check = false;
-            let _ = app.update(save);
+            let _ = app.update(save(&app));
             assert!(app.integrity_checklist.is_none());
             finish_save(&mut app, target);
             assert_eq!(app.status_message, format!("Saved {}", target.display()));
@@ -21491,7 +21567,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         // A file without edits is copied as it is.
         let mut app = boot();
         let _ = app.update(Message::Undo);
-        let _ = app.update(Message::SaveAsDialogPicked(Some(copy.clone())));
+        let _ = app.update(Message::SaveAsDialogPicked(app.doc_id, Some(copy.clone())));
         assert!(app.integrity_checklist.is_none());
         finish_save(&mut app, &copy);
         assert_eq!(app.status_message, format!("Saved {}", copy.display()));
