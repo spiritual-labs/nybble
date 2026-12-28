@@ -143,6 +143,9 @@ impl DiffResult {
 }
 
 /// Compares `left` and `right` using `options`, checking `cancel` and emitting progress.
+///
+/// Fails with [`CoreError::ExternalModification`] if bytes to compare are missing because a file
+/// was cut short since it was opened.
 pub fn diff_sources(
     left: &dyn ByteSource,
     right: &dyn ByteSource,
@@ -203,6 +206,17 @@ fn push_hunk(hunks: &mut Vec<DiffHunk>, max_hunks: usize, truncated: &mut bool, 
     }
 }
 
+/// Reads the bytes of `source` at `offset` into `buf`. There are fewer only where they end, which
+/// for some files (see [`ByteSource::verify_unmodified`]) is before the length of `source`. Fails
+/// if the file was cut short since it was opened: the missing bytes must not pass for equal ones.
+fn read_chunk(source: &dyn ByteSource, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+    let read = source.read_at(offset, buf)?;
+    if read < buf.len() {
+        source.verify_unmodified()?;
+    }
+    Ok(read)
+}
+
 fn diff_aligned(
     left: &dyn ByteSource,
     right: &dyn ByteSource,
@@ -212,8 +226,10 @@ fn diff_aligned(
 ) -> Result<DiffResult, CoreError> {
     let left_len = left.len();
     let right_len = right.len();
-    let common_len = left_len.min(right_len);
     let total_bytes = left_len.max(right_len);
+    // Where the bytes of each side end: at its length, unless a read shows that it has fewer.
+    let mut left_end = left_len;
+    let mut right_end = right_len;
 
     let mut buf_l = vec![0u8; DIFF_CHUNK_BYTES];
     let mut buf_r = vec![0u8; DIFF_CHUNK_BYTES];
@@ -223,18 +239,21 @@ fn diff_aligned(
     let mut open_run_start: Option<u64> = None;
 
     let mut offset = 0u64;
-    while offset < common_len {
+    while offset < left_end.min(right_end) {
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::Cancelled);
         }
 
-        let want = (common_len - offset).min(DIFF_CHUNK_BYTES as u64) as usize;
-        let nl = left.read_at(offset, &mut buf_l[..want])?;
-        let nr = right.read_at(offset, &mut buf_r[..want])?;
-        let n = nl.min(nr);
-        if n == 0 {
-            break;
+        let want = (left_end.min(right_end) - offset).min(DIFF_CHUNK_BYTES as u64) as usize;
+        let nl = read_chunk(left, offset, &mut buf_l[..want])?;
+        let nr = read_chunk(right, offset, &mut buf_r[..want])?;
+        if nl < want {
+            left_end = offset + nl as u64;
         }
+        if nr < want {
+            right_end = offset + nr as u64;
+        }
+        let n = nl.min(nr);
 
         if buf_l[..n] == buf_r[..n] {
             if let Some(start) = open_run_start.take() {
@@ -304,32 +323,32 @@ fn diff_aligned(
         }
     }
 
-    if right_len > left_len {
-        let tail = right_len - left_len;
+    if right_end > left_end {
+        let tail = right_end - left_end;
         differing_bytes = differing_bytes.saturating_add(tail);
         push_hunk(
             &mut hunks,
             max_hunks,
             &mut truncated,
             DiffHunk {
-                left_offset: left_len,
+                left_offset: left_end,
                 left_len: 0,
-                right_offset: left_len,
+                right_offset: left_end,
                 right_len: tail,
                 kind: DiffKind::Inserted,
             },
         );
-    } else if left_len > right_len {
-        let tail = left_len - right_len;
+    } else if left_end > right_end {
+        let tail = left_end - right_end;
         differing_bytes = differing_bytes.saturating_add(tail);
         push_hunk(
             &mut hunks,
             max_hunks,
             &mut truncated,
             DiffHunk {
-                left_offset: right_len,
+                left_offset: right_end,
                 left_len: tail,
-                right_offset: right_len,
+                right_offset: right_end,
                 right_len: 0,
                 kind: DiffKind::Deleted,
             },
@@ -477,7 +496,7 @@ fn read_all_bounded(source: &dyn ByteSource, cancel: &AtomicBool) -> Result<Vec<
             return Err(CoreError::Cancelled);
         }
         let end = (off + DIFF_CHUNK_BYTES).min(total);
-        let n = source.read_at(off as u64, &mut out[off..end])?;
+        let n = read_chunk(source, off as u64, &mut out[off..end])?;
         if n == 0 {
             out.truncate(off);
             break;

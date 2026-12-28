@@ -360,6 +360,10 @@ impl ByteSource for PagedFile {
         self.verify_cached_pages_current()
     }
 
+    fn verify_unmodified(&self) -> Result<(), CoreError> {
+        self.verify_unchanged()
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);

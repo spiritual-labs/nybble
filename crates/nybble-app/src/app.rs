@@ -16581,10 +16581,11 @@ fn format_watch_delta_brief(delta: &WatchDeltaSummary) -> String {
             "0 B changed (rewritten identically)".to_owned()
         }
         Some(bytes) => format!("{} hunk(s), {bytes} B changed", delta.hunk_count),
-        None => format!(
+        None if delta.old_len.max(delta.new_len) > delta.max_delta_bytes => format!(
             "byte delta skipped (>{})",
             fmt_bytes_human(delta.max_delta_bytes)
         ),
+        None => "byte delta unavailable (could not read all bytes)".to_owned(),
     };
     let region_part = if delta.top_regions.is_empty() {
         String::new()
@@ -22098,6 +22099,30 @@ verify = { algo = "crc32", start = 0, len = 4 }
     }
 
     #[test]
+    fn watch_delta_of_a_file_cut_short_meanwhile_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        std::fs::write(&path, [7; 1000]).unwrap();
+        let prev = nybble_core::Document::from_bytes(vec![7; 1000], true).snapshot();
+        let new = nybble_core::Document::open(&path, true).unwrap().snapshot();
+        let brief = || {
+            let delta = super::compute_watch_delta(1, &prev, &new, &[], 1 << 20);
+            super::format_watch_delta_brief(&delta)
+        };
+        // The next build starts to write the file before the last one was compared.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert_eq!(
+            brief(),
+            "Watch #1: 1000 B (same size) | byte delta unavailable (could not read all bytes)"
+        );
+    }
+
+    #[test]
     fn watch_mode_pauses_when_buffer_dirty_and_refuses_untitled_tabs() {
         let mut untitled_app = test_app();
         let _ = untitled_app.update(Message::NewFile);
@@ -22830,11 +22855,12 @@ kind = "u32"
 
         // 6. DismissWatchDelta drops watch_prev_doc and WatchDeltaSummary formats dynamic limit
         app.watch_prev_doc = Some(app.doc.read_only_clone());
+        let limit = MemoryProfile::Low.max_watch_delta_bytes();
         app.watch_delta = Some(super::WatchDeltaSummary {
             reload_seq: 1,
-            old_len: 1024,
-            new_len: 1024,
-            max_delta_bytes: MemoryProfile::Low.max_watch_delta_bytes(),
+            old_len: limit + 1,
+            new_len: limit + 1,
+            max_delta_bytes: limit,
             changed_bytes: None,
             hunk_count: 0,
             first_change_offset: None,

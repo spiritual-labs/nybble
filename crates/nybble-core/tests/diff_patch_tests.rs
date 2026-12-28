@@ -1,10 +1,13 @@
+use std::fs::File;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nybble_core::{
-    ByteSource, CoreError, DiffKind, DiffMode, DiffOptions, DiffResult, Document,
-    MAX_PATCH_OUTPUT_BYTES, PatchFormat, SliceSource, apply_patch, apply_patch_auto, crc32_bytes,
-    diff_sources, export_patch, export_patch_from_diff,
+    ByteSource, CoreError, DiffHunk, DiffKind, DiffMode, DiffOptions, DiffResult, Document,
+    MAX_PATCH_OUTPUT_BYTES, PagedFile, PatchFormat, SliceSource, apply_patch, apply_patch_auto,
+    crc32_bytes, diff_sources, export_patch, export_patch_from_diff,
 };
+use tempfile::tempdir;
 
 fn no_cancel() -> AtomicBool {
     AtomicBool::new(false)
@@ -777,5 +780,128 @@ fn ips_apply_limits_the_total_bytes_its_records_write() {
                  the patch rewrites the same bytes too many times"
             )
         );
+    }
+}
+
+#[test]
+fn files_cut_short_after_they_were_opened_are_not_compared() {
+    const LEN: usize = 600 * 1024;
+    let dir = tempdir().unwrap();
+    let cancel = no_cancel();
+    let compare = |left: &dyn ByteSource, right: &dyn ByteSource, mode| {
+        let options = DiffOptions {
+            mode,
+            ..DiffOptions::default()
+        };
+        diff_sources(left, right, options, &cancel, |_| {})
+    };
+
+    for cut_to in [0, 300_000] {
+        let path = dir.path().join(format!("cut_to_{cut_to}.bin"));
+        std::fs::write(&path, vec![1; LEN]).unwrap();
+        let open = || Document::open(&path, false).unwrap();
+        let plain = open();
+        let mut edited = open();
+        edited.insert(0, b"++").unwrap();
+        let slice = open().slice_document(100, LEN as u64 - 100, true).unwrap();
+        let file = Arc::new(PagedFile::open(&path).unwrap());
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(cut_to as u64)
+            .unwrap();
+
+        // The error names the lengths of the file, not those of the edited document or slice.
+        let assert_cut = |err: CoreError| {
+            let CoreError::ExternalModification {
+                expected_len,
+                actual_len,
+            } = err
+            else {
+                panic!("unexpected error: {err}");
+            };
+            assert_eq!((expected_len, actual_len), (LEN as u64, cut_to as u64));
+        };
+        // Equal as far as the file can still be read, and different after that.
+        let mut bytes = vec![1; LEN];
+        bytes[cut_to..].fill(2);
+        let other = SliceSource::from(bytes.clone());
+        let other_edited = SliceSource::from([b"++", &bytes[..]].concat());
+        let other_slice = SliceSource::from(&bytes[100..]);
+        for mode in [DiffMode::Aligned, DiffMode::Structural] {
+            for (cut, other) in [
+                (&plain, &other),
+                (&edited, &other_edited),
+                (&slice, &other_slice),
+            ] {
+                assert_cut(compare(cut, other, mode).unwrap_err());
+                assert_cut(compare(other, cut, mode).unwrap_err());
+                assert_cut(compare(&cut.snapshot(), other, mode).unwrap_err());
+            }
+            assert_cut(compare(&file, &other, mode).unwrap_err());
+            // Both sides end at the same place.
+            assert_cut(compare(&plain, &plain.snapshot(), mode).unwrap_err());
+        }
+        for format in [PatchFormat::Ips, PatchFormat::Bps, PatchFormat::UnifiedHex] {
+            assert_cut(export_patch(&other, &plain, format, &cancel).unwrap_err());
+        }
+    }
+}
+
+#[test]
+fn sources_with_fewer_bytes_than_their_length_are_compared_up_to_their_end() {
+    /// Has too large a length, like the size that the system reports for files in `/sys`.
+    struct Overstated(&'static [u8]);
+
+    impl ByteSource for Overstated {
+        fn len(&self) -> u64 {
+            4096
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+            self.0.read_at(offset, buf)
+        }
+    }
+
+    for mode in [DiffMode::Aligned, DiffMode::Structural] {
+        let compare = |left, right| {
+            let options = DiffOptions {
+                mode,
+                ..DiffOptions::default()
+            };
+            let (left, right) = (Overstated(left), Overstated(right));
+            diff_sources(&left, &right, options, &no_cancel(), |_| {}).unwrap()
+        };
+        assert!(compare(b"1500\n", b"1500\n").is_identical());
+        for (short, long) in [(&b""[..], &b"1500\n"[..]), (b"1500", b"1500\n")] {
+            let (end, rest) = (short.len() as u64, (long.len() - short.len()) as u64);
+            let inserted = compare(short, long);
+            assert_eq!(
+                inserted.hunks,
+                [DiffHunk {
+                    left_offset: end,
+                    left_len: 0,
+                    right_offset: end,
+                    right_len: rest,
+                    kind: DiffKind::Inserted,
+                }]
+            );
+            let deleted = compare(long, short);
+            assert_eq!(
+                deleted.hunks,
+                [DiffHunk {
+                    left_offset: end,
+                    left_len: rest,
+                    right_offset: end,
+                    right_len: 0,
+                    kind: DiffKind::Deleted,
+                }]
+            );
+            assert_eq!(
+                (inserted.differing_bytes, deleted.differing_bytes),
+                (rest, rest)
+            );
+        }
     }
 }
