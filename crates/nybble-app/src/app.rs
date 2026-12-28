@@ -11275,6 +11275,14 @@ impl NybbleApp {
             return Task::none();
         }
 
+        self.watch_reload_count = 0;
+        self.revert_in_memory()
+    }
+
+    /// Reverts the edits of the active document without reading its file again, and resets what
+    /// they left behind: the cursor, the selection, a half-typed byte, and all that was computed
+    /// from them. The returned tasks compute the structure, minimap and comparison again.
+    fn revert_in_memory(&mut self) -> Task<Message> {
         self.doc.revert_in_memory();
         self.cancel_non_save_ops();
         if self.diff.as_ref().is_some_and(|d| d.is_unsaved_diff) {
@@ -11297,7 +11305,6 @@ impl NybbleApp {
         self.ensure_cursor_visible();
         self.refresh_hover();
         self.refresh_grid();
-        self.watch_reload_count = 0;
         self.status_message = "Reverted in-memory edits".to_owned();
         self.after_doc_edit_tasks()
     }
@@ -11970,7 +11977,9 @@ impl NybbleApp {
             PendingAction::CloseWindow(id) => {
                 if self.doc.is_dirty() {
                     if self.tab_count() > 1 {
-                        self.doc.revert_in_memory();
+                        // The window stays open if the question about the next tab is cancelled.
+                        // The tasks can be dropped: showing this tab again starts them anew.
+                        let _ = self.revert_in_memory();
                     } else {
                         self.persist_last_session();
                         return window::close(id);
@@ -17812,6 +17821,106 @@ color = "signature"
         saved[0] = b'I';
         assert_eq!(std::fs::read(&file_a).unwrap(), saved);
         assert_eq!(std::fs::read(&file_b).unwrap(), b"BETA");
+    }
+
+    #[test]
+    fn cancelling_the_window_close_leaves_discarded_tabs_as_they_were_saved() {
+        /// Finishes the background tasks that the active tab waits for.
+        fn finish_tasks(app: &mut NybbleApp) {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            if app.parse_pending {
+                let parsed = (app.structure_parse_job())();
+                let _ = app.update(Message::ParsedCompleted(app.parse_gen, parsed));
+            }
+            if app.minimap_pending {
+                let buckets = nybble_core::compute_minimap_profile(&app.doc, 256, 256, &cancel);
+                let _ = app.update(Message::MinimapComputed {
+                    generation: app.minimap_gen,
+                    revision: app.doc.edit_epoch(),
+                    buckets: Ok(buckets.unwrap()),
+                });
+            }
+            if let Some(diff) = app.diff.as_ref().filter(|diff| diff.result.is_none()) {
+                let generation = diff.diff_gen;
+                let options = nybble_core::DiffOptions::default();
+                let result =
+                    nybble_core::diff_sources(&app.doc, &diff.right_doc, options, &cancel, |_| {});
+                let _ = app.update(Message::DiffCompleted {
+                    generation,
+                    result: Ok(result.unwrap()),
+                });
+            }
+        }
+        // The structure panel once its PNG chunks are expanded, the minimap and the comparison.
+        let shown = |app: &NybbleApp| {
+            let mut panel = app.parsed.clone();
+            panel.expand_to_depth(&app.doc, 1, 100);
+            let diff = app.diff.as_ref().map(|diff| diff.result.clone());
+            let minimap = app.minimap_buckets.clone();
+            (format!("{:?}", panel.roots), minimap, diff)
+        };
+        // Closes the window, but cancels at the second tab, and goes back to the first.
+        let discard_then_cancel = |app: &mut NybbleApp| {
+            let win = window::Id::unique();
+            let _ = app.update(Message::WindowEvent(win, window::Event::CloseRequested));
+            let _ = app.update(Message::ConfirmDiscardAndContinue);
+            assert!(app.pending_confirm.is_some());
+            assert_eq!(app.active_tab_index(), 1);
+            let _ = app.update(Message::ConfirmCancel);
+            let _ = app.update(Message::SwitchTab(0));
+            finish_tasks(app);
+        };
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [&b"tEXtTitle\0Nybble"[..], b"IEND"] {
+            png.extend_from_slice(&(chunk.len() as u32 - 4).to_be_bytes());
+            png.extend_from_slice(chunk);
+            png.extend_from_slice(&nybble_core::crc32_bytes(chunk).to_be_bytes());
+        }
+        let dir = tempdir().unwrap();
+        let file_a = dir.path().join("alpha.png");
+        let file_b = dir.path().join("beta.bin");
+        std::fs::write(&file_a, &png).unwrap();
+        std::fs::write(&file_b, b"BETA").unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![file_a, file_b.clone()],
+            ..LaunchConfig::default()
+        });
+        let _ = app.switch_to_tab(1);
+        app.doc.overwrite(0, b"b").unwrap();
+        let _ = app.switch_to_tab(0);
+        let _ = app.update(Message::DiffFilePicked(Some(file_b)));
+        finish_tasks(&mut app);
+        let saved = shown(&app);
+        assert!(saved.0.contains("[OK]") && !saved.0.contains("MISMATCH"));
+
+        // Four bytes are inserted into the text chunk, its length field is adjusted, and the first
+        // digit of another byte is typed at the end.
+        app.doc.insert(16, b"More").unwrap();
+        app.doc.overwrite(8, &16u32.to_be_bytes()).unwrap();
+        app.edit_mode = EditMode::Insert;
+        app.cursor = app.doc.len();
+        let _ = app.handle_byte_typing('A');
+        finish_tasks(&mut app);
+        app.selection = Some((16, 19));
+        app.selection_anchor = Some(16);
+        app.find_results = Some(vec![nybble_core::SearchMatch { offset: 16, len: 4 }]);
+        discard_then_cancel(&mut app);
+        assert_eq!(shown(&app), saved);
+        assert_eq!((app.selection, app.selection_anchor), (None, None));
+        assert!(app.find_results.is_none());
+
+        // The cursor is back in the file, at its last byte, and the next digit starts a new byte.
+        let _ = app.handle_byte_typing('B');
+        png.insert(png.len() - 1, 0xB0);
+        assert_eq!(app.doc.read_vec(0, png.len() + 1).unwrap(), png);
+
+        // A comparison with the saved file is closed: no edits are left to compare.
+        let _ = app.update(Message::OpenUnsavedDiff);
+        finish_tasks(&mut app);
+        discard_then_cancel(&mut app);
+        assert!(app.diff.is_none());
+        assert_eq!(app.status_message, "Reverted in-memory edits");
     }
 
     #[test]
