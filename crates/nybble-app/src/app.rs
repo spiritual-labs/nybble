@@ -1153,6 +1153,8 @@ pub struct DiffSession {
     active_hunk: Option<usize>,
     hunks_drawer_open: bool,
     sync_scroll: bool,
+    /// Only results of this generation are accepted. It is 0 until the first run, and comes from
+    /// [`next_diff_gen`] after that.
     diff_gen: u64,
     diff_left_epoch: u64,
     diff_cancel: Option<Arc<AtomicBool>>,
@@ -2134,7 +2136,7 @@ impl NybbleApp {
                     && let Some(flag) = diff.diff_cancel.take()
                 {
                     flag.store(true, Ordering::Relaxed);
-                    diff.diff_gen = diff.diff_gen.saturating_add(1);
+                    diff.diff_gen = next_diff_gen();
                 }
                 self.op_gen = self.op_gen.saturating_add(1);
                 self.stats_gen = self.stats_gen.saturating_add(1);
@@ -12446,7 +12448,7 @@ impl NybbleApp {
         if let Some(prev) = diff.diff_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
-        diff.diff_gen = diff.diff_gen.saturating_add(1);
+        diff.diff_gen = next_diff_gen();
         diff.diff_left_epoch = epoch;
         diff.result = None;
         diff.left_diff_spans.clear();
@@ -13735,7 +13737,7 @@ impl NybbleApp {
             && let Some(cancel) = diff.diff_cancel.take()
         {
             cancel.store(true, Ordering::Relaxed);
-            diff.diff_gen = diff.diff_gen.saturating_add(1);
+            diff.diff_gen = next_diff_gen();
         }
         self.op_gen = self.op_gen.saturating_add(1);
         self.parse_gen = self.parse_gen.saturating_add(1);
@@ -15662,6 +15664,13 @@ fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A new [`NybbleApp::doc_id`].
 fn next_doc_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A new [`DiffSession::diff_gen`]. All comparisons share the counter, so that the late result of
+/// one that was cancelled is not taken for that of the next, or of one in another tab.
+fn next_diff_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -17954,6 +17963,76 @@ color = "signature"
         let _ = app.update(Message::DiffMergeHunkToLeft(0));
         assert!(app.status_message.contains("stale"));
         assert_eq!(app.doc.read_vec(0, 64).unwrap(), before);
+    }
+
+    #[test]
+    fn a_late_result_is_not_taken_for_that_of_another_comparison() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b", "c"]);
+        let _ = app.update(Message::SwitchTab(1));
+        app.doc.overwrite(0, b"y").unwrap();
+        let _ = app.update(Message::SwitchTab(0));
+        // Starts to compare the active tab with `tab`; returns the generation and the result.
+        let compare_with = |app: &mut NybbleApp, tab| {
+            let _ = app.update(Message::DiffWithTab(tab));
+            let diff = app.diff.as_ref().unwrap();
+            let result = nybble_core::diff_sources(
+                &app.doc.snapshot(),
+                &diff.right_doc.snapshot(),
+                nybble_core::DiffOptions::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            );
+            (diff.diff_gen, result.unwrap())
+        };
+        let progress = |generation| Message::DiffProgressUpdate {
+            generation,
+            scanned: 1,
+            total: 1,
+            hunks: 1,
+        };
+        let cancelled = || Err(nybble_core::CoreError::Cancelled.to_string());
+
+        // Starting the second comparison cancels the first, which may be done by then.
+        for first_was_done in [false, true] {
+            let (first, found) = compare_with(&mut app, 1);
+            assert_eq!(found.hunks.len(), 1);
+            let (second, identical) = compare_with(&mut app, 2);
+            let status = app.status_message.clone();
+            let _ = app.update(progress(first));
+            let _ = app.update(Message::DiffCompleted {
+                generation: first,
+                result: if first_was_done {
+                    Ok(found)
+                } else {
+                    cancelled()
+                },
+            });
+            assert_eq!(app.status_message, status);
+            assert_eq!(app.active_progress.as_ref().unwrap().label, "Diffing");
+            let diff = app.diff.as_ref().unwrap();
+            assert!(diff.result.is_none() && diff.left_diff_spans.is_empty());
+            assert!(diff.diff_cancel.is_some(), "Cancel cannot stop the second");
+
+            let _ = app.update(Message::DiffCompleted {
+                generation: second,
+                result: Ok(identical),
+            });
+            assert!(app.status_message.ends_with("files are identical"));
+        }
+
+        // Leaving a tab cancels its comparison too, while that of the next tab is complete.
+        let status = app.status_message.clone();
+        let _ = app.update(Message::SwitchTab(2));
+        let (running, _) = compare_with(&mut app, 1);
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(progress(running));
+        assert!(app.active_progress.is_none());
+        let _ = app.update(Message::DiffCompleted {
+            generation: running,
+            result: cancelled(),
+        });
+        assert_eq!(app.status_message, status);
     }
 
     #[test]
