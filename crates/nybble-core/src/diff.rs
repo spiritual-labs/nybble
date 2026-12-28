@@ -206,17 +206,6 @@ fn push_hunk(hunks: &mut Vec<DiffHunk>, max_hunks: usize, truncated: &mut bool, 
     }
 }
 
-/// Reads the bytes of `source` at `offset` into `buf`. There are fewer only where they end, which
-/// for some files (see [`ByteSource::verify_unmodified`]) is before the length of `source`. Fails
-/// if the file was cut short since it was opened: the missing bytes must not pass for equal ones.
-fn read_chunk(source: &dyn ByteSource, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
-    let read = source.read_at(offset, buf)?;
-    if read < buf.len() {
-        source.verify_unmodified()?;
-    }
-    Ok(read)
-}
-
 fn diff_aligned(
     left: &dyn ByteSource,
     right: &dyn ByteSource,
@@ -245,8 +234,8 @@ fn diff_aligned(
         }
 
         let want = (left_end.min(right_end) - offset).min(DIFF_CHUNK_BYTES as u64) as usize;
-        let nl = read_chunk(left, offset, &mut buf_l[..want])?;
-        let nr = read_chunk(right, offset, &mut buf_r[..want])?;
+        let nl = left.read_chunk(offset, &mut buf_l[..want])?;
+        let nr = right.read_chunk(offset, &mut buf_r[..want])?;
         if nl < want {
             left_end = offset + nl as u64;
         }
@@ -496,7 +485,7 @@ fn read_all_bounded(source: &dyn ByteSource, cancel: &AtomicBool) -> Result<Vec<
             return Err(CoreError::Cancelled);
         }
         let end = (off + DIFF_CHUNK_BYTES).min(total);
-        let n = read_chunk(source, off as u64, &mut out[off..end])?;
+        let n = source.read_chunk(off as u64, &mut out[off..end])?;
         if n == 0 {
             out.truncate(off);
             break;

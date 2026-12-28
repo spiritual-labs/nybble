@@ -2910,7 +2910,7 @@ fn compute_schema_checksum(
             let mut buf = vec![0u8; (len as usize).clamp(1, 256 * 1024)];
             while pos < end {
                 let want = ((end - pos) as usize).min(buf.len());
-                let n = source.read_at(pos, &mut buf[..want]).ok()?;
+                let n = source.read_chunk(pos, &mut buf[..want]).ok()?;
                 if n == 0 {
                     break;
                 }

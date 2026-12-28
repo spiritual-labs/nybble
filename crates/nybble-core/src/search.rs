@@ -915,7 +915,7 @@ fn search_regex_forward(
         while window.len() < target_len && read_cursor < total_len {
             let need = (target_len - window.len()).min(read_buf.len());
             let avail = (total_len - read_cursor).min(need as u64) as usize;
-            let n = source.read_at(read_cursor, &mut read_buf[..avail])?;
+            let n = source.read_chunk(read_cursor, &mut read_buf[..avail])?;
             if n == 0 {
                 read_cursor = total_len;
                 break;
@@ -1008,7 +1008,7 @@ fn search_regex_prev(
             if cancel.load(Ordering::Relaxed) {
                 return Err(CoreError::Cancelled);
             }
-            let n = source.read_at(chunk_start + filled as u64, &mut window[filled..to_read])?;
+            let n = source.read_chunk(chunk_start + filled as u64, &mut window[filled..to_read])?;
             if n == 0 {
                 break;
             }
@@ -1076,7 +1076,7 @@ fn search_bytes_prev(
         let chunk_start = chunk_end.saturating_sub(chunk_size as u64);
         let to_read = (chunk_end - chunk_start) as usize;
         window.resize(to_read, 0);
-        let n = source.read_at(chunk_start, &mut window[..to_read])?;
+        let n = source.read_chunk(chunk_start, &mut window[..to_read])?;
         if n == 0 {
             break;
         }
@@ -1169,7 +1169,7 @@ fn search_bytes_all(
         }
 
         let to_read = (total_len - cursor).min(chunk_size as u64) as usize;
-        let n = source.read_at(cursor, &mut read_buf[..to_read])?;
+        let n = source.read_chunk(cursor, &mut read_buf[..to_read])?;
         if n == 0 {
             break;
         }
@@ -1237,7 +1237,7 @@ fn search_unicode_case_insensitive(
         }
 
         let to_read = (effective_end - cursor).min(chunk_size as u64) as usize;
-        let n = source.read_at(cursor, &mut read_buf[..to_read])?;
+        let n = source.read_chunk(cursor, &mut read_buf[..to_read])?;
         if n == 0 {
             break;
         }
@@ -1379,7 +1379,7 @@ fn search_masked_all(
         }
 
         let to_read = (total_len - cursor).min(chunk_size as u64) as usize;
-        let n = source.read_at(cursor, &mut read_buf[..to_read])?;
+        let n = source.read_chunk(cursor, &mut read_buf[..to_read])?;
         if n == 0 {
             break;
         }
@@ -1489,7 +1489,7 @@ fn search_masked_prev(
         let chunk_start = chunk_end.saturating_sub(chunk_size as u64);
         let to_read = (chunk_end - chunk_start) as usize;
         window.resize(to_read, 0);
-        let n = source.read_at(chunk_start, &mut window[..to_read])?;
+        let n = source.read_chunk(chunk_start, &mut window[..to_read])?;
         if n == 0 {
             break;
         }
@@ -1677,7 +1677,7 @@ fn search_utf16_case_insensitive(
         }
 
         let to_read = (total_len - cursor).min(chunk_size as u64) as usize;
-        let n = source.read_at(cursor, &mut read_buf[..to_read])?;
+        let n = source.read_chunk(cursor, &mut read_buf[..to_read])?;
         if n == 0 {
             break;
         }
@@ -1762,7 +1762,7 @@ fn search_utf16_case_insensitive_prev(
         let chunk_start = chunk_end.saturating_sub(chunk_size as u64);
         let to_read = (chunk_end - chunk_start) as usize;
         window.resize(to_read, 0);
-        let n = source.read_at(chunk_start, &mut window[..to_read])?;
+        let n = source.read_chunk(chunk_start, &mut window[..to_read])?;
         if n == 0 {
             break;
         }
@@ -2041,7 +2041,7 @@ pub fn extract_strings(
             return Err(CoreError::Cancelled);
         }
         let to_read = (total_len - cursor).min(SEARCH_CHUNK_BYTES as u64) as usize;
-        let n = source.read_at(cursor, &mut buf[..to_read])?;
+        let n = source.read_chunk(cursor, &mut buf[..to_read])?;
         if n == 0 {
             break;
         }

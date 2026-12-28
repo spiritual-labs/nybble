@@ -10,9 +10,9 @@ use nybble_core::{
     MAX_REGEX_MATCH_BYTES, MAX_TRANSFORM_BYTES, MatchRuns, Md5, PagedFile, PieceTable,
     SaveStrategy, SearchMatch, SearchQuery, Sha1, Sha512, SliceSource, StringEncoding,
     StringExtractOptions, TypedSearchKind, adler32_bytes, compute_custom_crc,
-    compute_minimap_profile, compute_selection_stats, concatenate_files, extract_strings,
-    for_each_match, format_bytes, format_bytes_at, format_hex_dump, format_hex_lower,
-    format_sha256_hex, md5_bytes, parse_hex_pattern, parse_hex_wildcard_pattern,
+    compute_minimap_profile, compute_selection_stats, concatenate_files, crc32_source,
+    extract_strings, for_each_match, format_bytes, format_bytes_at, format_hex_dump,
+    format_hex_lower, format_sha256_hex, md5_bytes, parse_hex_pattern, parse_hex_wildcard_pattern,
     parse_typed_search_bytes, search_all, search_all_matches, search_next, search_next_match,
     search_prev, search_prev_match, sha1_bytes, sha256_bytes, sha512_bytes, split_file_chunks,
     write_hex_dump, write_hex_dump_cancellable,
@@ -326,6 +326,127 @@ fn external_modification_detected_after_truncate() {
     f.sync_all().unwrap();
 
     assert!(doc.check_external_modification().unwrap());
+}
+
+/// Runs everything that hashes, searches or exports all bytes of `source`. Returns what each of
+/// them found, or why it failed, after its name.
+fn scan_in_every_way(source: &dyn ByteSource) -> Vec<(String, Result<String, String>)> {
+    fn show<T: std::fmt::Debug>(result: Result<T, CoreError>) -> Result<String, String> {
+        result
+            .map(|found| format!("{found:?}"))
+            .map_err(|e| e.to_string())
+    }
+    let len = source.len();
+    let no = &AtomicBool::new(false);
+    let mut dump = Vec::new();
+    let dumped = write_hex_dump(source, 0, len, HexDumpOptions::default(), &mut dump);
+    let strings = StringExtractOptions::default();
+    let mut results = vec![
+        (
+            "hashes".to_owned(),
+            show(compute_selection_stats(source, 0, len, no)),
+        ),
+        (
+            "custom CRC".to_owned(),
+            show(compute_custom_crc(source, 0, len, CrcParams::CRC32C, no)),
+        ),
+        ("CRC32".to_owned(), show(crc32_source(source, no))),
+        (
+            "strings".to_owned(),
+            show(extract_strings(source, strings, no, |_| {})),
+        ),
+        ("hex dump".to_owned(), show(dumped.map(|()| dump))),
+    ];
+    for query in [
+        SearchQuery::Bytes(b"ab".to_vec()),
+        SearchQuery::MaskedBytes(parse_hex_wildcard_pattern("61 ??").unwrap()),
+        SearchQuery::Utf8 {
+            text: "\u{e9}".to_owned(),
+            case_sensitive: false,
+        },
+        SearchQuery::Utf16 {
+            text: "ab".to_owned(),
+            endian: Endianness::Little,
+            case_sensitive: false,
+        },
+        SearchQuery::Regex {
+            pattern: "a[bc]".to_owned(),
+            case_sensitive: true,
+        },
+    ] {
+        let next = search_next_match(source, &query, 0, no, |_| {});
+        let prev = search_prev_match(source, &query, len, no, |_| {});
+        let all = search_all_matches(source, &query, 0, usize::MAX, no, |_| {});
+        let mut to_replace = Vec::new();
+        let each = for_each_match(
+            source,
+            &query,
+            no,
+            |_| {},
+            |hit| {
+                to_replace.push(hit);
+                true
+            },
+        );
+        results.extend([
+            (format!("next {query:?}"), show(next)),
+            (format!("previous {query:?}"), show(prev)),
+            (format!("all {query:?}"), show(all)),
+            (format!("each {query:?}"), show(each.map(|()| to_replace))),
+        ]);
+    }
+    results
+}
+
+#[test]
+fn files_cut_short_after_they_were_opened_are_not_hashed_searched_or_dumped() {
+    const LEN: usize = 100_000;
+    let dir = tempdir().unwrap();
+    for cut_to in [0, 50_000] {
+        let path = dir.path().join(format!("cut_to_{cut_to}.bin"));
+        std::fs::write(&path, vec![1; LEN]).unwrap();
+        let doc = Document::open(&path, true).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(cut_to as u64)
+            .unwrap();
+
+        let error = format!(
+            "backing file modified externally (expected {LEN} bytes, found {cut_to} bytes)"
+        );
+        for (scan, result) in scan_in_every_way(&doc) {
+            assert_eq!(result, Err(error.clone()), "{scan}");
+        }
+        // Bytes that are still there can be hashed.
+        let no = AtomicBool::new(false);
+        let left = compute_selection_stats(&doc, 0, cut_to as u64, &no).unwrap();
+        assert_eq!(left.sha256, sha256_bytes(&vec![1; cut_to]));
+    }
+}
+
+#[test]
+fn sources_with_fewer_bytes_than_their_length_are_scanned_up_to_their_end() {
+    /// Has too large a length, like the size that the system reports for files in `/sys`.
+    struct Overstated(&'static [u8]);
+
+    impl ByteSource for Overstated {
+        fn len(&self) -> u64 {
+            4096
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+            self.0.read_at(offset, buf)
+        }
+    }
+
+    for bytes in [&b""[..], b"abc \xC3\x89 a\0b\0 A\0B\0 ab \xC3\xA9 ac"] {
+        assert_eq!(
+            scan_in_every_way(&Overstated(bytes)),
+            scan_in_every_way(&SliceSource::from(bytes))
+        );
+    }
 }
 
 #[test]

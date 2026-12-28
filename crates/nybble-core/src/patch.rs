@@ -167,7 +167,7 @@ pub fn crc32_source(source: &dyn ByteSource, cancel: &AtomicBool) -> Result<u32,
             return Err(CoreError::Cancelled);
         }
         let want = (total - offset).min(STREAM_CHUNK_BYTES as u64) as usize;
-        let n = source.read_at(offset, &mut buf[..want])?;
+        let n = source.read_chunk(offset, &mut buf[..want])?;
         if n == 0 {
             break;
         }

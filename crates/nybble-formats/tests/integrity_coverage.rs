@@ -1,7 +1,11 @@
 //! The integrity scan covers whole files and reports what it leaves out, so that a file checked
 //! only in part is never taken for an intact one.
 
-use nybble_core::{ByteSource, CoreError, SliceSource, crc32_bytes};
+use std::sync::atomic::AtomicBool;
+
+use nybble_core::{
+    ByteSource, CoreError, CrcParams, SliceSource, adler32_bytes, compute_custom_crc, crc32_bytes,
+};
 use nybble_formats::{
     IntegrityReport, SchemaRegistry, SchemaSpec, compute_pe_checksum, scan_integrity,
 };
@@ -555,6 +559,66 @@ fields = [
         let bytes = vec![0; 400];
         let report = scan(&Failing { bytes, bad }, Some(&spec));
         assert_eq!(report, no_issues(1, unchecked));
+    }
+}
+
+#[test]
+fn checksums_of_a_file_cut_short_since_it_was_opened_are_not_compared() {
+    /// A file that was cut to its first `left` bytes since it was opened.
+    struct CutShort {
+        bytes: Vec<u8>,
+        left: usize,
+    }
+
+    impl ByteSource for CutShort {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+            self.bytes[..self.left].read_at(offset, buf)
+        }
+
+        fn verify_unmodified(&self) -> Result<(), CoreError> {
+            Err(CoreError::ExternalModification {
+                expected_len: self.len(),
+                actual_len: self.left as u64,
+            })
+        }
+    }
+
+    let cut = |bytes: Vec<u8>| CutShort { bytes, left: 700 };
+    let pe_file = |checksum| [pe(checksum), vec![7; 500]].concat();
+    let right = compute_pe_checksum(&SliceSource::from(pe_file(0)), 0xD8).unwrap();
+    let file = SliceSource::from(pe_file(right));
+    assert_eq!(scan(&file, None), no_issues(1, &[]));
+    assert_eq!(
+        scan(&cut(pe_file(right)), None),
+        no_issues(0, &["PE checksum (could not be read)"])
+    );
+
+    let data = vec![7; 1000];
+    let no = AtomicBool::new(false);
+    let crc32c = compute_custom_crc(&data, 0, 1000, CrcParams::CRC32C, &no).unwrap() as u32;
+    for (algo, sum) in [
+        ("crc32", crc32_bytes(&data)),
+        ("crc32c", crc32c),
+        ("adler32", adler32_bytes(&data)),
+    ] {
+        let spec = SchemaSpec::from_toml(&format!(
+            r#"
+name = "T"
+id = "t"
+fields = [
+  {{ name = "Sum", kind = "u32", verify = {{ algo = "{algo}", start = 4, len = 1000 }} }},
+]"#
+        ))
+        .unwrap();
+        let bytes = [&sum.to_le_bytes()[..], &data].concat();
+        let file = SliceSource::from(bytes.clone());
+        assert_eq!(scan(&file, Some(&spec)), no_issues(1, &[]), "{algo}");
+        let report = scan(&cut(bytes), Some(&spec));
+        assert_eq!(report, no_issues(0, &[LEFT_OUT]), "{algo}");
     }
 }
 

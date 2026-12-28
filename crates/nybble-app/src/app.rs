@@ -22240,6 +22240,39 @@ verify = { algo = "crc32", start = 0, len = 4 }
         assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
     }
 
+    #[test]
+    fn hex_dump_of_a_file_cut_short_meanwhile_keeps_the_previous_export() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, [7; 1000]).unwrap();
+        let doc = nybble_core::Document::open(&path, true).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(500)
+            .unwrap();
+
+        let out = dir.path().join("dump.txt");
+        std::fs::write(&out, "previous export").unwrap();
+        let exported = super::run_hex_dump_export_sync(
+            &doc.snapshot(),
+            0,
+            doc.len(),
+            nybble_core::HexDumpOptions::default(),
+            &out,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, _| {},
+        );
+        assert_eq!(
+            exported.unwrap_err(),
+            "backing file modified externally (expected 1000 bytes, found 500 bytes)"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous export");
+        // No partly written file stays behind either.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     /// Runs the test `test_name` (its full path) again in a child process whose umask is
     /// 027, so that new files get mode 0o640, unlike the 0o600 of a private temporary file,
     /// whatever the umask of whoever runs the tests. Returns `true` in the child, which
