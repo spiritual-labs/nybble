@@ -2355,6 +2355,14 @@ impl NybbleApp {
                 self.perform_save()
             }
             Message::ConfirmDiscardAndContinue => {
+                if self.save_in_progress()
+                    && !matches!(self.pending_confirm, Some(PendingAction::OpenDialog))
+                {
+                    // Going on would cancel this save, or drop the file to open.
+                    self.status_message =
+                        "Cancel the save or let it finish before discarding changes".to_owned();
+                    return Task::none();
+                }
                 let Some(action) = self.pending_confirm.take() else {
                     return Task::none();
                 };
@@ -19475,6 +19483,40 @@ color = "signature"
             assert_ne!(app.tab_header_info(app.active_tab_index()), tab);
             assert!(app.pending_confirm.is_none() && app.after_save_action.is_none());
         }
+    }
+
+    #[test]
+    fn discard_does_not_cancel_a_save_started_while_the_question_was_open() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        app.doc.overwrite(0, b"y").unwrap();
+        let _ = app.update(Message::RequestCloseTab(0));
+        let _ = app.update(Message::Save);
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert_eq!(
+            app.status_message,
+            "Cancel the save or let it finish before discarding changes"
+        );
+        assert_eq!((app.save_in_progress(), app.tab_count()), (true, 2));
+
+        // Showing the dialog of Open... does not end the save.
+        let question = app
+            .pending_confirm
+            .replace(super::PendingAction::OpenDialog);
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert!(app.save_in_progress() && app.pending_confirm.is_none());
+        app.pending_confirm = question;
+
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"y").unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation: app.op_gen,
+            path,
+            saved_epoch: app.doc.edit_epoch(),
+            result: Ok(()),
+        });
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert_eq!(app.tab_count(), 1);
     }
 
     #[test]
