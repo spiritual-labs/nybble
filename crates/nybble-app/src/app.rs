@@ -617,7 +617,8 @@ pub enum Message {
     PrevTab,
     RequestCloseTab(usize),
     RequestSaveAs,
-    /// The [`NybbleApp::doc_id`] when the dialog was opened, and the file that was picked.
+    /// The [`NybbleApp::doc_id`] when the dialog was opened, and the file that was picked. The
+    /// other dialogs that write or change a document answer in the same way.
     SaveAsDialogPicked(u64, Option<PathBuf>),
     ConfirmSaveAndContinue,
     ConfirmDiscardAndContinue,
@@ -666,7 +667,7 @@ pub enum Message {
     DiffRightScrolled(f32),
     DiffRightHovered(Option<Point>),
     RequestExportPatch(PatchFormat),
-    ExportPatchPicked(PatchFormat, Option<PathBuf>),
+    ExportPatchPicked(u64, PatchFormat, Option<PathBuf>),
     PatchExportCompleted {
         generation: u64,
         path: PathBuf,
@@ -675,7 +676,7 @@ pub enum Message {
         result: Result<(), String>,
     },
     RequestImportPatch,
-    ImportPatchPicked(Option<PathBuf>),
+    ImportPatchPicked(u64, Option<PathBuf>),
     OpenRecentFile(PathBuf),
     ReloadSchemas,
     ReplaceInputChanged(String),
@@ -767,17 +768,17 @@ pub enum Message {
         buckets: Result<Vec<MinimapBucket>, String>,
     },
     RequestSaveSelection,
-    SaveSelectionPicked(Option<PathBuf>),
+    SaveSelectionPicked(u64, Option<PathBuf>),
     SaveSelectionCompleted {
         generation: u64,
         path: PathBuf,
         result: Result<u64, String>,
     },
     RequestInsertFile,
-    InsertFilePicked(Option<PathBuf>),
+    InsertFilePicked(u64, Option<PathBuf>),
     SplitChunkSizeChanged(String),
     RequestSplitFile,
-    SplitOutDirPicked(Option<PathBuf>),
+    SplitOutDirPicked(u64, Option<PathBuf>),
     SplitCompleted {
         generation: u64,
         result: Result<Vec<PathBuf>, String>,
@@ -862,9 +863,9 @@ pub enum Message {
     DismissWatchDelta,
     CopyLayoutExport(LayoutExportFormat),
     RequestExportLayout(LayoutExportFormat),
-    ExportLayoutPicked(LayoutExportFormat, Option<PathBuf>),
+    ExportLayoutPicked(u64, LayoutExportFormat, Option<PathBuf>),
     RequestExportHexDump,
-    ExportHexDumpPicked(Option<PathBuf>),
+    ExportHexDumpPicked(u64, Option<PathBuf>),
     HexDumpExportCompleted {
         generation: u64,
         path: PathBuf,
@@ -2748,9 +2749,14 @@ impl NybbleApp {
                 }
                 Task::none()
             }
-            Message::RequestExportPatch(format) => pick_export_patch_task(format),
-            Message::ExportPatchPicked(format, Some(path)) => self.start_patch_export(format, path),
-            Message::ExportPatchPicked(_, None) => Task::none(),
+            Message::RequestExportPatch(format) => pick_export_patch_task(self.doc_id, format),
+            Message::ExportPatchPicked(doc_id, format, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Patch export") {
+                    return Task::none();
+                }
+                self.start_patch_export(format, path)
+            }
+            Message::ExportPatchPicked(_, _, None) => Task::none(),
             Message::PatchExportCompleted {
                 generation,
                 path,
@@ -2789,10 +2795,15 @@ impl NybbleApp {
                     self.status_message = "Read-only mode: cannot apply patch".to_owned();
                     return Task::none();
                 }
-                pick_import_patch_task()
+                pick_import_patch_task(self.doc_id)
             }
-            Message::ImportPatchPicked(Some(path)) => self.apply_patch_file(&path),
-            Message::ImportPatchPicked(None) => Task::none(),
+            Message::ImportPatchPicked(doc_id, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Apply patch") {
+                    return Task::none();
+                }
+                self.apply_patch_file(&path)
+            }
+            Message::ImportPatchPicked(_, None) => Task::none(),
             Message::OpenRecentFile(path) => {
                 self.active_bar = ActiveBar::None;
                 self.recompute_grid_layout();
@@ -3428,6 +3439,7 @@ impl NybbleApp {
                 };
                 let (s, e) = if a <= b { (a, b) } else { (b, a) };
                 let suggested = format!("slice_0x{s:X}_0x{e:X}.bin");
+                let doc_id = self.doc_id;
                 Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()
@@ -3436,10 +3448,13 @@ impl NybbleApp {
                             .await
                             .map(|f| f.path().to_path_buf())
                     },
-                    Message::SaveSelectionPicked,
+                    move |path| Message::SaveSelectionPicked(doc_id, path),
                 )
             }
-            Message::SaveSelectionPicked(Some(path)) => {
+            Message::SaveSelectionPicked(doc_id, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Save selection") {
+                    return Task::none();
+                }
                 let Some((a, b)) = self.selection else {
                     self.status_message = "No active selection to save".to_owned();
                     return Task::none();
@@ -3494,7 +3509,7 @@ impl NybbleApp {
                     }
                 }))
             }
-            Message::SaveSelectionPicked(None) => Task::none(),
+            Message::SaveSelectionPicked(_, None) => Task::none(),
             Message::SaveSelectionCompleted {
                 generation,
                 path,
@@ -3521,6 +3536,7 @@ impl NybbleApp {
                     self.status_message = "Read-only mode: file insert disabled".to_owned();
                     return Task::none();
                 }
+                let doc_id = self.doc_id;
                 Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -3528,10 +3544,13 @@ impl NybbleApp {
                             .await
                             .map(|f| f.path().to_path_buf())
                     },
-                    Message::InsertFilePicked,
+                    move |path| Message::InsertFilePicked(doc_id, path),
                 )
             }
-            Message::InsertFilePicked(Some(path)) => {
+            Message::InsertFilePicked(doc_id, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Insert file") {
+                    return Task::none();
+                }
                 if self.doc.read_only() {
                     self.status_message = "Read-only mode: file insert disabled".to_owned();
                     return Task::none();
@@ -3562,7 +3581,7 @@ impl NybbleApp {
                     }
                 }
             }
-            Message::InsertFilePicked(None) => Task::none(),
+            Message::InsertFilePicked(_, None) => Task::none(),
             Message::SplitChunkSizeChanged(val) => {
                 self.split_chunk_input = val;
                 Task::none()
@@ -3580,6 +3599,7 @@ impl NybbleApp {
                         return Task::none();
                     }
                 }
+                let doc_id = self.doc_id;
                 Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -3587,10 +3607,13 @@ impl NybbleApp {
                             .await
                             .map(|f| f.path().to_path_buf())
                     },
-                    Message::SplitOutDirPicked,
+                    move |path| Message::SplitOutDirPicked(doc_id, path),
                 )
             }
-            Message::SplitOutDirPicked(Some(out_dir)) => {
+            Message::SplitOutDirPicked(doc_id, Some(out_dir)) => {
+                if self.refuse_for_another_document(doc_id, "Split") {
+                    return Task::none();
+                }
                 let chunk_size = match parse_u64_arg(&self.split_chunk_input) {
                     Ok(sz) if sz > 0 => sz,
                     Ok(_) => {
@@ -3661,7 +3684,7 @@ impl NybbleApp {
                     }
                 }))
             }
-            Message::SplitOutDirPicked(None) => Task::none(),
+            Message::SplitOutDirPicked(_, None) => Task::none(),
             Message::SplitCompleted { generation, result } => {
                 if generation != self.op_gen {
                     return Task::none();
@@ -4572,13 +4595,16 @@ impl NybbleApp {
                 }
             },
             Message::RequestExportLayout(fmt) => match self.build_active_layout_export(fmt) {
-                Ok(_) => pick_export_layout_task(fmt),
+                Ok(_) => pick_export_layout_task(self.doc_id, fmt),
                 Err(err) => {
                     self.status_message = err;
                     Task::none()
                 }
             },
-            Message::ExportLayoutPicked(fmt, Some(path)) => {
+            Message::ExportLayoutPicked(doc_id, fmt, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Export") {
+                    return Task::none();
+                }
                 match self.build_active_layout_export(fmt) {
                     Ok(rendered) => match write_bytes_atomic(&path, rendered.as_bytes()) {
                         Ok(()) => {
@@ -4595,7 +4621,7 @@ impl NybbleApp {
                 }
                 Task::none()
             }
-            Message::ExportLayoutPicked(_, None) => Task::none(),
+            Message::ExportLayoutPicked(_, _, None) => Task::none(),
             Message::OpenSchemaManager => {
                 self.open_menu = None;
                 self.context_menu = None;
@@ -4630,10 +4656,15 @@ impl NybbleApp {
                     self.status_message = "Document is empty; nothing to export".to_owned();
                     return Task::none();
                 }
-                pick_export_hex_dump_task()
+                pick_export_hex_dump_task(self.doc_id)
             }
-            Message::ExportHexDumpPicked(Some(dest)) => self.export_hex_dump_to_file(&dest),
-            Message::ExportHexDumpPicked(None) => Task::none(),
+            Message::ExportHexDumpPicked(doc_id, Some(dest)) => {
+                if self.refuse_for_another_document(doc_id, "Export Hex Dump") {
+                    return Task::none();
+                }
+                self.export_hex_dump_to_file(&dest)
+            }
+            Message::ExportHexDumpPicked(_, None) => Task::none(),
             Message::HexDumpExportCompleted {
                 generation,
                 path,
@@ -15902,7 +15933,7 @@ fn pick_import_ksy_task() -> Task<Message> {
     )
 }
 
-fn pick_export_hex_dump_task() -> Task<Message> {
+fn pick_export_hex_dump_task(doc_id: u64) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -15913,7 +15944,7 @@ fn pick_export_hex_dump_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::ExportHexDumpPicked,
+        move |path| Message::ExportHexDumpPicked(doc_id, path),
     )
 }
 
@@ -16602,7 +16633,7 @@ fn pick_diff_file_task() -> Task<Message> {
     )
 }
 
-fn pick_export_layout_task(format: LayoutExportFormat) -> Task<Message> {
+fn pick_export_layout_task(doc_id: u64, format: LayoutExportFormat) -> Task<Message> {
     Task::perform(
         async move {
             let ext = format.default_extension();
@@ -16613,11 +16644,11 @@ fn pick_export_layout_task(format: LayoutExportFormat) -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |p| Message::ExportLayoutPicked(format, p),
+        move |p| Message::ExportLayoutPicked(doc_id, format, p),
     )
 }
 
-fn pick_export_patch_task(format: PatchFormat) -> Task<Message> {
+fn pick_export_patch_task(doc_id: u64, format: PatchFormat) -> Task<Message> {
     Task::perform(
         async move {
             let ext = format.extension();
@@ -16628,11 +16659,11 @@ fn pick_export_patch_task(format: PatchFormat) -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |p| Message::ExportPatchPicked(format, p),
+        move |p| Message::ExportPatchPicked(doc_id, format, p),
     )
 }
 
-fn pick_import_patch_task() -> Task<Message> {
+fn pick_import_patch_task(doc_id: u64) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16644,7 +16675,7 @@ fn pick_import_patch_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::ImportPatchPicked,
+        move |path| Message::ImportPatchPicked(doc_id, path),
     )
 }
 
@@ -17387,7 +17418,7 @@ color = "signature"
                 app.doc.read_vec(0, app.doc.len() as usize).unwrap(),
                 original
             );
-            let _ = app.update(Message::ImportPatchPicked(Some(patch_file)));
+            let _ = app.update(Message::ImportPatchPicked(app.doc_id, Some(patch_file)));
             assert_eq!(
                 app.doc.read_vec(0, app.doc.len() as usize).unwrap(),
                 expected
@@ -17992,9 +18023,10 @@ color = "signature"
             Message::StartReplaceAll,
             Message::StartExtractStrings,
             Message::ComputeCustomCrc,
-            Message::SaveSelectionPicked(Some(dir.path().join("selection.bin"))),
-            Message::ExportHexDumpPicked(Some(dir.path().join("dump.txt"))),
+            Message::SaveSelectionPicked(app.doc_id, Some(dir.path().join("selection.bin"))),
+            Message::ExportHexDumpPicked(app.doc_id, Some(dir.path().join("dump.txt"))),
             Message::ExportPatchPicked(
+                app.doc_id,
                 nybble_core::PatchFormat::Ips,
                 Some(dir.path().join("edits.ips")),
             ),
@@ -18642,7 +18674,7 @@ color = "signature"
         app.selection = Some((0, 3));
         for operation in [
             Message::StartFindAll,
-            Message::SaveSelectionPicked(Some(dir.path().join("selection.bin"))),
+            Message::SaveSelectionPicked(app.doc_id, Some(dir.path().join("selection.bin"))),
         ] {
             app.status_message.clear();
             let _ = app.update(operation);
@@ -19075,7 +19107,7 @@ color = "signature"
         let dir = tempdir().unwrap();
         let patch = dir.path().join("long_span.hexpatch");
         std::fs::write(&patch, format!("@@ -{} +0,1 @@\n", "A".repeat(1_000_000))).unwrap();
-        let _ = app.update(Message::ImportPatchPicked(Some(patch)));
+        let _ = app.update(Message::ImportPatchPicked(app.doc_id, Some(patch)));
         check(
             &app.status_message,
             "Apply Unified Hex patch failed: ",
@@ -19566,6 +19598,61 @@ color = "signature"
         assert_eq!(app.doc.len(), 6);
         let _ = app.update(Message::SaveAsDialogPicked(opened_for, Some(copy)));
         assert!(app.save_in_progress());
+    }
+
+    #[test]
+    fn other_file_dialogs_act_only_on_the_document_they_were_opened_for() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let opened_for = app.doc_id;
+        let _ = app.update(Message::SwitchTab(1));
+        app.selection = Some((0, 0));
+        let picked = Some(dir.path().join("picked"));
+        for (action, answer) in [
+            (
+                "Save selection",
+                Message::SaveSelectionPicked(opened_for, picked.clone()),
+            ),
+            (
+                "Split",
+                Message::SplitOutDirPicked(opened_for, picked.clone()),
+            ),
+            (
+                "Insert file",
+                Message::InsertFilePicked(opened_for, picked.clone()),
+            ),
+            (
+                "Apply patch",
+                Message::ImportPatchPicked(opened_for, picked.clone()),
+            ),
+            (
+                "Patch export",
+                Message::ExportPatchPicked(
+                    opened_for,
+                    nybble_core::PatchFormat::Bps,
+                    picked.clone(),
+                ),
+            ),
+            (
+                "Export",
+                Message::ExportLayoutPicked(
+                    opened_for,
+                    nybble_formats::LayoutExportFormat::Csv,
+                    picked.clone(),
+                ),
+            ),
+            (
+                "Export Hex Dump",
+                Message::ExportHexDumpPicked(opened_for, picked.clone()),
+            ),
+        ] {
+            let _ = app.update(answer);
+            assert_eq!(
+                app.status_message,
+                format!("{action} cancelled: another document is active now")
+            );
+            assert!(app.active_progress.is_none());
+        }
     }
 
     #[test]
@@ -20088,7 +20175,10 @@ color = "signature"
             ..LaunchConfig::default()
         });
         let ro_orig_len = ro_app.doc.len();
-        let _ = ro_app.update(Message::InsertFilePicked(Some(payload_path.clone())));
+        let _ = ro_app.update(Message::InsertFilePicked(
+            ro_app.doc_id,
+            Some(payload_path.clone()),
+        ));
         assert_eq!(ro_app.doc.len(), ro_orig_len);
         assert!(ro_app.status_message.contains("Read-only mode"));
 
@@ -20097,7 +20187,7 @@ color = "signature"
         let orig_bytes = app.doc.read_vec(0, app.doc.len() as usize).unwrap();
         let _ = app.update(Message::GoToInputChanged("4".to_owned()));
         let _ = app.update(Message::SubmitGoTo);
-        let _ = app.update(Message::InsertFilePicked(Some(payload_path)));
+        let _ = app.update(Message::InsertFilePicked(app.doc_id, Some(payload_path)));
 
         assert_eq!(app.doc.len(), (orig_bytes.len() + 6) as u64);
         assert_eq!(app.doc.read_vec(4, 6).unwrap(), b"INSERT");
@@ -21755,6 +21845,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
 
         let rs_out = dir.path().join("demo.rs");
         let _ = app.update(Message::ExportLayoutPicked(
+            app.doc_id,
             LayoutExportFormat::RustStruct,
             Some(rs_out.clone()),
         ));
@@ -21764,6 +21855,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
 
         let csv_out = dir.path().join("demo.csv");
         let _ = app.update(Message::ExportLayoutPicked(
+            app.doc_id,
             LayoutExportFormat::Csv,
             Some(csv_out.clone()),
         ));
@@ -21780,6 +21872,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let _ = app.update(Message::SchemaDialogPicked(Some(schema_path)));
         let h_out = dir.path().join("hdr.h");
         let _ = app.update(Message::ExportLayoutPicked(
+            app.doc_id,
             LayoutExportFormat::CStruct,
             Some(h_out.clone()),
         ));
@@ -21803,6 +21896,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let previous_ino = previous.metadata().unwrap().ino();
 
         let _ = app.update(Message::ExportLayoutPicked(
+            app.doc_id,
             LayoutExportFormat::RustStruct,
             Some(out.clone()),
         ));
@@ -22232,7 +22326,7 @@ kind = "u32"
             })
         };
 
-        let _ = app.update(Message::ImportPatchPicked(Some(fifo)));
+        let _ = app.update(Message::ImportPatchPicked(app.doc_id, Some(fifo)));
         assert_eq!(
             app.status_message,
             format!("Patch read failed: patch input exceeds {limit} byte limit")
