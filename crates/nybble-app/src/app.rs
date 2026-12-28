@@ -1160,6 +1160,40 @@ pub struct DiffSession {
     diff_cancel: Option<Arc<AtomicBool>>,
 }
 
+impl DiffSession {
+    /// Whether the result is still to come. If there is none and this is `false`, the comparison
+    /// was cancelled or failed.
+    fn is_running(&self) -> bool {
+        self.diff_cancel.is_some()
+    }
+
+    /// What the diff toolbar says about the comparison.
+    fn summary(&self) -> String {
+        match &self.result {
+            None if self.is_running() => "Comparing...".to_owned(),
+            None => "Not compared".to_owned(),
+            Some(res) if res.is_identical() => {
+                format!("Diff ({}): Identical", res.mode_used.label())
+            }
+            Some(res) => format!(
+                "Diff ({}): {} hunk(s), {} B",
+                res.mode_used.label(),
+                res.hunks.len(),
+                res.differing_bytes
+            ),
+        }
+    }
+
+    /// What to say instead of showing or using the hunks while there is no result.
+    fn no_result_message(&self) -> String {
+        if self.is_running() {
+            "Diff still computing".to_owned()
+        } else {
+            "Not compared: the diff was cancelled or failed".to_owned()
+        }
+    }
+}
+
 pub struct NybbleApp {
     doc: Document,
     /// Tells this document from all others that are or were open, for a file dialog that is
@@ -8609,18 +8643,6 @@ impl NybbleApp {
     fn view_diff_bar(&self) -> Option<Element<'_, Message>> {
         let mode = self.theme_mode;
         let diff = self.diff.as_ref()?;
-        let summary = match &diff.result {
-            None => "Comparing...".to_owned(),
-            Some(res) if res.is_identical() => {
-                format!("Diff ({}): Identical", res.mode_used.label())
-            }
-            Some(res) => format!(
-                "Diff ({}): {} hunk(s), {} B",
-                res.mode_used.label(),
-                res.hunks.len(),
-                res.differing_bytes
-            ),
-        };
         let hunk_counter = match (&diff.result, diff.active_hunk) {
             (Some(res), Some(idx)) if !res.hunks.is_empty() => {
                 format!("{}/{}", idx + 1, res.hunks.len())
@@ -8655,7 +8677,7 @@ impl NybbleApp {
         Some(
             container(
                 row![
-                    text(summary).size(12),
+                    text(diff.summary()).size(12),
                     button(text(format!("Mode: {}", diff.mode.label())).size(12))
                         .style(move |_, s| theme::pill_button(mode, false, s))
                         .on_press(Message::CycleDiffMode),
@@ -12515,7 +12537,7 @@ impl NybbleApp {
             return Task::none();
         };
         let Some(result) = &diff.result else {
-            self.status_message = "Diff still computing".to_owned();
+            self.status_message = diff.no_result_message();
             return Task::none();
         };
         if result.hunks.is_empty() {
@@ -12555,7 +12577,7 @@ impl NybbleApp {
             return Task::none();
         };
         let Some(result) = &diff.result else {
-            self.status_message = "Diff still computing".to_owned();
+            self.status_message = diff.no_result_message();
             return Task::none();
         };
         if target_idx >= result.hunks.len() {
@@ -12644,7 +12666,7 @@ impl NybbleApp {
                 return Task::none();
             }
             let Some(res) = &diff.result else {
-                self.status_message = "Diff still computing".to_owned();
+                self.status_message = diff.no_result_message();
                 return Task::none();
             };
             let Some(&hunk) = res.hunks.get(idx) else {
@@ -15433,8 +15455,10 @@ impl NybbleApp {
                 }
                 scrollable(rows).height(Length::Fill).into()
             }
-        } else {
+        } else if diff.is_running() {
             text("Computing diff hunks...").size(12).into()
+        } else {
+            text(diff.no_result_message()).size(12).into()
         };
 
         Some(
@@ -18033,6 +18057,36 @@ color = "signature"
             result: cancelled(),
         });
         assert_eq!(app.status_message, status);
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_comparison_is_not_shown_as_running() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::DiffWithTab(1));
+        for cancelled in [true, false] {
+            let diff = app.diff.as_ref().unwrap();
+            assert_eq!(diff.summary(), "Comparing...");
+            let stop = if cancelled {
+                Message::CancelActiveOp
+            } else {
+                Message::DiffCompleted {
+                    generation: diff.diff_gen,
+                    result: Err("structural diff exceeds 4194304 byte limit".to_owned()),
+                }
+            };
+            let _ = app.update(Message::DiffNextHunk);
+            assert_eq!(app.status_message, "Diff still computing");
+
+            let _ = app.update(stop);
+            assert_eq!(app.diff.as_ref().unwrap().summary(), "Not compared");
+            let _ = app.update(Message::DiffNextHunk);
+            let shown = "Not compared: the diff was cancelled or failed";
+            assert_eq!(app.status_message, shown);
+
+            // Another mode starts it again.
+            let _ = app.update(Message::CycleDiffMode);
+        }
     }
 
     #[test]
