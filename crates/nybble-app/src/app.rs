@@ -490,8 +490,10 @@ pub enum PendingAction {
     CloseTab,
     OpenPath(PathBuf),
     OpenDialog,
-    OpenWorkspaceDialog,
-    OpenWorkspacePath(PathBuf),
+    /// With the [`Document::edit_epoch`] of all edits that the user agreed to discard. No tab is
+    /// closed until a workspace is opened.
+    OpenWorkspaceDialog(Vec<u64>),
+    OpenWorkspacePath(PathBuf, Vec<u64>),
     RevertToSaved,
 }
 
@@ -819,7 +821,9 @@ pub enum Message {
     RequestSaveWorkspace,
     SaveWorkspacePicked(Option<PathBuf>),
     RequestOpenWorkspace,
-    OpenWorkspacePicked(Option<PathBuf>),
+    /// The edits to discard, as in [`PendingAction::OpenWorkspaceDialog`], and the file that was
+    /// picked.
+    OpenWorkspacePicked(Vec<u64>, Option<PathBuf>),
     ToggleHistogramScale,
     HistogramHovered(Option<u8>),
     ComputeFileStats,
@@ -4121,55 +4125,18 @@ impl NybbleApp {
             }
             Message::SaveWorkspacePicked(None) => Task::none(),
             Message::RequestOpenWorkspace => {
-                if self.save_in_progress() {
-                    self.status_message =
-                        "Wait for active save to finish before opening workspace".to_owned();
-                    return Task::none();
-                }
                 self.open_menu = None;
-                if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                    let switch_task = if dirty_idx != self.active_tab_index() {
-                        self.switch_to_tab(dirty_idx)
-                    } else {
-                        Task::none()
-                    };
-                    self.pending_confirm = Some(PendingAction::OpenWorkspaceDialog);
-                    self.recompute_grid_layout();
-                    self.status_message = "Save changes before opening workspace?".to_owned();
-                    return switch_task;
-                }
-                pick_open_workspace_task()
+                self.open_workspace_dialog(Vec::new())
             }
-            Message::OpenWorkspacePicked(Some(path)) => {
+            Message::OpenWorkspacePicked(discarded, Some(path)) => {
                 // Fail before asking to save changes for a workspace that cannot be loaded anyway.
                 if let Err(err) = ensure_workspace_file(&path) {
                     self.status_message = err;
                     return Task::none();
                 }
-                if self.save_in_progress() {
-                    self.status_message =
-                        "Wait for active save to finish before opening workspace".to_owned();
-                    return Task::none();
-                }
-                if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                    if let Err(err) = self.check_workspace_loadable(&path) {
-                        self.status_message = err;
-                        return Task::none();
-                    }
-                    let switch_task = if dirty_idx != self.active_tab_index() {
-                        self.switch_to_tab(dirty_idx)
-                    } else {
-                        Task::none()
-                    };
-                    self.pending_confirm = Some(PendingAction::OpenWorkspacePath(path));
-                    self.recompute_grid_layout();
-                    self.status_message = "Save changes before opening workspace?".to_owned();
-                    return switch_task;
-                }
-                let (_, ws_task) = self.load_workspace_now(&path);
-                ws_task
+                self.open_workspace_path(path, discarded)
             }
-            Message::OpenWorkspacePicked(None) => Task::none(),
+            Message::OpenWorkspacePicked(_, None) => Task::none(),
             Message::ToggleHistogramScale => {
                 self.histogram_log_scale = !self.histogram_log_scale;
                 self.status_message = if self.histogram_log_scale {
@@ -8466,8 +8433,8 @@ impl NybbleApp {
                 true,
                 "Discard",
             ),
-            Some(PendingAction::OpenWorkspaceDialog)
-            | Some(PendingAction::OpenWorkspacePath(_)) => (
+            Some(PendingAction::OpenWorkspaceDialog(_))
+            | Some(PendingAction::OpenWorkspacePath(..)) => (
                 "Document has unsaved modifications. Save before opening workspace?",
                 true,
                 "Discard",
@@ -11974,7 +11941,7 @@ impl NybbleApp {
     /// Closes the window `id`, or first asks whether to save the changes of the first tab
     /// that has unsaved changes, switching to it.
     fn close_window_or_ask_to_save(&mut self, id: window::Id) -> Task<Message> {
-        if let Some(dirty_idx) = self.first_dirty_tab_index() {
+        if let Some(dirty_idx) = self.first_dirty_tab_index(&[]) {
             let switch_task = if dirty_idx != self.active_tab_index() {
                 self.switch_to_tab(dirty_idx)
             } else {
@@ -12011,77 +11978,57 @@ impl NybbleApp {
             PendingAction::OpenDialog => {
                 pick_open_file_task(discarded.then(|| self.doc.edit_epoch()))
             }
-            PendingAction::OpenWorkspaceDialog => {
-                if discarded {
-                    if self.doc.is_dirty() && self.tab_count() > 1 {
-                        let active = self.active_tab_index();
-                        let _ = self.close_tab_now(active);
-                        if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                            let switch_task = if dirty_idx != self.active_tab_index() {
-                                self.switch_to_tab(dirty_idx)
-                            } else {
-                                Task::none()
-                            };
-                            self.pending_confirm = Some(PendingAction::OpenWorkspaceDialog);
-                            self.recompute_grid_layout();
-                            self.status_message =
-                                "Save changes before opening workspace?".to_owned();
-                            return switch_task;
-                        }
-                    }
-                } else if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                    let switch_task = if dirty_idx != self.active_tab_index() {
-                        self.switch_to_tab(dirty_idx)
-                    } else {
-                        Task::none()
-                    };
-                    self.pending_confirm = Some(PendingAction::OpenWorkspaceDialog);
-                    self.recompute_grid_layout();
-                    self.status_message = "Save changes before opening workspace?".to_owned();
-                    return switch_task;
-                }
-                pick_open_workspace_task()
+            PendingAction::OpenWorkspaceDialog(mut edits) => {
+                edits.extend(discarded.then(|| self.doc.edit_epoch()));
+                self.open_workspace_dialog(edits)
             }
-            PendingAction::OpenWorkspacePath(path) => {
-                // Checked again before any tab is closed: the file may have changed while the user
-                // answered the prompt.
-                if let Err(err) = self.check_workspace_loadable(&path) {
-                    self.status_message = err;
-                    return Task::none();
-                }
-                if discarded {
-                    if self.doc.is_dirty() && self.tab_count() > 1 {
-                        let active = self.active_tab_index();
-                        let _ = self.close_tab_now(active);
-                        if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                            let switch_task = if dirty_idx != self.active_tab_index() {
-                                self.switch_to_tab(dirty_idx)
-                            } else {
-                                Task::none()
-                            };
-                            self.pending_confirm = Some(PendingAction::OpenWorkspacePath(path));
-                            self.recompute_grid_layout();
-                            self.status_message =
-                                "Save changes before opening workspace?".to_owned();
-                            return switch_task;
-                        }
-                    }
-                } else if let Some(dirty_idx) = self.first_dirty_tab_index() {
-                    let switch_task = if dirty_idx != self.active_tab_index() {
-                        self.switch_to_tab(dirty_idx)
-                    } else {
-                        Task::none()
-                    };
-                    self.pending_confirm = Some(PendingAction::OpenWorkspacePath(path));
-                    self.recompute_grid_layout();
-                    self.status_message = "Save changes before opening workspace?".to_owned();
-                    return switch_task;
-                }
-                let (_, ws_task) = self.load_workspace_now(&path);
-                ws_task
+            PendingAction::OpenWorkspacePath(path, mut edits) => {
+                edits.extend(discarded.then(|| self.doc.edit_epoch()));
+                self.open_workspace_path(path, edits)
             }
             PendingAction::RevertToSaved => self.perform_revert_to_saved(),
         }
+    }
+
+    /// Opens the dialog for a workspace, or first asks about edits that are not in `discarded`.
+    fn open_workspace_dialog(&mut self, discarded: Vec<u64>) -> Task<Message> {
+        if self.refuse_while_saving_or_replacing("opening workspace") {
+            return Task::none();
+        }
+        match self.first_dirty_tab_index(&discarded) {
+            Some(tab) => self
+                .ask_before_opening_workspace(tab, PendingAction::OpenWorkspaceDialog(discarded)),
+            None => pick_open_workspace_task(discarded),
+        }
+    }
+
+    /// Opens the workspace `path`, or first asks about edits that are not in `discarded`.
+    fn open_workspace_path(&mut self, path: PathBuf, discarded: Vec<u64>) -> Task<Message> {
+        if self.refuse_while_saving_or_replacing("opening workspace") {
+            return Task::none();
+        }
+        let Some(tab) = self.first_dirty_tab_index(&discarded) else {
+            let (_, ws_task) = self.load_workspace_now(&path);
+            return ws_task;
+        };
+        if let Err(err) = self.check_workspace_loadable(&path) {
+            self.status_message = err;
+            return Task::none();
+        }
+        self.ask_before_opening_workspace(tab, PendingAction::OpenWorkspacePath(path, discarded))
+    }
+
+    /// Asks whether to save the changes of the tab at `index`, switching to it, before `action`.
+    fn ask_before_opening_workspace(
+        &mut self,
+        index: usize,
+        action: PendingAction,
+    ) -> Task<Message> {
+        let switch_task = self.switch_to_tab(index);
+        self.pending_confirm = Some(action);
+        self.recompute_grid_layout();
+        self.status_message = "Save changes before opening workspace?".to_owned();
+        switch_task
     }
 
     fn perform_undo(&mut self) -> Task<Message> {
@@ -13730,18 +13677,21 @@ impl NybbleApp {
         Task::batch([edit_task, delta_task])
     }
 
-    fn first_dirty_tab_index(&self) -> Option<usize> {
-        if self.doc.is_dirty() {
+    /// The tab to ask about before unsaved changes are lost, the active one before the others.
+    /// Edits whose [`Document::edit_epoch`] is in `discarded` do not count.
+    fn first_dirty_tab_index(&self, discarded: &[u64]) -> Option<usize> {
+        let is_dirty = |doc: &Document| doc.is_dirty() && !discarded.contains(&doc.edit_epoch());
+        if is_dirty(&self.doc) {
             return Some(self.active_tab_index());
         }
         for (i, tab) in self.tabs_before.iter().enumerate() {
-            if tab.doc.is_dirty() {
+            if is_dirty(&tab.doc) {
                 return Some(i);
             }
         }
         let base = self.tabs_before.len() + 1;
         for (j, tab) in self.tabs_after.iter().enumerate() {
-            if tab.doc.is_dirty() {
+            if is_dirty(&tab.doc) {
                 return Some(base + j);
             }
         }
@@ -14522,8 +14472,7 @@ impl NybbleApp {
     }
 
     /// Fails, with the status message to show, for a workspace that [`Self::load_workspace_now`]
-    /// would refuse (see [`Self::read_workspace`]). Checked before asking to save changes, and
-    /// again before any tab is closed, so that a workspace that cannot be loaded costs no edits.
+    /// would refuse (see [`Self::read_workspace`]). Checked before asking to save changes.
     fn check_workspace_loadable(&self, path: &Path) -> Result<(), String> {
         self.read_workspace(path).map(drop)
     }
@@ -16608,7 +16557,7 @@ fn format_watch_delta_status(delta: &WatchDeltaSummary) -> String {
     format!("Auto-reloaded {}", format_watch_delta_brief(delta))
 }
 
-fn pick_open_workspace_task() -> Task<Message> {
+fn pick_open_workspace_task(discarded: Vec<u64>) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16617,7 +16566,7 @@ fn pick_open_workspace_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::OpenWorkspacePicked,
+        move |path| Message::OpenWorkspacePicked(discarded, path),
     )
 }
 
@@ -17848,7 +17797,7 @@ color = "signature"
         ));
         let _ = app.update(Message::ConfirmDiscardAndContinue);
         assert!(app.pending_confirm.is_none(), "{}", app.status_message);
-        assert_eq!(app.first_dirty_tab_index(), None);
+        assert_eq!(app.first_dirty_tab_index(&[]), None);
 
         // Alpha's file keeps the save that landed, beta's is untouched.
         let mut saved = vec![0u8; 65];
@@ -18642,6 +18591,8 @@ color = "signature"
             bytes_per_row: Some(16),
             ..LaunchConfig::default()
         });
+        let workspace = dir.path().join("w.nybble-workspace.toml");
+        app.build_workspace_file().save_to_path(&workspace).unwrap();
         app.doc.set_in_place_threshold_for_tests(0);
         app.doc.overwrite(12, b"-").unwrap();
         let other = nybble_core::Document::from_bytes(b"other".to_vec(), true);
@@ -18675,6 +18626,8 @@ color = "signature"
         for operation in [
             Message::StartFindAll,
             Message::SaveSelectionPicked(app.doc_id, Some(dir.path().join("selection.bin"))),
+            Message::RequestOpenWorkspace,
+            Message::OpenWorkspacePicked(vec![app.doc.edit_epoch()], Some(workspace)),
         ] {
             app.status_message.clear();
             let _ = app.update(operation);
@@ -19555,6 +19508,64 @@ color = "signature"
         let _ = app.update(Message::OpenDialogPicked(discarded, Some(picked.clone())));
         assert!(app.pending_confirm.is_none());
         assert_eq!(app.doc.path(), Some(picked.as_path()));
+    }
+
+    #[test]
+    fn opening_a_workspace_asks_once_about_every_tab_with_unsaved_edits() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let workspace = dir.path().join("w.nybble-workspace.toml");
+        app.build_workspace_file().save_to_path(&workspace).unwrap();
+        let edit_both = |app: &mut NybbleApp| {
+            [1, 0].map(|tab| {
+                let _ = app.update(Message::SwitchTab(tab));
+                app.doc.overwrite(0, b"y").unwrap();
+                app.doc.edit_epoch()
+            })
+        };
+        let edited = |app: &NybbleApp| [0, 1].map(|tab| app.tab_header_info(tab).1);
+
+        // Both are asked about before the dialog opens, but stay in case it is cancelled.
+        let discarded = edit_both(&mut app).to_vec();
+        let _ = app.update(Message::RequestOpenWorkspace);
+        for tab in [0, 1] {
+            assert!(app.pending_confirm.is_some());
+            assert_eq!(app.active_tab_index(), tab);
+            let _ = app.update(Message::ConfirmDiscardAndContinue);
+        }
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(edited(&app), [true, true]);
+
+        // One is edited again while the dialog is open: only that one is asked about again.
+        app.doc.overwrite(0, b"z").unwrap();
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(Message::OpenWorkspacePicked(
+            discarded,
+            Some(workspace.clone()),
+        ));
+        assert!(app.pending_confirm.is_some());
+        assert_eq!((app.active_tab_index(), edited(&app)), (1, [true, true]));
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(edited(&app), [false, false]);
+
+        // The edits of the tab that the question is about are undone, or saved, before the
+        // answer: Discard does not stand for the other tab.
+        edit_both(&mut app);
+        let _ = app.update(Message::OpenWorkspacePicked(
+            vec![],
+            Some(workspace.clone()),
+        ));
+        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert!(app.pending_confirm.is_some());
+        assert_eq!((app.active_tab_index(), edited(&app)), (1, [false, true]));
+
+        // Neither the question nor the action after a save is left over for the workspace.
+        let _ = app.update(Message::Undo);
+        app.after_save_action = Some(super::PendingAction::CloseTab);
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(workspace)));
+        assert!(app.pending_confirm.is_none() && app.after_save_action.is_none());
     }
 
     #[test]
@@ -20793,7 +20804,7 @@ verify = { algo = "crc32", start = 0, len = 6 }
         let _ = app.update(Message::RequestOpenWorkspace);
         assert!(matches!(
             app.pending_confirm,
-            Some(super::PendingAction::OpenWorkspaceDialog)
+            Some(super::PendingAction::OpenWorkspaceDialog(_))
         ));
         let _ = app.update(Message::ConfirmCancel);
         assert!(app.pending_confirm.is_none());
@@ -23397,7 +23408,7 @@ kind = "u32"
             bytes_per_row: Some(16),
             ..LaunchConfig::default()
         });
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(app.tab_count(), 2);
         let real_victim = std::fs::canonicalize(&victim).unwrap();
         assert!(
@@ -23416,7 +23427,7 @@ kind = "u32"
             bytes_per_row: Some(16),
             ..LaunchConfig::default()
         });
-        let _ = ro_app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = ro_app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert!(all_read_only(&ro_app), "{}", ro_app.status_message);
         assert!(
             ro_app.status_message.ends_with("(2 tab(s))"),
@@ -23425,10 +23436,10 @@ kind = "u32"
         );
         let _ = ro_app.update(Message::NewFile);
         ro_app.doc.write_byte(0, 0x41, EditMode::Insert).unwrap();
-        let _ = ro_app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = ro_app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert!(matches!(
             ro_app.pending_confirm,
-            Some(super::PendingAction::OpenWorkspacePath(_))
+            Some(super::PendingAction::OpenWorkspacePath(..))
         ));
         let _ = ro_app.update(Message::ConfirmDiscardAndContinue);
         assert!(all_read_only(&ro_app), "{}", ro_app.status_message);
@@ -23557,12 +23568,12 @@ kind = "u32"
             files: vec![c.clone()],
             ..LaunchConfig::default()
         });
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(app.status_message, refused(&ws_path, 2));
         assert_eq!(app.tab_count(), 1);
         assert_eq!(app.doc.path(), Some(c.as_path()));
         app.doc.write_byte(0, 0x55, EditMode::Overwrite).unwrap();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(app.status_message, refused(&ws_path, 2));
         assert!(app.pending_confirm.is_none());
         assert_eq!(app.tab_count(), 1);
@@ -23584,7 +23595,7 @@ kind = "u32"
         ));
         let capped = bundle.join("capped.nybble-workspace.toml");
         std::fs::write(&capped, raw).unwrap();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(capped.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(capped.clone())));
         assert_eq!(
             app.status_message,
             refused(&capped, super::MAX_WORKSPACE_TABS + 1)
@@ -23681,7 +23692,7 @@ kind = "u32"
         // At the limit once saved: opened, and saved over itself.
         write(&"x".repeat(room));
         let mut app = boot();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(
             app.status_message,
             format!("Opened workspace {} (1 tab(s))", ws_path.display())
@@ -23701,7 +23712,7 @@ kind = "u32"
         // One byte more: not opened, though the file itself is within the limit.
         write(&"x".repeat(room + 1));
         let mut app = boot();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(
             app.status_message,
             format!(
@@ -23871,7 +23882,10 @@ kind = "u32"
         };
 
         // A directory, and a file larger than a workspace may be: no prompt, nothing closed.
-        let _ = app.update(Message::OpenWorkspacePicked(Some(dir.path().to_path_buf())));
+        let _ = app.update(Message::OpenWorkspacePicked(
+            vec![],
+            Some(dir.path().to_path_buf()),
+        ));
         assert!(
             unchanged(&app, "failed to read workspace"),
             "{}",
@@ -23883,7 +23897,7 @@ kind = "u32"
             .unwrap()
             .set_len(crate::config::MAX_WORKSPACE_FILE_BYTES + 1)
             .unwrap();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(big)));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(big)));
         assert!(
             unchanged(&app, "failed to read workspace"),
             "{}",
@@ -23894,7 +23908,7 @@ kind = "u32"
         // Nor for one that does not parse, or none of whose files can be read.
         let invalid = dir.path().join("invalid.nybble-workspace.toml");
         std::fs::write(&invalid, "[[tabs]\npath = 'b.bin'\n").unwrap();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(invalid)));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(invalid)));
         assert!(
             unchanged(&app, "invalid workspace"),
             "{}",
@@ -23908,7 +23922,10 @@ kind = "u32"
                 workspace_tab(dir.path()),
             ],
         );
-        let _ = app.update(Message::OpenWorkspacePicked(Some(unreadable.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(
+            vec![],
+            Some(unreadable.clone()),
+        ));
         assert!(
             unchanged(
                 &app,
@@ -23922,7 +23939,10 @@ kind = "u32"
             app.status_message
         );
         save_workspace(&unreadable, Vec::new());
-        let _ = app.update(Message::OpenWorkspacePicked(Some(unreadable.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(
+            vec![],
+            Some(unreadable.clone()),
+        ));
         assert!(
             unchanged(
                 &app,
@@ -23954,10 +23974,10 @@ kind = "u32"
             }
             std::fs::write(&c, [3u8; 32]).unwrap();
             save_workspace(&ws_path, vec![workspace_tab(&c)]);
-            let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+            let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
             assert!(matches!(
                 app.pending_confirm,
-                Some(super::PendingAction::OpenWorkspacePath(_))
+                Some(super::PendingAction::OpenWorkspacePath(..))
             ));
             break_it();
             let _ = app.update(Message::ConfirmDiscardAndContinue);
@@ -24106,7 +24126,7 @@ kind = "u32"
         raw.push_str("]\n");
         let ws_path = bundle.join("big.nybble-workspace.toml");
         std::fs::write(&ws_path, raw).unwrap();
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert!(
             app.status_message.ends_with(
                 "(64 tab(s); 1010 more not opened: a workspace opens at most 64 tabs, and saving \
@@ -24255,7 +24275,7 @@ kind = "u32"
             bytes_per_row: Some(16),
             ..LaunchConfig::default()
         });
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(app.tab_count(), super::MAX_WORKSPACE_TABS);
         assert!(app.status_message.contains("3 more not opened"));
 
@@ -24501,7 +24521,7 @@ kind = "u32"
             ],
         );
         let mut app = boot(None);
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path)));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path)));
         assert_eq!(
             per_tab(&app),
             [MAX_WORKSPACE_BOOKMARKS, MAX_WORKSPACE_BOOKMARKS, 0]
@@ -24557,7 +24577,10 @@ kind = "u32"
         // Opens the workspace, checks the note on its bookmarks, saves over it, and returns how
         // many bookmarks each tab it wrote has.
         let mut open_and_save = |path: &std::path::Path, dropped: usize| {
-            let _ = app.update(Message::OpenWorkspacePicked(Some(path.to_path_buf())));
+            let _ = app.update(Message::OpenWorkspacePicked(
+                vec![],
+                Some(path.to_path_buf()),
+            ));
             assert_eq!(app.tab_count(), MAX_WORKSPACE_TABS);
             assert!(
                 app.status_message.ends_with(&format!(
@@ -24633,7 +24656,7 @@ kind = "u32"
             bytes_per_row: Some(16),
             ..LaunchConfig::default()
         });
-        let _ = app.update(Message::OpenWorkspacePicked(Some(ws_path.clone())));
+        let _ = app.update(Message::OpenWorkspacePicked(vec![], Some(ws_path.clone())));
         assert_eq!(app.tab_count(), MAX_WORKSPACE_TABS);
         assert!(
             app.status_message.ends_with(
