@@ -1040,7 +1040,7 @@ pub fn compute_custom_crc(
             return Err(CoreError::Cancelled);
         }
         let want = (clamped_end - pos).min(STATS_CHUNK_BYTES as u64) as usize;
-        let n = source.read_at(pos, &mut buf[..want])?;
+        let n = source.read_chunk(pos, &mut buf[..want])?;
         if n == 0 {
             break;
         }
@@ -1460,7 +1460,7 @@ pub fn compute_selection_stats(
             return Err(CoreError::Cancelled);
         }
         let want = (clamped_end - pos).min(STATS_CHUNK_BYTES as u64) as usize;
-        let n = source.read_at(pos, &mut buf[..want])?;
+        let n = source.read_chunk(pos, &mut buf[..want])?;
         if n == 0 {
             break;
         }

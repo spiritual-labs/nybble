@@ -74,6 +74,20 @@ pub trait ByteSource: Send + Sync {
     /// if `offset >= self.len()`).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError>;
 
+    /// Reads like [`ByteSource::read_at`], for readers that go on until there are no more bytes.
+    ///
+    /// Fails with [`CoreError::ExternalModification`] if bytes are missing because the file was
+    /// cut short since it was opened: what such a reader finds would look complete without them.
+    /// Without an error, fewer bytes than [`ByteSource::len`] promises are all there are, as for
+    /// files in `/sys` (see [`ByteSource::verify_unmodified`]).
+    fn read_chunk(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+        let read = self.read_at(offset, buf)?;
+        if read < buf.len() && offset.saturating_add(read as u64) < self.len() {
+            self.verify_unmodified()?;
+        }
+        Ok(read)
+    }
+
     /// Reads exactly `buf.len()` bytes starting at `offset`, or returns [`CoreError::OutOfBounds`].
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), CoreError> {
         let total = self.len();

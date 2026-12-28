@@ -245,7 +245,8 @@ pub fn write_hex_dump_cancellable(
         let to_read = (count - processed).min(chunk_bytes as u64) as usize;
         let mut filled = 0usize;
         while filled < to_read {
-            let n = source.read_at(start + processed + filled as u64, &mut buf[filled..to_read])?;
+            let n =
+                source.read_chunk(start + processed + filled as u64, &mut buf[filled..to_read])?;
             if n == 0 {
                 break;
             }

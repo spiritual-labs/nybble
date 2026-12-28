@@ -425,7 +425,7 @@ pub fn compute_pe_checksum(source: &dyn ByteSource, checksum_offset: u64) -> Opt
 
     while pos < file_len {
         let want = ((file_len - pos) as usize).min(buf.len());
-        let n = source.read_at(pos, &mut buf[..want]).ok()?;
+        let n = source.read_chunk(pos, &mut buf[..want]).ok()?;
         if n == 0 {
             break;
         }

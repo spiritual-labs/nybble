@@ -21,6 +21,10 @@ pub enum CoreError {
     ReadOnly,
 
     /// Backing file changed externally while open.
+    ///
+    /// Not only saves fail with it: hashes, searches, comparisons and exports do too if bytes
+    /// they need are missing because the file was cut short, see
+    /// [`ByteSource::read_chunk`](crate::ByteSource::read_chunk).
     #[error("{}", external_modification_message(*.expected_len, *.actual_len))]
     ExternalModification {
         /// File length when opened or last saved.
