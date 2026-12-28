@@ -11,9 +11,8 @@ all-features = false
 
 [advisories]
 # Vulnerability and unsound advisories always fail. Unmaintained crates fail only when a
-# workspace crate depends on them directly: the current ones (ttf-parser, zvariant,
-# zbus_names, zvariant_derive) all come in through iced 0.14 / winit 0.30 and have no
-# maintained upgrade yet.
+# workspace crate depends on them directly: the current one (ttf-parser) comes in through
+# iced 0.14 / winit 0.30 and has no maintained upgrade yet.
 unmaintained = "workspace"
 yanked = "deny"
 ignore = []
