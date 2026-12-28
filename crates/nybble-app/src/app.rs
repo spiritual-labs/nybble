@@ -603,7 +603,9 @@ pub enum Message {
         length: u64,
     },
     RequestOpenDialog,
-    OpenDialogPicked(Option<PathBuf>),
+    /// The [`Document::edit_epoch`] of the edits that the user agreed to discard before the
+    /// dialog was opened, if any, and the file that was picked.
+    OpenDialogPicked(Option<u64>, Option<PathBuf>),
     RequestSchemaDialog,
     SchemaDialogPicked(Option<PathBuf>),
     ClearExplicitSchema,
@@ -2225,14 +2227,18 @@ impl NybbleApp {
                     self.status_message = "Save changes before opening another file?".to_owned();
                     Task::none()
                 } else {
-                    pick_open_file_task()
+                    pick_open_file_task(None)
                 }
             }
-            Message::OpenDialogPicked(Some(path)) => {
+            Message::OpenDialogPicked(discarded, Some(path)) => {
+                if discarded != Some(self.doc.edit_epoch()) {
+                    // Asks about edits made since, or those of another document.
+                    return self.request_open_path(path);
+                }
                 let ro = self.config.default_read_only;
                 self.load_file_now(path, ro)
             }
-            Message::OpenDialogPicked(None) => Task::none(),
+            Message::OpenDialogPicked(_, None) => Task::none(),
             Message::RequestSchemaDialog => pick_schema_file_task(),
             Message::SchemaDialogPicked(Some(path)) => {
                 match self.schema_registry.load_file(&path) {
@@ -11048,7 +11054,7 @@ impl NybbleApp {
             self.close_all_modals();
             self.pending_confirm = Some(PendingAction::OpenPath(path));
             self.recompute_grid_layout();
-            self.status_message = "Save changes before opening dropped file?".to_owned();
+            self.status_message = "Save changes before opening another file?".to_owned();
             Task::none()
         } else {
             let ro = self.config.default_read_only;
@@ -11961,7 +11967,9 @@ impl NybbleApp {
                 let ro = self.config.default_read_only;
                 self.load_file_now(path, ro)
             }
-            PendingAction::OpenDialog => pick_open_file_task(),
+            PendingAction::OpenDialog => {
+                pick_open_file_task(discarded.then(|| self.doc.edit_epoch()))
+            }
             PendingAction::OpenWorkspaceDialog => {
                 if discarded {
                     if self.doc.is_dirty() && self.tab_count() > 1 {
@@ -16612,7 +16620,7 @@ fn pick_import_patch_task() -> Task<Message> {
     )
 }
 
-fn pick_open_file_task() -> Task<Message> {
+fn pick_open_file_task(discarded: Option<u64>) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16620,7 +16628,7 @@ fn pick_open_file_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::OpenDialogPicked,
+        move |path| Message::OpenDialogPicked(discarded, path),
     )
 }
 
@@ -17452,7 +17460,10 @@ color = "signature"
         assert!(app.grid_config.visible_rows <= rows_without_diff);
 
         // Opening a new file clears diff and restores visible rows
-        let _ = app.update(Message::OpenDialogPicked(Some(other_path)));
+        let _ = app.update(Message::OpenDialogPicked(
+            Some(app.doc.edit_epoch()),
+            Some(other_path),
+        ));
         assert!(app.diff.is_none());
         assert_eq!(app.grid_config.visible_rows, rows_without_diff);
     }
@@ -19450,6 +19461,39 @@ color = "signature"
             assert_ne!(app.tab_header_info(app.active_tab_index()), tab);
             assert!(app.pending_confirm.is_none() && app.after_save_action.is_none());
         }
+    }
+
+    #[test]
+    fn a_picked_file_does_not_replace_newer_edits_without_asking() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let picked = dir.path().join("picked");
+        std::fs::write(&picked, b"picked").unwrap();
+        let mut discarded = None;
+
+        // Edited while the dialog was open, as when Replace All finished meanwhile; edited in
+        // another tab, which is the active one by now; edited after agreeing to discard edits.
+        for (tab, name) in [(0, "a"), (1, "b"), (1, "b")] {
+            let _ = app.update(Message::SwitchTab(tab));
+            app.doc.overwrite(0, b"y").unwrap();
+            let _ = app.update(Message::OpenDialogPicked(discarded, Some(picked.clone())));
+            assert_eq!(
+                app.status_message,
+                "Save changes before opening another file?"
+            );
+            assert!(matches!(
+                &app.pending_confirm,
+                Some(super::PendingAction::OpenPath(path)) if *path == picked
+            ));
+            assert_eq!(app.doc.path(), Some(dir.path().join(name).as_path()));
+            assert!(app.doc.is_dirty());
+            let _ = app.update(Message::ConfirmCancel);
+            discarded = Some(app.doc.edit_epoch());
+        }
+
+        let _ = app.update(Message::OpenDialogPicked(discarded, Some(picked.clone())));
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(app.doc.path(), Some(picked.as_path()));
     }
 
     #[test]
@@ -24160,7 +24204,7 @@ kind = "u32"
         // entry's all the same. Here it is opened in the active tab.
         save_file_bookmarks(&cfg_dir, &f65_path, &[bookmark(7, "mine")]).unwrap();
         let _ = app.update(Message::NewFile);
-        let _ = app.update(Message::OpenDialogPicked(Some(f65_path.clone())));
+        let _ = app.update(Message::OpenDialogPicked(None, Some(f65_path.clone())));
         assert_eq!(app.doc.path(), Some(f65_path.as_path()));
         assert_eq!(labels(&app.bookmarks), [(7, "mine".to_owned())]);
         assert_eq!(app.cursor, 40);
