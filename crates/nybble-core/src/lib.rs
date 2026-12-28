@@ -113,6 +113,14 @@ pub trait ByteSource: Send + Sync {
     fn verify_consistent(&self) -> Result<(), CoreError> {
         Ok(())
     }
+
+    /// Fails with [`CoreError::ExternalModification`] if a file this source reads was modified
+    /// on disk in any way since it was opened or saved. Tells why [`ByteSource::read_at`]
+    /// returned fewer bytes than [`ByteSource::len`] promises: the file was cut short since then,
+    /// or, if this succeeds, the system reports too large a size for it, as for files in `/sys`.
+    fn verify_unmodified(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Shared immutable byte buffer implementing [`ByteSource`].
@@ -187,5 +195,13 @@ impl<T: ByteSource + ?Sized> ByteSource for Arc<T> {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
         (**self).read_at(offset, buf)
+    }
+
+    fn verify_consistent(&self) -> Result<(), CoreError> {
+        (**self).verify_consistent()
+    }
+
+    fn verify_unmodified(&self) -> Result<(), CoreError> {
+        (**self).verify_unmodified()
     }
 }

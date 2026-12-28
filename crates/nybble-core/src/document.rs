@@ -133,6 +133,14 @@ impl Backing {
             Backing::Memory(_) => None,
         }
     }
+
+    /// See [`ByteSource::verify_unmodified`].
+    fn verify_unmodified(&self) -> Result<(), CoreError> {
+        match self.underlying_paged_file() {
+            Some(file) => file.verify_unchanged(),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -978,6 +986,10 @@ impl ByteSource for DocumentSnapshot {
 
     fn verify_consistent(&self) -> Result<(), CoreError> {
         verify_reads_consistent(&self.backing, self.piece_table.pieces())
+    }
+
+    fn verify_unmodified(&self) -> Result<(), CoreError> {
+        self.backing.verify_unmodified()
     }
 }
 
@@ -2202,6 +2214,10 @@ impl ByteSource for Document {
 
     fn verify_consistent(&self) -> Result<(), CoreError> {
         verify_reads_consistent(&self.backing, self.piece_table.pieces())
+    }
+
+    fn verify_unmodified(&self) -> Result<(), CoreError> {
+        self.backing.verify_unmodified()
     }
 }
 
