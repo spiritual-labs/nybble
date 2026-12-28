@@ -486,7 +486,8 @@ const THEME_MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMod
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     CloseWindow(window::Id),
-    CloseTab(usize),
+    /// Closes the active tab: no other tab can become active without dropping the action.
+    CloseTab,
     OpenPath(PathBuf),
     OpenDialog,
     OpenWorkspaceDialog,
@@ -2297,15 +2298,13 @@ impl NybbleApp {
                         return self.close_tab_now(idx);
                     }
                     let switch_task = self.switch_to_tab(idx);
-                    let active_idx = self.active_tab_index();
-                    self.pending_confirm = Some(PendingAction::CloseTab(active_idx));
+                    self.pending_confirm = Some(PendingAction::CloseTab);
                     self.recompute_grid_layout();
                     self.status_message = "Save changes before closing tab?".to_owned();
                     return switch_task;
                 }
                 if self.doc.is_dirty() {
-                    let active_idx = self.active_tab_index();
-                    self.pending_confirm = Some(PendingAction::CloseTab(active_idx));
+                    self.pending_confirm = Some(PendingAction::CloseTab);
                     self.recompute_grid_layout();
                     self.status_message = "Save changes before closing tab?".to_owned();
                     Task::none()
@@ -8411,7 +8410,7 @@ impl NybbleApp {
                 true,
                 "Discard",
             ),
-            Some(PendingAction::CloseTab(_)) => (
+            Some(PendingAction::CloseTab) => (
                 "Tab has unsaved modifications. Save before closing tab?",
                 true,
                 "Discard",
@@ -11957,7 +11956,7 @@ impl NybbleApp {
                 }
                 self.close_window_or_ask_to_save(id)
             }
-            PendingAction::CloseTab(idx) => self.close_tab_now(idx),
+            PendingAction::CloseTab => self.close_tab_now(self.active_tab_index()),
             PendingAction::OpenPath(path) => {
                 let ro = self.config.default_read_only;
                 self.load_file_now(path, ro)
@@ -18593,7 +18592,7 @@ color = "signature"
             Message::Save,
             Message::SaveAsDialogPicked(Some(dir.path().join("b.wav"))),
         ] {
-            app.after_save_action = Some(super::PendingAction::CloseTab(0));
+            app.after_save_action = Some(super::PendingAction::CloseTab);
             let _ = app.update(save);
             let shown = "Wait for Replace All to finish before saving";
             assert_eq!(app.status_message, shown);
@@ -19386,7 +19385,7 @@ color = "signature"
         assert_eq!(app.active_tab_index(), 0);
         assert!(matches!(
             app.pending_confirm,
-            Some(super::PendingAction::CloseTab(0))
+            Some(super::PendingAction::CloseTab)
         ));
 
         // Discard closes tab 0 cleanly, leaving beta.bin as the single tab
@@ -19394,6 +19393,63 @@ color = "signature"
         assert_eq!(app.tab_count(), 1);
         assert_eq!(app.doc.path(), Some(file_b.as_path()));
         assert_eq!(app.doc.read_vec(0, 4).unwrap(), b"BETA");
+    }
+
+    /// The app with a tab for each of `names`, new files of one byte in `dir`.
+    fn app_with_tabs(dir: &std::path::Path, names: &[&str]) -> NybbleApp {
+        let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
+        for path in &files {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            files,
+            ..LaunchConfig::default()
+        });
+        assert_eq!((app.tab_count(), app.active_tab_index()), (names.len(), 0));
+        app
+    }
+
+    #[test]
+    fn the_question_before_closing_a_tab_stays_about_that_tab() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b", "c", "d"]);
+        for tab in [3, 2] {
+            let _ = app.update(Message::SwitchTab(tab));
+            app.doc.overwrite(0, b"y").unwrap();
+        }
+        let _ = app.update(Message::RequestCloseTab(2));
+        // A tab without changes is closed at once, which moves the tabs after it.
+        let _ = app.update(Message::RequestCloseTab(0));
+        let _ = app.update(Message::ConfirmDiscardAndContinue);
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(
+            [app.tab_header_info(0), app.tab_header_info(1)],
+            [
+                ("b".to_owned(), false, false),
+                ("d".to_owned(), true, false)
+            ]
+        );
+
+        // Whatever makes another tab active drops the question, and the action after a save.
+        for leave in [
+            Message::SwitchTab(0),
+            Message::NewFile,
+            Message::NewTabDialogPicked(Some(dir.path().join("a"))),
+            Message::OpenSliceInTab {
+                offset: 0,
+                length: 1,
+                label: None,
+            },
+            // The slice, which is unchanged.
+            Message::RequestCloseTab(3),
+        ] {
+            let tab = app.tab_header_info(app.active_tab_index());
+            app.pending_confirm = Some(super::PendingAction::CloseTab);
+            app.after_save_action = Some(super::PendingAction::CloseTab);
+            let _ = app.update(leave);
+            assert_ne!(app.tab_header_info(app.active_tab_index()), tab);
+            assert!(app.pending_confirm.is_none() && app.after_save_action.is_none());
+        }
     }
 
     #[test]
@@ -21445,7 +21501,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         assert!(app.integrity_checklist.is_none());
 
         // Pending after_save_action is cleared when user cancels pre-save checklist
-        app.after_save_action = Some(crate::app::PendingAction::CloseTab(0));
+        app.after_save_action = Some(crate::app::PendingAction::CloseTab);
         let _ = app.update(Message::Save);
         assert!(app.integrity_checklist.is_some());
         let _ = app.update(Message::IntegrityDismiss);
