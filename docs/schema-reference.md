@@ -883,6 +883,8 @@ The result is added to the value:
 
 For a mismatch, the GUI tree shows a **Fix** button that writes the expected value in the field's byte order, and **Tools > Check / Repair Integrity...** and the Pre-Save Integrity Repair Checklist list the field as `Schema: path/to/field`, including checksum fields inside arrays. Neither is offered for read-only files. The integrity check only passes when it could check every checksum. It reports itself as incomplete when a field is marked `[UNVERIFIED]`, for whatever reason, and when a [limit](#limits), the end of the file or array items that jump backwards leave checksum fields out. Two kinds of fields may be missing: the items of an array with a fixed `count` at the end of the file, so a large `count` can stand for "up to the end of the file", and fields that are [skipped](#how-fields-are-read) because a variable is not defined or is negative, so a checksum can be optional. A checksum field that is skipped because of a misspelled variable name therefore goes unnoticed; look for it in the tree.
 
+Repairing a checksum changes what the checksums that cover it should be. The integrity check therefore repairs the ticked checksums from the inside out, however many levels there are: it computes each one after those in its range, and all of them are one undo step. Then it checks the file again. If another checksum is wrong now, such as one that was right until a checksum in its range was repaired, the list comes back with it, and a save waits for your answer. Checksums that you unticked are not changed and do not bring the list back, but the status bar says how many of them are still wrong. The **Fix** button writes only its own checksum, so use it on inner checksums first.
+
 ```toml
 # verify-demo.toml
 name = "Verify Demo"
@@ -929,6 +931,8 @@ Nodes: 5
 - [0xC..0x10 (4 B)] HeaderSum: 0x134001E [OK]
 - [0x10..0x1D (13 B)] Data: 13 B
 ```
+
+The integrity check lists only `DataCrc` for this file. `HeaderSum` covers it and is wrong once it is repaired, so the list then comes back with `HeaderSum`.
 
 Because there is no arithmetic and no variable for the current position, a range must be fixed in the schema or come from offsets and lengths stored in the file. Checksums over "this record" at a position that is not stored anywhere, such as the CRC of each PNG chunk, cannot be described.
 

@@ -1,16 +1,16 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use nybble_core::{ByteSource, CrcParams};
+use nybble_core::{ByteSource, CoreError, CrcParams, Document};
 
 use crate::parser::{ExpandToken, IdGen, ParseLimits, StructureNode};
 use crate::reader::{
     format_ascii_fixed, read_bytes, read_u16_le, read_u32_be, read_u32_le, read_vec_bounded,
 };
-use crate::schema::{self, EvalBudget, SchemaRegistry, SchemaSpec};
+use crate::schema::{self, CheckedSum, EvalBudget, SchemaRegistry, SchemaSpec};
 use crate::sniffer::{FormatKind, sniff};
 use crate::tar::{format_tar_name, parse_tar_size, round_up_512};
 
@@ -32,6 +32,11 @@ const MAX_SCHEMA_NODES_SCAN: usize = 4096;
 /// gets as many as expanding the array in the tree would (up to [`schema::MAX_EVAL_STEPS`]), so one
 /// array cannot leave the arrays after it empty, while the scan's total work stays bounded.
 const MAX_SCHEMA_SCAN_STEPS: usize = 16 * schema::MAX_EVAL_STEPS;
+/// Rounds of writing and scanning again after which [`repair_integrity`] gives up. One round gets
+/// all schema checksums right, however deep they are nested. It takes more if a built-in check
+/// covers them too, as the PE checksum covers the whole file, and never ends if that depends on
+/// them in a loop.
+const MAX_REPAIR_ROUNDS: usize = 4;
 
 /// Single detected checksum, CRC, or container length mismatch with repair bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +49,26 @@ pub struct IntegrityIssue {
     pub offset: u64,
     /// Bytes currently stored at `offset`.
     pub current_bytes: Vec<u8>,
-    /// Expected repaired bytes to write at `offset`.
+    /// Expected repaired bytes to write at `offset`, unless other issues are repaired as well: see
+    /// [`repair_integrity`].
     pub expected_bytes: Vec<u8>,
+    /// For a schema checksum, how to compute `expected_bytes` again once other bytes changed.
+    checksum: Option<CheckedSum>,
+}
+
+impl IntegrityIssue {
+    /// `true` if `other` is an issue with the same field, whatever that holds or should hold by now.
+    pub fn is_same_field(&self, other: &Self) -> bool {
+        self.offset == other.offset && self.label == other.label
+    }
+
+    /// The bytes that the field should hold in `source`, where other issues may be repaired.
+    fn expected_bytes_in(&self, source: &dyn ByteSource) -> Vec<u8> {
+        let checksum = self.checksum.as_ref();
+        checksum
+            .and_then(|sum| sum.expected_bytes(source))
+            .unwrap_or_else(|| self.expected_bytes.clone())
+    }
 }
 
 /// What [`scan_integrity`] found, and how much of the file that covers.
@@ -171,6 +194,85 @@ pub fn scan_integrity(
     report
 }
 
+/// Repairs `issues`, which [`scan_integrity`] found in `doc`, given its path and the same other
+/// arguments, in one undo step. Returns what a scan of `doc` finds then. If this fails, `doc` is
+/// unchanged.
+///
+/// Checksums can cover each other, as a checksum over records that carry their own does. Repairing
+/// one then changes what those that cover it should be, so each is computed after the ones that it
+/// covers, and `doc` is scanned again. That can still find
+/// - checksums that are not among `issues`. They are never changed, but the repair makes them wrong
+///   if they cover a repaired one;
+/// - some of `issues`, if a schema checksum and a built-in check depend on each other in a loop.
+pub fn repair_integrity(
+    doc: &mut Document,
+    explicit_format: Option<FormatKind>,
+    explicit_schema: Option<&SchemaSpec>,
+    registry: &SchemaRegistry,
+    issues: &[IntegrityIssue],
+) -> Result<IntegrityReport, CoreError> {
+    // All rounds change a copy first, so that they are one undo step of `doc`.
+    let mut repaired = doc.read_only_clone();
+    repaired.set_read_only(false);
+    repaired.set_max_undo_steps(Some(0));
+
+    let mut wrong = issues.to_vec();
+    let mut rounds = 0;
+    let report = loop {
+        for issue in inside_out(wrong) {
+            let expected = issue.expected_bytes_in(&repaired);
+            repaired.overwrite(issue.offset, &expected)?;
+        }
+        let report = scan_integrity(
+            &repaired,
+            repaired.path(),
+            explicit_format,
+            explicit_schema,
+            registry,
+        );
+        let still_wrong = |found: &&IntegrityIssue| issues.iter().any(|i| i.is_same_field(found));
+        wrong = report.issues.iter().filter(still_wrong).cloned().collect();
+        rounds += 1;
+        if wrong.is_empty() || rounds == MAX_REPAIR_ROUNDS {
+            break report;
+        }
+    };
+
+    // A checksum that was only wrong because of a damaged one it covers is right as it is now.
+    let mut patches = Vec::with_capacity(issues.len());
+    for issue in issues {
+        let bytes = repaired.read_vec(issue.offset, issue.expected_bytes.len())?;
+        if bytes != doc.read_vec(issue.offset, bytes.len())? {
+            patches.push((issue.offset, bytes));
+        }
+    }
+    doc.overwrite_spans(&patches)?;
+    Ok(report)
+}
+
+/// Sorts `issues` so that each schema checksum comes after all others that its range covers.
+/// Schema checksums never cover each other in a loop: the scan leaves those unverified.
+fn inside_out(issues: Vec<IntegrityIssue>) -> Vec<IntegrityIssue> {
+    let mut sorted = Vec::with_capacity(issues.len());
+    let mut left: BTreeMap<u64, IntegrityIssue> =
+        issues.into_iter().map(|i| (i.offset, i)).collect();
+    // The way from an issue inwards: each covers the next one.
+    let mut way_in = Vec::new();
+    while let Some((_, issue)) = left.pop_first() {
+        way_in.push(issue);
+        while let Some(issue) = way_in.pop() {
+            let covered = issue.checksum.as_ref().map(CheckedSum::covered_positions);
+            let inner = covered.and_then(|range| left.range(range).next().map(|(&at, _)| at));
+            if let Some(inner) = inner.and_then(|at| left.remove(&at)) {
+                way_in.extend([issue, inner]);
+            } else {
+                sorted.push(issue);
+            }
+        }
+    }
+    sorted
+}
+
 /// Collects schema `verify` mismatches. Arrays stay lazy in the parsed tree, so they are expanded
 /// here to reach `verify` fields in their items: only once the nodes around them have been scanned,
 /// so array items never crowd out fields the tree shows directly. Past [`MAX_SCHEMA_NODES_SCAN`]
@@ -251,6 +353,7 @@ fn collect_schema_issues(
                 offset: node.offset,
                 current_bytes,
                 expected_bytes,
+                checksum: budget.checked_sum(node.offset).cloned(),
             });
         }
         if let Some(token @ ExpandToken::SchemaArray { .. }) = node.expand_token.take() {
@@ -327,6 +430,7 @@ fn scan_png_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
                 offset: crc_offset,
                 current_bytes: stored.to_be_bytes().to_vec(),
                 expected_bytes: expected.to_be_bytes().to_vec(),
+                checksum: None,
             });
         }
 
@@ -407,6 +511,7 @@ fn scan_pe_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
             offset: checksum_offset,
             current_bytes: stored.to_le_bytes().to_vec(),
             expected_bytes: expected.to_le_bytes().to_vec(),
+            checksum: None,
         });
     }
 }
@@ -493,6 +598,7 @@ fn scan_wav_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
         offset: 4,
         current_bytes: stored.to_le_bytes().to_vec(),
         expected_bytes: expected.to_le_bytes().to_vec(),
+        checksum: None,
     });
 }
 
@@ -697,6 +803,7 @@ fn scan_tar_issues(source: &dyn ByteSource, report: &mut IntegrityReport) {
                     offset: off + 148,
                     current_bytes: hdr[148..156].to_vec(),
                     expected_bytes,
+                    checksum: None,
                 });
             }
         }
