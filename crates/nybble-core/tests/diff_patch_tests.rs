@@ -843,8 +843,13 @@ fn files_cut_short_after_they_were_opened_are_not_compared() {
             // Both sides end at the same place.
             assert_cut(compare(&plain, &plain.snapshot(), mode).unwrap_err());
         }
+        // The differences can also be known from before.
+        let before = SliceSource::from(vec![1; LEN]);
+        let diff = compare(&other, &before, DiffMode::Aligned).unwrap();
         for format in [PatchFormat::Ips, PatchFormat::Bps, PatchFormat::UnifiedHex] {
             assert_cut(export_patch(&other, &plain, format, &cancel).unwrap_err());
+            let patch = export_patch_from_diff(&other, &plain, &diff, format, &cancel);
+            assert_cut(patch.unwrap_err());
         }
     }
 }

@@ -69,6 +69,8 @@ const MAX_JUMP_HISTORY: usize = 64;
 /// 64 KiB, which the undo history keeps until the document is saved.
 const MAX_REPLACE_ALL_PLACES: usize = 5_000_000;
 const MAX_FIND_ALL_RESULTS: usize = 20_000;
+/// Most bytes that Copy puts on the clipboard.
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 const SYNC_WATCH_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESULTS_RENDERED: usize = 500;
 const SYNC_STATS_THRESHOLD_BYTES: u64 = 256 * 1024;
@@ -750,6 +752,7 @@ pub enum Message {
         result: Result<u64, String>,
     },
     ReloadExternalFile,
+    ReloadDiffRightFile,
     KeepExternalFile,
     BookmarkInputChanged(String),
     AddBookmark,
@@ -1140,6 +1143,10 @@ pub struct DiffSession {
     right_doc: Document,
     right_label: String,
     is_unsaved_diff: bool,
+    /// Whether the right side is what the watched file held before its last reload.
+    is_previous_build: bool,
+    /// Whether to show the banner that offers to reload the right file.
+    right_change_detected: bool,
     right_renderer: HexGridRenderer,
     right_rendered_grid: RenderedGrid,
     right_top_row: u64,
@@ -1167,6 +1174,26 @@ impl DiffSession {
     /// was cancelled or failed.
     fn is_running(&self) -> bool {
         self.diff_cancel.is_some()
+    }
+
+    /// The file to reload the right side from. There is none for the original of unsaved edits,
+    /// which is reloaded with the left side, for a previous build, which its path does not hold
+    /// any more, and for bytes that are not from a path, such as those of a slice tab.
+    fn right_reload_path(&self) -> Option<&Path> {
+        if self.is_unsaved_diff || self.is_previous_build {
+            return None;
+        }
+        self.right_doc.path()
+    }
+
+    /// The message of the banner that offers to reload the right file.
+    fn right_banner_text(&self) -> String {
+        let edits_note = if self.right_doc.is_dirty() {
+            " Reloading leaves out the unsaved edits of its tab."
+        } else {
+            ""
+        };
+        format!("Right file changed on disk; reload to compare again.{edits_note}")
     }
 
     /// What the diff toolbar says about the comparison.
@@ -2165,6 +2192,7 @@ impl NybbleApp {
                 }
                 if let Some(flag) = self.stats_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
+                    self.stats_notice = Some("Checksums cancelled".to_owned());
                 }
                 if let Some(flag) = self.minimap_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
@@ -2229,6 +2257,7 @@ impl NybbleApp {
                         self.status_message = "No match found".to_owned();
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -2527,8 +2556,18 @@ impl NybbleApp {
                     .selection
                     .map(|(a, b)| a.max(b).saturating_sub(a.min(b)).saturating_add(1))
                     .unwrap_or(1);
-                const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
-                let bytes = self.selected_or_cursor_bytes(MAX_CLIPBOARD_BYTES);
+                let bytes = match self.selected_or_cursor_bytes(MAX_CLIPBOARD_BYTES) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        self.status_message = "No bytes available to copy".to_owned();
+                        return Task::none();
+                    }
+                    Err(err) => {
+                        self.raise_external_change_banner();
+                        self.status_message = format!("Copy failed: {err}");
+                        return Task::none();
+                    }
+                };
                 let start_off = self.selection.map(|(a, b)| a.min(b)).unwrap_or(self.cursor);
                 let base_off = self.base_address.wrapping_add(start_off);
                 let txt = if matches!(fmt, CopyFormat::HexDump | CopyFormat::MarkdownTable) {
@@ -2680,6 +2719,8 @@ impl NybbleApp {
                         self.refresh_right_grid();
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
+                        self.raise_right_change_banner();
                         self.status_message = format!("Diff failed: {e}");
                     }
                 }
@@ -2833,6 +2874,8 @@ impl NybbleApp {
                         );
                     }
                     Err(err) => {
+                        self.raise_external_change_banner();
+                        self.raise_right_change_banner();
                         self.status_message = err;
                     }
                 }
@@ -2906,6 +2949,7 @@ impl NybbleApp {
                         }
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                         Task::none()
                     }
@@ -2975,6 +3019,7 @@ impl NybbleApp {
                 if generation != self.stats_gen || !self.doc_epoch_is_current(revision) {
                     return Task::none();
                 }
+                self.stats_cancel = None;
                 self.histogram_hover = None;
                 match stats {
                     Ok(s) => {
@@ -2982,6 +3027,7 @@ impl NybbleApp {
                         self.stats_notice = None;
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.stats_notice = Some(format!("Stats failed: {e}"));
                     }
                 }
@@ -3023,6 +3069,7 @@ impl NybbleApp {
                         };
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -3070,6 +3117,7 @@ impl NybbleApp {
                         };
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -3206,6 +3254,7 @@ impl NybbleApp {
                     }
                     Err(e) => {
                         self.crc_result = None;
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -3256,6 +3305,42 @@ impl NybbleApp {
                         Task::none()
                     }
                 }
+            }
+            Message::ReloadDiffRightFile => {
+                let Some(path) = self
+                    .diff
+                    .as_ref()
+                    .and_then(DiffSession::right_reload_path)
+                    .map(Path::to_path_buf)
+                else {
+                    return Task::none();
+                };
+                let right_doc = match self.open_doc_with_budget(&path, true) {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        self.status_message = format!("Reload failed: {err}");
+                        return Task::none();
+                    }
+                };
+                self.status_message =
+                    format!("Reloaded {} ({} B)", path.display(), right_doc.len());
+                if let Some(diff) = &mut self.diff {
+                    let max_top = total_rows_for(right_doc.len(), self.grid_config.bytes_per_row)
+                        .saturating_sub(self.grid_config.visible_rows as u64);
+                    diff.right_top_row = diff.right_top_row.min(max_top);
+                    diff.right_cursor = diff.right_cursor.min(right_doc.len().saturating_sub(1));
+                    diff.right_selection = None;
+                    diff.right_selection_anchor = None;
+                    diff.right_label = format!("Target (Right): {}", path.display());
+                    diff.right_doc = right_doc;
+                    diff.right_change_detected = false;
+                }
+                let diff_task = self.spawn_diff_task();
+                self.recompute_grid_layout();
+                self.refresh_hover();
+                self.refresh_grid();
+                self.refresh_right_grid();
+                diff_task
             }
             Message::KeepExternalFile => {
                 // Keeping the buffer is only consistent when the open file is intact (the path
@@ -3574,6 +3659,7 @@ impl NybbleApp {
                             format!("Saved {bytes} B selection to {}", path.display());
                     }
                     Err(err) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Save selection failed: {err}");
                     }
                 }
@@ -3746,6 +3832,7 @@ impl NybbleApp {
                         self.status_message = format!("Split file into {} chunk(s)", parts.len());
                     }
                     Err(err) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Split failed: {err}");
                     }
                 }
@@ -4240,21 +4327,33 @@ impl NybbleApp {
                     return Task::none();
                 };
                 let (start, len) = match diff.right_selection {
-                    Some((a, b)) => {
-                        let s = a.min(b);
-                        let e = a.max(b);
-                        (s, (e - s + 1).min(64 * 1024) as usize)
-                    }
+                    Some((a, b)) => (a.min(b), a.max(b) - a.min(b) + 1),
                     None => (diff.right_cursor, 1),
                 };
-                let bytes = diff.right_doc.read_vec(start, len).unwrap_or_default();
+                let bytes = match read_up_to(&diff.right_doc, start, len, MAX_CLIPBOARD_BYTES) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        self.status_message = "No bytes available to copy".to_owned();
+                        return Task::none();
+                    }
+                    Err(err) => {
+                        self.raise_right_change_banner();
+                        self.status_message = format!("Copy from Right diff failed: {err}");
+                        return Task::none();
+                    }
+                };
                 let txt = format_bytes_at(&bytes, fmt, start);
                 if let Some(err) = copy_format_error(fmt, &txt) {
                     self.status_message = format!("Copy from Right diff as {fmt:?} failed: {err}");
                     return Task::none();
                 }
+                let cap_note = if len > MAX_CLIPBOARD_BYTES as u64 {
+                    " (capped at 64 KiB)"
+                } else {
+                    ""
+                };
                 self.status_message = format!(
-                    "Copied {} byte(s) from Right diff as {:?}",
+                    "Copied {} byte(s) from Right diff as {:?}{cap_note}",
                     bytes.len(),
                     fmt
                 );
@@ -4294,11 +4393,18 @@ impl NybbleApp {
                 self.delete_active_selection()
             }
             Message::SearchSelectedBytes => {
-                let bytes = self.selected_or_cursor_bytes(64);
-                if bytes.is_empty() {
-                    self.status_message = "No bytes available to search".to_owned();
-                    return Task::none();
-                }
+                let bytes = match self.selected_or_cursor_bytes(64) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        self.status_message = "No bytes available to search".to_owned();
+                        return Task::none();
+                    }
+                    Err(err) => {
+                        self.raise_external_change_banner();
+                        self.status_message = format!("Search failed: {err}");
+                        return Task::none();
+                    }
+                };
                 self.search_mode = SearchMode::Hex;
                 self.search_input = format_bytes(&bytes, CopyFormat::SpacedHex);
                 let open_task = self.open_bar(ActiveBar::Search);
@@ -4528,6 +4634,9 @@ impl NybbleApp {
             Message::WatchDiffPrevious => {
                 if let Some(prev) = self.watch_prev_doc.as_ref().map(|d| d.read_only_clone()) {
                     self.init_diff_session(prev, "Previous Build (Watch)".to_owned(), false);
+                    if let Some(diff) = &mut self.diff {
+                        diff.is_previous_build = true;
+                    }
                     return self.spawn_diff_task();
                 }
                 self.status_message = "No previous build snapshot recorded yet".to_owned();
@@ -4647,6 +4756,7 @@ impl NybbleApp {
                         );
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Export Hex Dump failed: {e}");
                     }
                 }
@@ -4953,6 +5063,7 @@ impl NybbleApp {
         let toolbar = self.view_toolbar();
         let confirm_bar = self.view_confirm_bar();
         let external_banner = self.view_external_banner();
+        let right_banner = self.view_right_change_banner();
         let watch_banner = self.view_watch_delta_banner();
         let diff_bar = self.view_diff_bar();
         let active_bar = self.view_active_bar();
@@ -5217,6 +5328,9 @@ impl NybbleApp {
             body_col = body_col.push(bar);
         }
         if let Some(bar) = external_banner {
+            body_col = body_col.push(bar);
+        }
+        if let Some(bar) = right_banner {
             body_col = body_col.push(bar);
         }
         if let Some(bar) = watch_banner {
@@ -8478,30 +8592,24 @@ impl NybbleApp {
         if !self.external_change_detected {
             return None;
         }
-        let mode = self.theme_mode;
         let (message, keep_label) = self.external_banner_text();
-        let keep_button = keep_label.map(|label| {
-            button(text(label).size(12))
-                .style(move |_, s| theme::pill_button(mode, false, s))
-                .on_press(Message::KeepExternalFile)
-        });
-        Some(
-            container(
-                row![
-                    text(message).size(13),
-                    Space::new().width(Length::Fill),
-                    button(text("Reload").size(12))
-                        .style(move |_, s| theme::accent_button(mode, s))
-                        .on_press(Message::ReloadExternalFile),
-                    keep_button,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 8])
-            .style(move |_| theme::banner_info(mode))
-            .into(),
-        )
+        Some(change_banner(
+            self.theme_mode,
+            message,
+            Message::ReloadExternalFile,
+            keep_label,
+        ))
+    }
+
+    /// The external-change banner of the right file of a comparison.
+    fn view_right_change_banner(&self) -> Option<Element<'_, Message>> {
+        let diff = self.diff.as_ref().filter(|d| d.right_change_detected)?;
+        Some(change_banner(
+            self.theme_mode,
+            diff.right_banner_text(),
+            Message::ReloadDiffRightFile,
+            None,
+        ))
     }
 
     /// Returns the message of the external-change banner and the label of its Keep button, if
@@ -10304,11 +10412,7 @@ impl NybbleApp {
                                 ActivePane::Ascii => CopyFormat::AsciiText,
                                 ActivePane::Hex => CopyFormat::SpacedHex,
                             };
-                            let bytes = self.selected_or_cursor_bytes(64 * 1024);
-                            let txt = format_bytes(&bytes, fmt);
-                            self.status_message =
-                                format!("Copied {} byte(s) as {:?}", bytes.len(), fmt);
-                            return clipboard::write(txt);
+                            return self.update(Message::CopyAs(fmt));
                         }
                         "v" | "V" if grid_focused => {
                             return clipboard::read().map(Message::ClipboardPaste);
@@ -11117,6 +11221,7 @@ impl NybbleApp {
             WindowLayoutFlags {
                 has_confirm: self.pending_confirm.is_some(),
                 has_external_banner: self.external_change_detected,
+                has_right_banner: self.diff.as_ref().is_some_and(|d| d.right_change_detected),
                 has_watch_banner: self.watch_delta.is_some(),
                 has_diff: self.diff.is_some(),
                 has_tab_bar: self.tab_count() > 1,
@@ -12309,6 +12414,7 @@ impl NybbleApp {
                 Err(e) => {
                     self.selection_stats = None;
                     self.histogram_hover = None;
+                    self.raise_external_change_banner();
                     self.stats_notice = Some(format!("Stats failed: {e}"));
                 }
             }
@@ -12389,6 +12495,8 @@ impl NybbleApp {
             right_doc,
             right_label,
             is_unsaved_diff,
+            is_previous_build: false,
+            right_change_detected: false,
             right_renderer,
             right_rendered_grid,
             right_top_row,
@@ -12430,6 +12538,7 @@ impl NybbleApp {
         let cancel = Arc::new(AtomicBool::new(false));
         diff.diff_cancel = Some(Arc::clone(&cancel));
         let mode = diff.mode;
+        let one_file = diff.is_unsaved_diff;
         let left_snap = self.doc.snapshot();
         let right_snap = diff.right_doc.snapshot();
         let total = left_snap.len().max(right_snap.len());
@@ -12468,7 +12577,7 @@ impl NybbleApp {
                         }
                     },
                 )
-                .map_err(|e| e.to_string());
+                .map_err(|e| comparison_error_text(&e, &left_snap, &right_snap, one_file));
 
                 let _ = done_tx.send(Message::DiffCompleted {
                     generation,
@@ -12634,6 +12743,7 @@ impl NybbleApp {
                 {
                     Ok(b) => {
                         if (b.len() as u64) != hunk.right_len {
+                            self.raise_right_change_banner();
                             self.status_message = format!(
                                 "Right hunk truncated ({} of {} bytes read)",
                                 b.len(),
@@ -12644,6 +12754,7 @@ impl NybbleApp {
                         b
                     }
                     Err(err) => {
+                        self.raise_right_change_banner();
                         self.status_message = format!("Read right hunk failed: {err}");
                         return Task::none();
                     }
@@ -12700,7 +12811,7 @@ impl NybbleApp {
     }
 
     fn start_patch_export(&mut self, format: PatchFormat, path: PathBuf) -> Task<Message> {
-        let (source_snap, target_snap, cached_diff) = match &self.diff {
+        let (source_snap, target_snap, cached_diff, one_file) = match &self.diff {
             Some(diff) if !diff.is_unsaved_diff => (
                 self.doc.snapshot(),
                 diff.right_doc.snapshot(),
@@ -12709,8 +12820,14 @@ impl NybbleApp {
                 } else {
                     None
                 },
+                false,
             ),
-            _ => (self.doc.original_snapshot(), self.doc.snapshot(), None),
+            _ => (
+                self.doc.original_snapshot(),
+                self.doc.snapshot(),
+                None,
+                true,
+            ),
         };
 
         if self.refuse_while_saving_or_replacing("exporting a patch") {
@@ -12751,7 +12868,11 @@ impl NybbleApp {
                             write_bytes_atomic(&path, &bytes)
                                 .map_err(|e| format!("Patch write failed: {e}"))
                         }
-                        Err(e) => Err(format!("Patch export failed: {e}")),
+                        Err(e) => {
+                            let text =
+                                comparison_error_text(&e, &source_snap, &target_snap, one_file);
+                            Err(format!("Patch export failed: {text}"))
+                        }
                     };
                     let _ = done_tx.send((generation, path, format, bytes_len, write_res));
                 });
@@ -13114,11 +13235,25 @@ impl NybbleApp {
         self.external_change != ExternalChange::None
     }
 
-    /// Shows the external-change banner if the active document's file changed on disk, so a
-    /// save refused because of it offers Reload (and Keep where possible).
+    /// Shows the external-change banner if the active document's file changed on disk, so
+    /// that a save or another operation that failed because of it offers Reload (and Keep
+    /// where possible).
     fn raise_external_change_banner(&mut self) {
         if self.probe_external_change() && !self.external_change_detected {
             self.external_change_detected = true;
+            self.recompute_grid_layout();
+        }
+    }
+
+    /// Like [`Self::raise_external_change_banner`], for the right file of a comparison. Shows
+    /// nothing if the right side cannot be reloaded.
+    fn raise_right_change_banner(&mut self) {
+        if let Some(diff) = &mut self.diff
+            && !diff.right_change_detected
+            && diff.right_reload_path().is_some()
+            && diff.right_doc.external_change().unwrap_or_default() != ExternalChange::None
+        {
+            diff.right_change_detected = true;
             self.recompute_grid_layout();
         }
     }
@@ -13519,6 +13654,7 @@ impl NybbleApp {
             WindowLayoutFlags {
                 has_confirm: self.pending_confirm.is_some(),
                 has_external_banner: self.external_change_detected,
+                has_right_banner: self.diff.as_ref().is_some_and(|d| d.right_change_detected),
                 has_watch_banner: self.watch_delta.is_some(),
                 has_diff: self.diff.is_some(),
                 has_tab_bar: self.tab_count() > 1,
@@ -14224,15 +14360,14 @@ impl NybbleApp {
             .saturating_sub(self.grid_config.visible_rows as u64)
     }
 
-    fn selected_or_cursor_bytes(&self, max_len: usize) -> Vec<u8> {
+    /// Reads the first `max_len` bytes of the selection, or the byte at the cursor, like
+    /// [`read_up_to`].
+    fn selected_or_cursor_bytes(&self, max_len: usize) -> Result<Vec<u8>, nybble_core::CoreError> {
         let (start, len) = match self.selection {
-            Some((a, b)) => {
-                let (s, e) = if a <= b { (a, b) } else { (b, a) };
-                (s, (e - s + 1).min(max_len as u64) as usize)
-            }
+            Some((a, b)) => (a.min(b), a.max(b) - a.min(b) + 1),
             None => (self.cursor, 1),
         };
-        self.doc.read_vec(start, len).unwrap_or_default()
+        read_up_to(&self.doc, start, len, max_len)
     }
 
     fn refresh_grid(&mut self) {
@@ -14838,6 +14973,8 @@ impl NybbleApp {
                     right_doc,
                     right_label: format!("Target (Right): {}", dp.display()),
                     is_unsaved_diff: false,
+                    is_previous_build: false,
+                    right_change_detected: false,
                     right_renderer,
                     right_rendered_grid,
                     right_top_row,
@@ -16090,6 +16227,45 @@ fn truncate_chars_from_left(s: &str, max_chars: usize) -> String {
     format!("...{tail}")
 }
 
+/// Reads the `len` bytes at `start`, but at most `max_len`. Fails if some are missing because the
+/// file was cut short on disk; without an error, fewer bytes are all there are, as for files in
+/// `/sys` (see [`ByteSource::read_chunk`]).
+fn read_up_to(
+    doc: &Document,
+    start: u64,
+    len: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, nybble_core::CoreError> {
+    let mut bytes = vec![0; len.min(max_len as u64) as usize];
+    let read = doc.read_chunk(start, &mut bytes)?;
+    bytes.truncate(read);
+    Ok(bytes)
+}
+
+/// The text of `err`, which stopped a comparison of `left` with `right` or the export of their
+/// differences. If a file was modified on disk, it says on which side, unless both are `one_file`
+/// with and without its unsaved edits.
+fn comparison_error_text(
+    err: &nybble_core::CoreError,
+    left: &DocumentSnapshot,
+    right: &DocumentSnapshot,
+    one_file: bool,
+) -> String {
+    let mut modified = Vec::new();
+    if !one_file && matches!(err, nybble_core::CoreError::ExternalModification { .. }) {
+        for (side, doc) in [("left", left), ("right", right)] {
+            if let Err(err) = doc.verify_unmodified() {
+                modified.push(format!("{side} {err}"));
+            }
+        }
+    }
+    if modified.is_empty() {
+        err.to_string()
+    } else {
+        modified.join("; ")
+    }
+}
+
 /// The error a copy format returned in place of the copied text, without its `ERROR: ` prefix:
 /// Intel HEX and S-Record addresses are 32 bits, so for data that extends past 4 GiB their
 /// encoders return one `ERROR: ...` line instead of records (see [`format_bytes_at`]).
@@ -16412,6 +16588,7 @@ fn resolve_goto_target(
 struct WindowLayoutFlags {
     has_confirm: bool,
     has_external_banner: bool,
+    has_right_banner: bool,
     has_watch_banner: bool,
     has_diff: bool,
     has_tab_bar: bool,
@@ -16447,6 +16624,9 @@ fn visible_rows_for_window(
         overhead += 38.0;
     }
     if flags.has_external_banner {
+        overhead += 38.0;
+    }
+    if flags.has_right_banner {
         overhead += 38.0;
     }
     if flags.has_watch_banner {
@@ -16798,6 +16978,36 @@ fn with_tooltip<'a>(
         position,
     )
     .gap(4.0)
+    .into()
+}
+
+/// A banner that says that a file changed on disk, with a button that sends `reload` and, if it
+/// has a label, one that keeps the document as it is.
+fn change_banner<'a>(
+    mode: ThemeMode,
+    message: String,
+    reload: Message,
+    keep_label: Option<&'static str>,
+) -> Element<'a, Message> {
+    let keep_button = keep_label.map(|label| {
+        button(text(label).size(12))
+            .style(move |_, s| theme::pill_button(mode, false, s))
+            .on_press(Message::KeepExternalFile)
+    });
+    container(
+        row![
+            text(message).size(13),
+            Space::new().width(Length::Fill),
+            button(text("Reload").size(12))
+                .style(move |_, s| theme::accent_button(mode, s))
+                .on_press(reload),
+            keep_button,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 8])
+    .style(move |_| theme::banner_info(mode))
     .into()
 }
 
@@ -17804,6 +18014,178 @@ color = "signature"
         assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"VERSION_3_FINAL");
     }
 
+    /// What a read of missing bytes fails with after [`cut_short`].
+    const CUT_ERROR: &str =
+        "backing file modified externally (expected 300000 bytes, found 100000 bytes)";
+
+    /// Opens files of 300,000 bytes in tabs. No more than their first 64 KiB are cached by then.
+    fn app_with_long_files(dir: &std::path::Path, names: &[&str]) -> NybbleApp {
+        let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
+        for path in &files {
+            std::fs::write(path, vec![0x11; 300_000]).unwrap();
+        }
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            files,
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app
+    }
+
+    /// Cuts a file short in place, as a program does that starts to rewrite it.
+    fn cut_short(path: impl AsRef<std::path::Path>) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(100_000).unwrap();
+    }
+
+    #[test]
+    fn an_operation_that_fails_offers_to_reload_a_file_that_was_cut_short() {
+        type Failure = fn(&NybbleApp) -> Message;
+        fn why() -> String {
+            CUT_ERROR.to_owned()
+        }
+        let failures: [(&str, Failure); 11] = [
+            ("search", |app| Message::SearchCompleted {
+                generation: app.op_gen,
+                match_len: 1,
+                wrapped: false,
+                result: Err(why()),
+            }),
+            ("Find All", |app| Message::FindAllCompleted {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                results: Err(why()),
+            }),
+            ("Replace All", |app| Message::ReplaceAllMatchesFound {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                replacement: Vec::new(),
+                matches: Err(why()),
+            }),
+            ("custom CRC", |app| Message::CustomCrcComputed {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                width: 32,
+                result: Err(why()),
+            }),
+            ("strings", |app| Message::StringsExtracted {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                result: Err(why()),
+            }),
+            ("statistics", |app| Message::SelectionStatsComputed {
+                generation: app.stats_gen,
+                revision: app.doc.edit_epoch(),
+                start: 0,
+                len: app.doc.len(),
+                stats: Err(why()),
+            }),
+            ("hex dump", |app| Message::HexDumpExportCompleted {
+                generation: app.op_gen,
+                path: "out.txt".into(),
+                bytes_len: app.doc.len(),
+                markdown: false,
+                result: Err(why()),
+            }),
+            ("Save Selection", |app| Message::SaveSelectionCompleted {
+                generation: app.op_gen,
+                path: "out.bin".into(),
+                result: Err(why()),
+            }),
+            ("split", |app| Message::SplitCompleted {
+                generation: app.op_gen,
+                result: Err(why()),
+            }),
+            ("patch export", |app| Message::PatchExportCompleted {
+                generation: app.op_gen,
+                path: "out.bps".into(),
+                format: nybble_core::PatchFormat::Bps,
+                bytes_len: 0,
+                result: Err(why()),
+            }),
+            ("comparison", |app| Message::DiffCompleted {
+                generation: app.diff.as_ref().unwrap().diff_gen,
+                result: Err(why()),
+            }),
+        ];
+        let dir = tempdir().unwrap();
+        for (name, failure) in failures {
+            for is_cut in [false, true] {
+                let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+                let _ = app.update(Message::DiffWithTab(1));
+                let rows = app.grid_config.visible_rows;
+                if is_cut {
+                    cut_short(dir.path().join("a"));
+                }
+                let failure = failure(&app);
+                let _ = app.update(failure);
+                let notice = app.stats_notice.as_deref().unwrap_or_default();
+                let shown = format!("{} | {notice}", app.status_message);
+                assert!(shown.contains(CUT_ERROR), "{name}: {shown}");
+                // Without a change on disk, there is nothing to reload.
+                assert_eq!(app.external_change_detected, is_cut, "{name}");
+                assert_eq!(app.grid_config.visible_rows < rows, is_cut, "{name}");
+                assert!(!app.diff.as_ref().unwrap().right_change_detected, "{name}");
+            }
+        }
+
+        // Up to 256 KiB, the statistics are computed at once.
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        cut_short(dir.path().join("a"));
+        app.selection = Some((90_000, 110_000));
+        let _ = app.refresh_selection_stats();
+        let notice = format!("Stats failed: {CUT_ERROR}");
+        assert_eq!(app.stats_notice, Some(notice));
+        assert!(app.external_change_detected);
+
+        let _ = app.update(Message::ReloadExternalFile);
+        assert!(!app.external_change_detected);
+        assert_eq!(app.doc.len(), 100_000);
+    }
+
+    #[test]
+    fn cancelled_checksums_are_not_shown_as_being_computed() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        let computing = Some("Computing checksums...".to_owned());
+        let result_of = |app: &NybbleApp, stats| Message::SelectionStatsComputed {
+            generation: app.stats_gen,
+            revision: app.doc.edit_epoch(),
+            start: 0,
+            len: app.doc.len(),
+            stats,
+        };
+
+        let _ = app.update(Message::ComputeFileStats);
+        assert_eq!(app.stats_notice, computing);
+        let _ = app.update(Message::CancelActiveOp);
+        assert_eq!(app.stats_notice.as_deref(), Some("Checksums cancelled"));
+        assert_eq!(app.status_message, "Operation cancelled");
+
+        // They can be computed again. Cancel then leaves alone what they came to, whether they
+        // failed or not, and what is shown instead of them.
+        let _ = app.update(Message::ComputeFileStats);
+        assert_eq!(app.stats_notice, computing);
+        let failed = result_of(&app, Err("read error".to_owned()));
+        let _ = app.update(failed);
+        let _ = app.update(Message::CancelActiveOp);
+        let notice = app.stats_notice.as_deref();
+        assert_eq!(notice, Some("Stats failed: read error"));
+
+        let _ = app.update(Message::ComputeFileStats);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let stats = nybble_core::compute_selection_stats(&app.doc, 0, 300_000, &cancel).unwrap();
+        let computed = result_of(&app, Ok(Box::new(stats)));
+        let _ = app.update(computed);
+        let _ = app.update(Message::CancelActiveOp);
+        assert!(app.selection_stats.is_some());
+        assert_eq!(app.stats_notice, None);
+
+        let _ = app.update(Message::ClearFileStats);
+        let _ = app.update(Message::CancelActiveOp);
+        assert_eq!(app.stats_notice, None);
+    }
+
     #[test]
     fn save_completion_after_undo_and_new_edit_keeps_newer_edits() {
         let dir = tempdir().unwrap();
@@ -18133,6 +18515,193 @@ color = "signature"
 
             // Another mode starts it again.
             let _ = app.update(Message::CycleDiffMode);
+        }
+    }
+
+    /// Runs the comparison that `app` has started, which has to fail, and returns its result.
+    fn failed_comparison(app: &NybbleApp) -> Message {
+        let diff = app.diff.as_ref().unwrap();
+        let (left, right) = (app.doc.snapshot(), diff.right_doc.snapshot());
+        let options = nybble_core::DiffOptions::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = nybble_core::diff_sources(&left, &right, options, &cancel, |_| {});
+        let one_file = diff.is_unsaved_diff;
+        let text = super::comparison_error_text(&result.unwrap_err(), &left, &right, one_file);
+        Message::DiffCompleted {
+            generation: diff.diff_gen,
+            result: Err(text),
+        }
+    }
+
+    #[test]
+    fn a_failed_comparison_names_the_file_that_was_cut_short_and_offers_to_reload_it() {
+        let dir = tempdir().unwrap();
+        for (cut, reason) in [
+            (&["a"][..], format!("left {CUT_ERROR}")),
+            (&["b"], format!("right {CUT_ERROR}")),
+            (&["a", "b"], format!("left {CUT_ERROR}; right {CUT_ERROR}")),
+        ] {
+            let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+            let _ = app.update(Message::DiffWithTab(1));
+            for name in cut {
+                cut_short(dir.path().join(name));
+            }
+            let failure = failed_comparison(&app);
+            let _ = app.update(failure);
+            assert_eq!(app.status_message, format!("Diff failed: {reason}"));
+            assert_eq!(app.external_change_detected, cut.contains(&"a"));
+            let is_right_offered = app.diff.as_ref().unwrap().right_change_detected;
+            assert_eq!(is_right_offered, cut.contains(&"b"));
+        }
+    }
+
+    #[test]
+    fn the_right_file_of_a_comparison_can_be_reloaded() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::DiffWithTab(1));
+        let _ = app.update(Message::CycleDiffMode);
+        let _ = app.update(Message::ToggleDiffSyncScroll);
+        let rows = app.grid_config.visible_rows;
+        let diff = app.diff.as_mut().unwrap();
+        let mode = diff.mode;
+        (diff.right_top_row, diff.right_cursor) = (15_000, 250_000);
+        diff.right_selection = Some((250_000, 250_010));
+
+        cut_short(dir.path().join("b"));
+        let failure = failed_comparison(&app);
+        let _ = app.update(failure);
+        let diff = app.diff.as_ref().unwrap();
+        assert!(diff.right_change_detected && !app.external_change_detected);
+        let banner = "Right file changed on disk; reload to compare again.";
+        assert_eq!(diff.right_banner_text(), banner);
+        assert!(
+            app.grid_config.visible_rows < rows,
+            "no room for the banner"
+        );
+        // It belongs to the tab with the comparison.
+        let _ = app.update(Message::SwitchTab(1));
+        assert!(app.diff.is_none());
+        let _ = app.update(Message::SwitchTab(0));
+
+        let path = dir.path().join("b");
+        let failed_gen = app.diff.as_ref().unwrap().diff_gen;
+        let _ = app.update(Message::ReloadDiffRightFile);
+        let shown = format!("Reloaded {} (100000 B)", path.display());
+        assert_eq!(app.status_message, shown);
+        assert_eq!(app.grid_config.visible_rows, rows);
+        let diff = app.diff.as_ref().unwrap();
+        assert!(!diff.right_change_detected);
+        assert!(diff.is_running() && diff.diff_gen != failed_gen);
+        let label = format!("Target (Right): {}", path.display());
+        assert_eq!((diff.right_doc.len(), &diff.right_label), (100_000, &label));
+        // The view stays where it was, as far as the file still goes.
+        assert_eq!((diff.mode, diff.sync_scroll), (mode, false));
+        assert_eq!((diff.right_cursor, diff.right_selection), (99_999, None));
+        assert_eq!(diff.right_top_row, 100_000_u64.div_ceil(16) - rows as u64);
+
+        // Without the file, the banner stays.
+        cut_short(&path);
+        std::fs::remove_file(&path).unwrap();
+        app.diff.as_mut().unwrap().right_change_detected = true;
+        let _ = app.update(Message::ReloadDiffRightFile);
+        let shown = &app.status_message;
+        assert!(shown.starts_with("Reload failed: "), "{shown}");
+        assert!(app.diff.as_ref().unwrap().right_change_detected);
+    }
+
+    #[test]
+    fn patches_and_merges_offer_to_reload_a_right_file_that_was_cut_short() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::SwitchTab(1));
+        app.doc.overwrite(0, b"unsaved").unwrap();
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(Message::DiffWithTab(1));
+        // The comparison ended before the file was cut short.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let right = nybble_core::SliceSource::from(vec![0x22; 300_000]);
+        let options = nybble_core::DiffOptions {
+            mode: nybble_core::DiffMode::Aligned,
+            ..Default::default()
+        };
+        let compared =
+            nybble_core::diff_sources(&app.doc.snapshot(), &right, options, &cancel, |_| {});
+        let _ = app.update(Message::DiffCompleted {
+            generation: app.diff.as_ref().unwrap().diff_gen,
+            result: Ok(compared.unwrap()),
+        });
+        cut_short(dir.path().join("b"));
+        assert!(!app.diff.as_ref().unwrap().right_change_detected);
+
+        let _ = app.update(Message::DiffMergeHunkToLeft(0));
+        let shown = &app.status_message;
+        assert!(shown.starts_with("Right hunk truncated ("), "{shown}");
+        assert!(!app.doc.is_dirty());
+        let diff = app.diff.as_mut().unwrap();
+        assert!(diff.right_change_detected);
+        let banner = diff.right_banner_text();
+        assert!(banner.ends_with("leaves out the unsaved edits of its tab."));
+
+        diff.right_change_detected = false;
+        let (left, right) = (app.doc.snapshot(), diff.right_doc.snapshot());
+        let result = diff.result.as_ref().unwrap();
+        let ips = nybble_core::PatchFormat::Ips;
+        let exported = nybble_core::export_patch_from_diff(&left, &right, result, ips, &cancel);
+        let text = super::comparison_error_text(&exported.unwrap_err(), &left, &right, false);
+        assert_eq!(text, format!("right {CUT_ERROR}"));
+        let _ = app.update(Message::PatchExportCompleted {
+            generation: app.op_gen,
+            path: dir.path().join("out.ips"),
+            format: ips,
+            bytes_len: 0,
+            result: Err(text),
+        });
+        assert!(app.diff.as_ref().unwrap().right_change_detected);
+        assert!(!app.external_change_detected);
+        // An error with another reason does not blame the file.
+        let other = nybble_core::CoreError::PatchError("too fragmented".to_owned());
+        let text = super::comparison_error_text(&other, &left, &right, false);
+        assert_eq!(text, other.to_string());
+    }
+
+    #[test]
+    fn a_right_side_that_its_path_does_not_hold_is_not_offered_to_reload() {
+        let dir = tempdir().unwrap();
+        // The original of unsaved edits is in the same file as the left side.
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        app.doc.overwrite(0, b"unsaved").unwrap();
+        let _ = app.update(Message::OpenUnsavedDiff);
+        cut_short(dir.path().join("a"));
+        let failure = failed_comparison(&app);
+        let _ = app.update(failure);
+        assert_eq!(app.status_message, format!("Diff failed: {CUT_ERROR}"));
+        assert!(app.external_change_detected);
+        assert!(!app.diff.as_ref().unwrap().right_change_detected);
+
+        // A slice tab has no path, and the path of a previous build holds the current one.
+        for previous_build in [false, true] {
+            let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+            if previous_build {
+                let build = nybble_core::Document::open(dir.path().join("b"), true);
+                app.watch_prev_doc = Some(build.unwrap());
+                let _ = app.update(Message::WatchDiffPrevious);
+            } else {
+                let _ = app.update(Message::SwitchTab(1));
+                app.selection = Some((1, 299_999));
+                let _ = app.update(Message::OpenSelectionInTab);
+                let _ = app.update(Message::SwitchTab(0));
+                let _ = app.update(Message::DiffWithTab(2));
+            }
+            cut_short(dir.path().join("b"));
+            let failure = failed_comparison(&app);
+            let _ = app.update(failure);
+            let shown = format!("Diff failed: right {CUT_ERROR}");
+            assert_eq!(app.status_message, shown);
+            assert!(!app.external_change_detected);
+            assert!(!app.diff.as_ref().unwrap().right_change_detected);
+            let _ = app.update(Message::ReloadDiffRightFile);
+            assert_eq!(app.status_message, shown);
         }
     }
 
@@ -21375,6 +21944,126 @@ verify = { algo = "crc32", start = 0, len = 6 }
         let _ = app.update(Message::ClearFileStats);
         assert!(!app.file_stats_requested);
         assert!(app.selection_stats.is_none());
+    }
+
+    fn copy_shortcut() -> Message {
+        key_press(Key::Character("c".into()), Modifiers::COMMAND)
+    }
+
+    #[test]
+    fn copy_fails_if_selected_bytes_were_cut_off() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        cut_short(dir.path().join("a"));
+        for copy in [
+            copy_shortcut(),
+            Message::CopyAs(nybble_core::CopyFormat::HexDump),
+        ] {
+            // With a selection that goes on behind the end, and with the cursor behind it.
+            for (selection, cursor) in [(Some((99_000, 101_000)), 101_000), (None, 250_000)] {
+                app.external_change_detected = false;
+                (app.selection, app.cursor) = (selection, cursor);
+                let task = app.update(copy.clone());
+                assert_eq!(task.units(), 0, "nothing goes to the clipboard");
+                assert_eq!(app.status_message, format!("Copy failed: {CUT_ERROR}"));
+                assert!(app.external_change_detected);
+            }
+        }
+        // Searching for the selection would search for fewer bytes, too.
+        app.external_change_detected = false;
+        let _ = app.update(Message::SearchSelectedBytes);
+        assert_eq!(app.status_message, format!("Search failed: {CUT_ERROR}"));
+        assert_eq!(app.search_input, "");
+        assert!(app.external_change_detected);
+
+        // What is left can be copied.
+        app.selection = Some((99_990, 99_999));
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.status_message, "Copied 10 byte(s) as SpacedHex");
+
+        // Likewise from the right side of a comparison, whose file has a banner of its own.
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::DiffWithTab(1));
+        cut_short(dir.path().join("b"));
+        let copy = Message::CopyDiffRight(nybble_core::CopyFormat::SpacedHex);
+        app.diff.as_mut().unwrap().right_selection = Some((99_000, 101_000));
+        let task = app.update(copy.clone());
+        assert_eq!(task.units(), 0, "nothing goes to the clipboard");
+        let shown = format!("Copy from Right diff failed: {CUT_ERROR}");
+        assert_eq!(app.status_message, shown);
+        let diff = app.diff.as_mut().unwrap();
+        assert!(diff.right_change_detected && !app.external_change_detected);
+        diff.right_selection = Some((99_990, 99_999));
+        let task = app.update(copy);
+        assert_eq!(task.units(), 1);
+        let shown = "Copied 10 byte(s) from Right diff as SpacedHex";
+        assert_eq!(app.status_message, shown);
+    }
+
+    #[test]
+    fn copy_says_if_it_left_out_part_of_the_selection() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let note = " (capped at 64 KiB; use File -> Export Hex Dump... for full selection)";
+        for (pane, format) in [
+            (ActivePane::Hex, "SpacedHex"),
+            (ActivePane::Ascii, "AsciiText"),
+        ] {
+            app.active_pane = pane;
+            for (last, note) in [(65_535, ""), (65_536, note)] {
+                app.selection = Some((0, last));
+                let task = app.update(copy_shortcut());
+                assert_eq!(task.units(), 1);
+                let shown = format!("Copied 65536 byte(s) as {format}{note}");
+                assert_eq!(app.status_message, shown);
+            }
+        }
+
+        let _ = app.update(Message::DiffWithTab(1));
+        for (last, note) in [(65_535, ""), (65_536, " (capped at 64 KiB)")] {
+            app.diff.as_mut().unwrap().right_selection = Some((0, last));
+            let task = app.update(Message::CopyDiffRight(nybble_core::CopyFormat::SpacedHex));
+            assert_eq!(task.units(), 1);
+            let shown = format!("Copied 65536 byte(s) from Right diff as SpacedHex{note}");
+            assert_eq!(app.status_message, shown);
+        }
+
+        // With nothing to copy, as behind the last byte in Insert mode, the clipboard keeps
+        // what it has.
+        (app.selection, app.cursor) = (None, app.doc.len());
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.status_message, "No bytes available to copy");
+    }
+
+    /// Files in `/sys` hold fewer bytes than their size says, without having been cut short.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_in_sys_can_be_copied() {
+        let path = std::path::PathBuf::from("/sys/devices/system/cpu/online");
+        let Ok(content) = std::fs::read(&path) else {
+            return;
+        };
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path],
+            ..LaunchConfig::default()
+        });
+        if app.doc.len() <= content.len() as u64 {
+            return; // Some sandboxes have a `/sys` of their own.
+        }
+        let _ = app.update(Message::SelectAll);
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 1);
+        let shown = format!("Copied {} byte(s) as SpacedHex", content.len());
+        assert_eq!(app.status_message, shown);
+        assert!(!app.external_change_detected);
+
+        // Behind them, there is nothing.
+        (app.selection, app.cursor) = (None, content.len() as u64);
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.status_message, "No bytes available to copy");
     }
 
     #[test]
