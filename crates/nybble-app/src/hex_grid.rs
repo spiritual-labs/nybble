@@ -473,7 +473,9 @@ impl Default for GlyphAtlas {
 pub struct HexGridRenderer {
     atlas: GlyphAtlas,
     scratch: Vec<u8>,
+    /// Bytes of the visible window, valid only where `readable` says so.
     row_buf: Vec<u8>,
+    readable: Vec<bool>,
     window_span_indices: Vec<usize>,
     window_diff_indices: Vec<usize>,
 }
@@ -484,6 +486,7 @@ impl HexGridRenderer {
             atlas: GlyphAtlas::new(),
             scratch: Vec::new(),
             row_buf: Vec::new(),
+            readable: Vec::new(),
             window_span_indices: Vec::new(),
             window_diff_indices: Vec::new(),
         }
@@ -663,16 +666,14 @@ impl HexGridRenderer {
                 TextEncoding::Utf16Le | TextEncoding::Utf16Be
             ));
         self.row_buf.resize(fetch_bytes, 0);
-        let read_len = if start_offset < doc_len {
-            source.read_at(start_offset, &mut self.row_buf).unwrap_or(0)
-        } else {
-            0
-        };
+        read_window(source, start_offset, &mut self.row_buf, &mut self.readable);
 
         let sel_norm = state
             .selection
             .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
-        let win_end = start_offset.saturating_add(read_len.min(window_bytes) as u64);
+        let win_end = start_offset
+            .saturating_add(window_bytes as u64)
+            .min(doc_len);
         let span_upper = spans.partition_point(|s| s.start < win_end);
         self.window_span_indices.clear();
         for (idx, span) in spans[..span_upper].iter().enumerate() {
@@ -825,7 +826,6 @@ impl HexGridRenderer {
                     continue;
                 }
 
-                let b = self.row_buf[byte_idx];
                 let is_dirty = is_dirty_offset(overlays.dirty_ranges, byte_off);
                 let bm_color = bookmark_at_offset(overlays.bookmarks, byte_off);
                 let dark_theme = palette.bg[0] < 128;
@@ -1095,6 +1095,27 @@ impl HexGridRenderer {
                 }
 
                 // 4. Glyphs (hex pair + optional text column)
+                if !self.readable[byte_idx] {
+                    // There is no byte to show, so the text column stays blank.
+                    let color = if is_cursor {
+                        palette.cursor_text
+                    } else {
+                        palette.byte_zero
+                    };
+                    self.draw_str(
+                        w,
+                        h,
+                        hex_x,
+                        glyph_y,
+                        "--",
+                        color,
+                        is_cursor,
+                        config.cell_w,
+                        raster_h,
+                    );
+                    continue;
+                }
+                let b = self.row_buf[byte_idx];
                 let hex_color = if is_cursor {
                     palette.cursor_text
                 } else if is_dirty {
@@ -1135,7 +1156,8 @@ impl HexGridRenderer {
                 );
 
                 if config.show_text_column {
-                    let next_b = (byte_idx + 1 < read_len).then(|| self.row_buf[byte_idx + 1]);
+                    let next_b = (self.readable.get(byte_idx + 1) == Some(&true))
+                        .then(|| self.row_buf[byte_idx + 1]);
                     let (text_ch, text_printable) =
                         decode_text_cell(config.text_encoding, byte_off, b, next_b, doc_len);
                     let asc_color = if text_printable {
@@ -1449,6 +1471,26 @@ impl<Message> canvas::Program<Message> for HexGridCanvas<'_, Message> {
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
+/// Reads the bytes from `offset` on into `buf`, and marks those that could be read in `readable`.
+/// The others keep what `buf` held before, which must not be shown.
+///
+/// Bytes are missing if the file was cut short on disk since it was opened, or if it holds fewer
+/// than its size says, as files in `/sys` do. Unsaved edits can follow them, so reading goes on
+/// behind each missing byte. After an I/O error it stops: more attempts could each take seconds.
+fn read_window(source: &dyn ByteSource, offset: u64, buf: &mut [u8], readable: &mut Vec<bool>) {
+    readable.clear();
+    readable.resize(buf.len(), false);
+    let promised = source.len().saturating_sub(offset).min(buf.len() as u64) as usize;
+    let mut pos = 0;
+    while pos < promised {
+        let Ok(read) = source.read_at(offset + pos as u64, &mut buf[pos..promised]) else {
+            break;
+        };
+        readable[pos..pos + read].fill(true);
+        pos += read + 1;
+    }
+}
+
 #[inline]
 fn is_dirty_offset(dirty_ranges: &[(u64, u64)], offset: u64) -> bool {
     let idx = dirty_ranges.partition_point(|r| r.0 <= offset);
@@ -1718,10 +1760,56 @@ fn blend_rect(
 
 #[cfg(test)]
 mod tests {
-    use nybble_core::{ByteSource, DiffKind, EditMode, SliceSource};
+    use nybble_core::{ByteSource, CoreError, DiffKind, Document, EditMode, SliceSource};
     use nybble_formats::{ColorTag, RegionSpan};
 
-    use super::{ActivePane, DiffSpan, HexGridConfig, HexGridRenderer, HexGridState};
+    use super::{
+        ActivePane, DiffSpan, HexGridConfig, HexGridRenderer, HexGridState, RenderedGrid,
+        TextEncoding,
+    };
+
+    const TOP: HexGridState = HexGridState {
+        top_row: 0,
+        cursor: 0,
+        selection: None,
+        active_pane: ActivePane::Hex,
+        nibble_low: false,
+        edit_mode: EditMode::Overwrite,
+    };
+
+    /// Holds fewer bytes than its length says, like files in `/sys` or one that was cut short.
+    struct Short {
+        bytes: Vec<u8>,
+        len: u64,
+    }
+
+    impl ByteSource for Short {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+            self.bytes.read_at(offset, buf)
+        }
+    }
+
+    /// Returns the pixels of the byte at `offset` in the hex or the text column.
+    fn cell(grid: &RenderedGrid, cfg: &HexGridConfig, offset: usize, pane: ActivePane) -> Vec<u8> {
+        let (row, col) = (offset / cfg.bytes_per_row, offset % cfg.bytes_per_row);
+        let (first, chars) = match pane {
+            ActivePane::Hex => (cfg.hex_byte_col(col), 2),
+            ActivePane::Ascii => (cfg.ascii_start_col() + col, 1),
+        };
+        let left = (cfg.pad_x + first * cfg.cell_w) * 4;
+        let top = cfg.pad_y + (row + 1) * cfg.row_height;
+        grid.pixels()
+            .chunks_exact(grid.width as usize * 4)
+            .skip(top)
+            .take(cfg.row_height)
+            .flat_map(|line| &line[left..left + chars * cfg.cell_w * 4])
+            .copied()
+            .collect()
+    }
 
     #[test]
     fn renders_1x_and_2x_hidpi_with_exact_logical_hit_test() {
@@ -1765,6 +1853,155 @@ mod tests {
             renderer.hit_test(asc_lx, ly, &cfg2, 0, src.len()),
             Some((20, ActivePane::Ascii))
         );
+    }
+
+    #[test]
+    fn missing_bytes_are_neither_those_of_the_previous_view_nor_zeros() {
+        // The last byte is the first half of a UTF-16 unit.
+        let short = Short {
+            bytes: b"only 23 bytes are here.".to_vec(),
+            len: 4096,
+        };
+        let previous = SliceSource::from(vec![b'x'; 4096]);
+        for encoding in [
+            TextEncoding::Ascii,
+            TextEncoding::Latin1,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+            TextEncoding::Ebcdic,
+        ] {
+            let mut cfg = HexGridConfig::with_scale(16, 4, 1);
+            cfg.text_encoding = encoding;
+            let fresh = HexGridRenderer::new().render(&short, &[], &cfg, &TOP);
+            let mut renderer = HexGridRenderer::new();
+            renderer.render(&previous, &[], &cfg, &TOP);
+            let after_other = renderer.render(&short, &[], &cfg, &TOP);
+            assert!(fresh.pixels() == after_other.pixels(), "{encoding:?}");
+        }
+
+        let cfg = HexGridConfig::with_scale(16, 4, 1);
+        let mut renderer = HexGridRenderer::new();
+        let grid = renderer.render(&short, &[], &cfg, &TOP);
+        let hex = |grid: &RenderedGrid, offset| cell(grid, &cfg, offset, ActivePane::Hex);
+        let text = |grid: &RenderedGrid, offset| cell(grid, &cfg, offset, ActivePane::Ascii);
+        // The first missing byte, in the row of the last ones that exist, looks like the others,
+        // and like no byte value.
+        let missing = hex(&grid, 23);
+        assert!(missing == hex(&grid, 31));
+        for value in 0..=u8::MAX {
+            let full = renderer.render(&SliceSource::from(vec![value; 64]), &[], &cfg, &TOP);
+            assert!(missing != hex(&full, 23), "looks like {value:02X}");
+        }
+        // Nothing is in the text column, as for a space.
+        let spaces = renderer.render(&SliceSource::from(vec![b' '; 64]), &[], &cfg, &TOP);
+        assert!(text(&grid, 23) == text(&spaces, 23));
+        // The bytes before are shown as ever.
+        let mut padded = short.bytes.clone();
+        padded.resize(64, 0);
+        let full = renderer.render(&SliceSource::from(padded), &[], &cfg, &TOP);
+        for offset in 0..23 {
+            assert!(hex(&grid, offset) == hex(&full, offset), "{offset}");
+            assert!(text(&grid, offset) == text(&full, offset), "{offset}");
+        }
+    }
+
+    #[test]
+    fn a_missing_byte_can_hold_the_cursor_and_overlays() {
+        let short = Short {
+            bytes: vec![0x11; 8],
+            len: 4096,
+        };
+        let cfg = HexGridConfig::with_scale(16, 4, 1);
+        let mut renderer = HexGridRenderer::new();
+        let plain = renderer.render(&short, &[], &cfg, &TOP);
+        let at_cursor = HexGridState { cursor: 40, ..TOP };
+        let selected = HexGridState {
+            selection: Some((40, 44)),
+            ..TOP
+        };
+        let diff_spans = [DiffSpan {
+            start: 40,
+            end: 44,
+            kind: DiffKind::Modified,
+        }];
+        let with_cursor = renderer.render(&short, &[], &cfg, &at_cursor);
+        // The cursor brightens it like any byte. The caret is below the first character only.
+        let bright = super::GridOverlays::default().palette.cursor_text;
+        let pixels = cell(&with_cursor, &cfg, 40, ActivePane::Hex);
+        let mut second_char = pixels.chunks_exact(cfg.cell_w * 4).skip(1).step_by(2);
+        assert!(second_char.any(|line| line.windows(3).any(|rgb| rgb == bright)));
+        let with_selection = renderer.render(&short, &[], &cfg, &selected);
+        let with_diff = renderer.render_with_diff(&short, &[], &diff_spans, &cfg, &TOP);
+        for (name, grid) in [
+            ("cursor", with_cursor),
+            ("selection", with_selection),
+            ("difference", with_diff),
+        ] {
+            for pane in [ActivePane::Hex, ActivePane::Ascii] {
+                let differs = cell(&grid, &cfg, 40, pane) != cell(&plain, &cfg, 40, pane);
+                assert!(differs, "{name} in {pane:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsaved_edits_behind_a_cut_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.bin");
+        std::fs::write(&path, vec![0x11; 64]).unwrap();
+        let mut doc = Document::open(&path, false).unwrap();
+        doc.overwrite(40, b"NEW").unwrap();
+        // Nothing was read yet, so no page of the file is cached.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(20).unwrap();
+
+        let cfg = HexGridConfig::with_scale(16, 4, 1);
+        let mut renderer = HexGridRenderer::new();
+        let grid = renderer.render(&doc, &[], &cfg, &TOP);
+        let mut expected = vec![0x11; 64];
+        expected[40..43].copy_from_slice(b"NEW");
+        let full = renderer.render(&SliceSource::from(expected), &[], &cfg, &TOP);
+        for pane in [ActivePane::Hex, ActivePane::Ascii] {
+            for offset in 0..64 {
+                let same = cell(&grid, &cfg, offset, pane) == cell(&full, &cfg, offset, pane);
+                let exists = offset < 20 || (40..43).contains(&offset);
+                assert_eq!(same, exists, "{offset} in {pane:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reading_the_window_stops_at_an_error() {
+        /// Fails like a disk with a bad sector from the 16th byte on.
+        struct Failing(std::sync::atomic::AtomicUsize);
+
+        impl ByteSource for Failing {
+            fn len(&self) -> u64 {
+                4096
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if offset + buf.len() as u64 > 16 {
+                    return Err(std::io::Error::other("bad sector").into());
+                }
+                buf.fill(0x11);
+                Ok(buf.len())
+            }
+        }
+
+        let source = Failing(0.into());
+        let cfg = HexGridConfig::with_scale(16, 4, 1);
+        let mut renderer = HexGridRenderer::new();
+        renderer.render(&SliceSource::from(vec![0x22; 64]), &[], &cfg, &TOP);
+        let grid = renderer.render(&source, &[], &cfg, &TOP);
+        assert_eq!(source.0.into_inner(), 1);
+        let nothing = Short {
+            bytes: Vec::new(),
+            len: 4096,
+        };
+        let expected = renderer.render(&nothing, &[], &cfg, &TOP);
+        assert!(grid.pixels() == expected.pixels());
     }
 
     #[test]
