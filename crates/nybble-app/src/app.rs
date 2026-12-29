@@ -772,7 +772,8 @@ pub enum Message {
         buckets: Result<Vec<MinimapBucket>, String>,
     },
     RequestSaveSelection,
-    SaveSelectionPicked(u64, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the selection when the dialog was opened.
+    SaveSelectionPicked(u64, (u64, u64), Option<PathBuf>),
     SaveSelectionCompleted {
         generation: u64,
         path: PathBuf,
@@ -871,7 +872,8 @@ pub enum Message {
     RequestExportLayout(LayoutExportFormat),
     ExportLayoutPicked(u64, LayoutExportFormat, Option<PathBuf>),
     RequestExportHexDump,
-    ExportHexDumpPicked(u64, Option<PathBuf>),
+    /// As [`Message::SaveSelectionPicked`], for the whole document if nothing was selected.
+    ExportHexDumpPicked(u64, Option<(u64, u64)>, Option<PathBuf>),
     HexDumpExportCompleted {
         generation: u64,
         path: PathBuf,
@@ -3507,17 +3509,15 @@ impl NybbleApp {
                             .await
                             .map(|f| f.path().to_path_buf())
                     },
-                    move |path| Message::SaveSelectionPicked(doc_id, path),
+                    move |path| Message::SaveSelectionPicked(doc_id, (a, b), path),
                 )
             }
-            Message::SaveSelectionPicked(doc_id, Some(path)) => {
-                if self.refuse_for_another_document(doc_id, "Save selection") {
+            Message::SaveSelectionPicked(doc_id, (a, b), Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Save selection")
+                    || self.refuse_for_another_selection(Some((a, b)), "Save selection")
+                {
                     return Task::none();
                 }
-                let Some((a, b)) = self.selection else {
-                    self.status_message = "No active selection to save".to_owned();
-                    return Task::none();
-                };
                 let (start, end_inclusive) = if a <= b { (a, b) } else { (b, a) };
                 let total = end_inclusive.saturating_sub(start).saturating_add(1);
                 if self.refuse_while_saving_or_replacing("saving the selection") {
@@ -3568,7 +3568,7 @@ impl NybbleApp {
                     }
                 }))
             }
-            Message::SaveSelectionPicked(_, None) => Task::none(),
+            Message::SaveSelectionPicked(_, _, None) => Task::none(),
             Message::SaveSelectionCompleted {
                 generation,
                 path,
@@ -4624,15 +4624,17 @@ impl NybbleApp {
                     self.status_message = "Document is empty; nothing to export".to_owned();
                     return Task::none();
                 }
-                pick_export_hex_dump_task(self.doc_id)
+                pick_export_hex_dump_task(self.doc_id, self.selection)
             }
-            Message::ExportHexDumpPicked(doc_id, Some(dest)) => {
-                if self.refuse_for_another_document(doc_id, "Export Hex Dump") {
+            Message::ExportHexDumpPicked(doc_id, selection, Some(dest)) => {
+                if self.refuse_for_another_document(doc_id, "Export Hex Dump")
+                    || self.refuse_for_another_selection(selection, "Export Hex Dump")
+                {
                     return Task::none();
                 }
                 self.export_hex_dump_to_file(&dest)
             }
-            Message::ExportHexDumpPicked(_, None) => Task::none(),
+            Message::ExportHexDumpPicked(_, _, None) => Task::none(),
             Message::HexDumpExportCompleted {
                 generation,
                 path,
@@ -13174,6 +13176,20 @@ impl NybbleApp {
         true
     }
 
+    /// Whether `action` is refused because its file dialog was opened for another selection than
+    /// the current one. Edits that move bytes count too: they clear or replace the selection.
+    fn refuse_for_another_selection(
+        &mut self,
+        selection: Option<(u64, u64)>,
+        action: &str,
+    ) -> bool {
+        if selection == self.selection {
+            return false;
+        }
+        self.status_message = format!("{action} cancelled: the selection has changed");
+        true
+    }
+
     fn start_streaming_save(&mut self, path: PathBuf) -> Task<Message> {
         if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before saving again".to_owned();
@@ -15977,7 +15993,7 @@ fn pick_import_ksy_task() -> Task<Message> {
     )
 }
 
-fn pick_export_hex_dump_task(doc_id: u64) -> Task<Message> {
+fn pick_export_hex_dump_task(doc_id: u64, selection: Option<(u64, u64)>) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -15988,7 +16004,7 @@ fn pick_export_hex_dump_task(doc_id: u64) -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |path| Message::ExportHexDumpPicked(doc_id, path),
+        move |path| Message::ExportHexDumpPicked(doc_id, selection, path),
     )
 }
 
@@ -18281,8 +18297,16 @@ color = "signature"
             Message::StartReplaceAll,
             Message::StartExtractStrings,
             Message::ComputeCustomCrc,
-            Message::SaveSelectionPicked(app.doc_id, Some(dir.path().join("selection.bin"))),
-            Message::ExportHexDumpPicked(app.doc_id, Some(dir.path().join("dump.txt"))),
+            Message::SaveSelectionPicked(
+                app.doc_id,
+                (0, 3),
+                Some(dir.path().join("selection.bin")),
+            ),
+            Message::ExportHexDumpPicked(
+                app.doc_id,
+                Some((0, 3)),
+                Some(dir.path().join("dump.txt")),
+            ),
             Message::ExportPatchPicked(
                 app.doc_id,
                 nybble_core::PatchFormat::Ips,
@@ -18934,7 +18958,11 @@ color = "signature"
         app.selection = Some((0, 3));
         for operation in [
             Message::StartFindAll,
-            Message::SaveSelectionPicked(app.doc_id, Some(dir.path().join("selection.bin"))),
+            Message::SaveSelectionPicked(
+                app.doc_id,
+                (0, 3),
+                Some(dir.path().join("selection.bin")),
+            ),
             Message::RequestOpenWorkspace,
             Message::OpenWorkspacePicked(vec![app.doc.edit_epoch()], Some(workspace)),
         ] {
@@ -19997,7 +20025,7 @@ color = "signature"
             ),
             (
                 "Save selection",
-                Message::SaveSelectionPicked(opened_for, picked.clone()),
+                Message::SaveSelectionPicked(opened_for, (0, 0), picked.clone()),
             ),
             (
                 "Split",
@@ -20029,7 +20057,7 @@ color = "signature"
             ),
             (
                 "Export Hex Dump",
-                Message::ExportHexDumpPicked(opened_for, picked.clone()),
+                Message::ExportHexDumpPicked(opened_for, Some((0, 0)), picked.clone()),
             ),
         ] {
             let _ = app.update(answer);
@@ -20042,6 +20070,57 @@ color = "signature"
             assert_eq!(app.doc.path(), Some(dir.path().join("b").as_path()));
         }
         assert_eq!(app.tab_header_info(0), ("a".to_owned(), true, false));
+    }
+
+    #[test]
+    fn save_selection_and_export_hex_dump_refuse_a_changed_selection() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        app.doc.insert(0, b"012345").unwrap();
+        let doc_id = app.doc_id;
+        let picked = Some(dir.path().join("picked"));
+        let save = |selection| Message::SaveSelectionPicked(doc_id, selection, picked.clone());
+        let dump = |selection| Message::ExportHexDumpPicked(doc_id, selection, picked.clone());
+
+        // The same selection, though another tab was active meanwhile, or still none, for the
+        // whole document.
+        for (selected, answer, len) in [
+            (Some((2, 4)), save((2, 4)), 3),
+            (Some((2, 4)), dump(Some((2, 4))), 3),
+            (None, dump(None), 7),
+        ] {
+            app.selection = selected;
+            let _ = app.update(Message::SwitchTab(1));
+            let _ = app.update(Message::SwitchTab(0));
+            let _ = app.update(answer);
+            assert_eq!(app.active_progress.take().unwrap().total, len);
+        }
+
+        // Another range, none any more, or one where there was none.
+        for (selected, action, answer) in [
+            (Some((2, 5)), "Save selection", save((2, 4))),
+            (None, "Save selection", save((2, 4))),
+            (Some((2, 5)), "Export Hex Dump", dump(Some((2, 4)))),
+            (None, "Export Hex Dump", dump(Some((2, 4)))),
+            (Some((2, 4)), "Export Hex Dump", dump(None)),
+        ] {
+            app.selection = selected;
+            let _ = app.update(answer);
+            assert_eq!(
+                app.status_message,
+                format!("{action} cancelled: the selection has changed")
+            );
+            assert!(app.active_progress.is_none());
+        }
+
+        // Undoing the insertion moves the byte that was selected.
+        app.selection = Some((6, 6));
+        let _ = app.update(Message::Undo);
+        let _ = app.update(save((6, 6)));
+        assert_eq!(
+            app.status_message,
+            "Save selection cancelled: the selection has changed"
+        );
     }
 
     #[test]
