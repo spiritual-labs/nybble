@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Open, Compare with File and Load Custom Schema**: these dialogs acted on whichever tab was active when a file was picked, not on the one they were opened in. **Open...** could replace the file in another tab that way, and asked first only if that tab had unsaved edits. If another document is active by then, nothing is opened, compared or loaded now, and the status bar says so, as for the other dialogs since 0.9.2.
 - **Save Selection and Export Hex Dump**: if the selection changed while the dialog was open, the new one was written instead of the one the dialog was opened for, and **Export Hex Dump...** wrote the whole file if nothing was selected any more. Nothing is written now in these cases, and the status bar says so.
+- **Insert File**: **Insert File at Cursor...** and **Insert File Here...** inserted the file where the cursor was when it was picked, even if the cursor had been moved, or an edit had moved the bytes around it, since the dialog was opened. Nothing is inserted now if the cursor has moved or the document has changed, and the status bar says so.
 
 ## [0.9.2] - 2026-12-28
 
