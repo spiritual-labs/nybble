@@ -790,7 +790,8 @@ pub enum Message {
     },
     SplitChunkSizeChanged(String),
     RequestSplitFile,
-    SplitOutDirPicked(u64, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the chunk size when the dialog was opened.
+    SplitOutDirPicked(u64, u64, Option<PathBuf>),
     SplitCompleted {
         generation: u64,
         result: Result<Vec<PathBuf>, String>,
@@ -3675,33 +3676,6 @@ impl NybbleApp {
                 Task::none()
             }
             Message::RequestSplitFile => {
-                match parse_u64_arg(&self.split_chunk_input) {
-                    Ok(sz) if sz > 0 => {}
-                    Ok(_) => {
-                        self.status_message = "Chunk size must be > 0".to_owned();
-                        return Task::none();
-                    }
-                    Err(err) => {
-                        self.status_message =
-                            format!("Chunk size error: {}", status_error_text(&err));
-                        return Task::none();
-                    }
-                }
-                let doc_id = self.doc_id;
-                Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .pick_folder()
-                            .await
-                            .map(|f| f.path().to_path_buf())
-                    },
-                    move |path| Message::SplitOutDirPicked(doc_id, path),
-                )
-            }
-            Message::SplitOutDirPicked(doc_id, Some(out_dir)) => {
-                if self.refuse_for_another_document(doc_id, "Split") {
-                    return Task::none();
-                }
                 let chunk_size = match parse_u64_arg(&self.split_chunk_input) {
                     Ok(sz) if sz > 0 => sz,
                     Ok(_) => {
@@ -3714,6 +3688,25 @@ impl NybbleApp {
                         return Task::none();
                     }
                 };
+                let doc_id = self.doc_id;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .pick_folder()
+                            .await
+                            .map(|f| f.path().to_path_buf())
+                    },
+                    move |path| Message::SplitOutDirPicked(doc_id, chunk_size, path),
+                )
+            }
+            Message::SplitOutDirPicked(doc_id, chunk_size, Some(out_dir)) => {
+                if self.refuse_for_another_document(doc_id, "Split") {
+                    return Task::none();
+                }
+                if parse_u64_arg(&self.split_chunk_input) != Ok(chunk_size) {
+                    self.status_message = "Split cancelled: the chunk size has changed".to_owned();
+                    return Task::none();
+                }
                 if self.refuse_while_saving_or_replacing("splitting the file") {
                     return Task::none();
                 }
@@ -3772,7 +3765,7 @@ impl NybbleApp {
                     }
                 }))
             }
-            Message::SplitOutDirPicked(_, None) => Task::none(),
+            Message::SplitOutDirPicked(_, _, None) => Task::none(),
             Message::SplitCompleted { generation, result } => {
                 if generation != self.op_gen {
                     return Task::none();
@@ -20058,7 +20051,7 @@ color = "signature"
             ),
             (
                 "Split",
-                Message::SplitOutDirPicked(opened_for, picked.clone()),
+                Message::SplitOutDirPicked(opened_for, 65536, picked.clone()),
             ),
             (
                 "Insert file",
@@ -20201,6 +20194,33 @@ color = "signature"
         let _ = app.update(Message::SwitchTab(0));
         let _ = app.update(answer);
         assert_eq!(contents(&app), b"1234NEW5x");
+    }
+
+    #[test]
+    fn split_refuses_a_changed_chunk_size() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a"]);
+        let mut split = |typed: &str| {
+            let _ = app.update(Message::SplitChunkSizeChanged(typed.to_owned()));
+            let _ = app.update(Message::SplitOutDirPicked(
+                app.doc_id,
+                4096,
+                Some(dir.path().to_path_buf()),
+            ));
+            app.active_progress.take().is_some()
+        };
+
+        // The same size, also if it is written in another way.
+        assert!(split("4096") && split("0x1000") && split("4K"));
+
+        // Another one, or one that is being typed.
+        for typed in ["1024", "4", "0", "0x", ""] {
+            assert!(!split(typed), "{typed}");
+        }
+        assert_eq!(
+            app.status_message,
+            "Split cancelled: the chunk size has changed"
+        );
     }
 
     #[test]
