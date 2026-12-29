@@ -2192,6 +2192,7 @@ impl NybbleApp {
                 }
                 if let Some(flag) = self.stats_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
+                    self.stats_notice = Some("Checksums cancelled".to_owned());
                 }
                 if let Some(flag) = self.minimap_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
@@ -3018,6 +3019,7 @@ impl NybbleApp {
                 if generation != self.stats_gen || !self.doc_epoch_is_current(revision) {
                     return Task::none();
                 }
+                self.stats_cancel = None;
                 self.histogram_hover = None;
                 match stats {
                     Ok(s) => {
@@ -18139,6 +18141,49 @@ color = "signature"
         let _ = app.update(Message::ReloadExternalFile);
         assert!(!app.external_change_detected);
         assert_eq!(app.doc.len(), 100_000);
+    }
+
+    #[test]
+    fn cancelled_checksums_are_not_shown_as_being_computed() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        let computing = Some("Computing checksums...".to_owned());
+        let result_of = |app: &NybbleApp, stats| Message::SelectionStatsComputed {
+            generation: app.stats_gen,
+            revision: app.doc.edit_epoch(),
+            start: 0,
+            len: app.doc.len(),
+            stats,
+        };
+
+        let _ = app.update(Message::ComputeFileStats);
+        assert_eq!(app.stats_notice, computing);
+        let _ = app.update(Message::CancelActiveOp);
+        assert_eq!(app.stats_notice.as_deref(), Some("Checksums cancelled"));
+        assert_eq!(app.status_message, "Operation cancelled");
+
+        // They can be computed again. Cancel then leaves alone what they came to, whether they
+        // failed or not, and what is shown instead of them.
+        let _ = app.update(Message::ComputeFileStats);
+        assert_eq!(app.stats_notice, computing);
+        let failed = result_of(&app, Err("read error".to_owned()));
+        let _ = app.update(failed);
+        let _ = app.update(Message::CancelActiveOp);
+        let notice = app.stats_notice.as_deref();
+        assert_eq!(notice, Some("Stats failed: read error"));
+
+        let _ = app.update(Message::ComputeFileStats);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let stats = nybble_core::compute_selection_stats(&app.doc, 0, 300_000, &cancel).unwrap();
+        let computed = result_of(&app, Ok(Box::new(stats)));
+        let _ = app.update(computed);
+        let _ = app.update(Message::CancelActiveOp);
+        assert!(app.selection_stats.is_some());
+        assert_eq!(app.stats_notice, None);
+
+        let _ = app.update(Message::ClearFileStats);
+        let _ = app.update(Message::CancelActiveOp);
+        assert_eq!(app.stats_notice, None);
     }
 
     #[test]
