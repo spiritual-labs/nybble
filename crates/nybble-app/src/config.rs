@@ -66,7 +66,8 @@ impl From<ConfigEditMode> for EditMode {
     }
 }
 
-/// Resource budget preset controlling per-tab page cache, undo depth, and auto-scan caps.
+/// Resource budget preset controlling per-tab page cache, undo depth, auto-scan caps, and the
+/// builds that Watch Mode keeps in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryProfile {
@@ -90,13 +91,13 @@ impl MemoryProfile {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Low => {
-                "4 MiB page cache/tab, 100 undo steps/tab, 8 MiB auto-stats & watch-delta cap"
+                "4 MiB page cache/tab, 100 undo steps/tab, 8 MiB auto-stats & watch-delta cap (2 builds kept/tab)"
             }
             Self::Balanced => {
-                "16 MiB page cache/tab, 1,000 undo steps/tab, 64 MiB auto-stats, 32 MiB watch-delta"
+                "16 MiB page cache/tab, 1,000 undo steps/tab, 64 MiB auto-stats, 32 MiB watch-delta (2 builds kept/tab)"
             }
             Self::High => {
-                "64 MiB page cache/tab, unlimited undo, 128 MiB auto-stats, 64 MiB watch-delta"
+                "64 MiB page cache/tab, unlimited undo, 128 MiB auto-stats, 64 MiB watch-delta (2 builds kept/tab)"
             }
         }
     }
@@ -125,6 +126,9 @@ impl MemoryProfile {
         }
     }
 
+    /// The longest build of a watched file that is compared with the next one. Up to this length,
+    /// the shown and the previous build of each watched tab are kept in memory, besides the page
+    /// cache.
     pub fn max_watch_delta_bytes(self) -> u64 {
         match self {
             Self::Low => 8 * 1024 * 1024,

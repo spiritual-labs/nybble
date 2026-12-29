@@ -504,18 +504,131 @@ pub struct OpProgress {
     pub total: u64,
 }
 
+/// What a patch is exported from, see [`NybbleApp::patch_sides`].
+struct PatchSides {
+    source: DocumentSnapshot,
+    target: DocumentSnapshot,
+    /// The comparison on screen, or `None` to compare again.
+    diff: Option<DiffResult>,
+    /// The sides of Diff vs Prev. The file of one that is not in memory can be overwritten at any
+    /// time, also since the comparison on screen, which is not used then.
+    builds: Vec<Document>,
+}
+
+impl PatchSides {
+    fn export(&self, format: PatchFormat, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+        self.verify_builds()?;
+        let bytes = match &self.diff {
+            Some(diff) => export_patch_from_diff(&self.source, &self.target, diff, format, cancel),
+            None => export_patch(&self.source, &self.target, format, cancel),
+        }
+        .map_err(|e| e.to_string())?;
+        // Again, now that all of them was read.
+        self.verify_builds()?;
+        Ok(bytes)
+    }
+
+    fn verify_builds(&self) -> Result<(), String> {
+        let intact = |build| PreviousBuild::of(build) == PreviousBuild::Intact;
+        if self.builds.iter().all(intact) {
+            Ok(())
+        } else {
+            Err("a build that is not kept in memory was changed on disk".to_owned())
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WatchDeltaSummary {
     reload_seq: usize,
     old_len: u64,
     new_len: u64,
     max_delta_bytes: u64,
+    /// `None` if the builds were not compared, or not yet (see `computing`).
     changed_bytes: Option<u64>,
+    /// Why builds of up to `max_delta_bytes` could not be compared.
+    unavailable: Option<&'static str>,
     hunk_count: usize,
+    /// There are more than `hunk_count` hunks, which `top_regions` leaves out.
+    more_hunks: bool,
     first_change_offset: Option<u64>,
     first_change_len: u64,
     top_regions: Vec<(String, u64)>,
-    computing: bool,
+    /// The [`WatchedBuild::id`] of the new build while it is still being compared.
+    computing: Option<u64>,
+}
+
+impl WatchDeltaSummary {
+    fn not_compared(reload_seq: usize, old_len: u64, new_len: u64, max_delta_bytes: u64) -> Self {
+        Self {
+            reload_seq,
+            old_len,
+            new_len,
+            max_delta_bytes,
+            changed_bytes: None,
+            unavailable: None,
+            hunk_count: 0,
+            more_hunks: false,
+            first_change_offset: None,
+            first_change_len: 0,
+            top_regions: Vec::new(),
+            computing: None,
+        }
+    }
+}
+
+/// The build that a tab in Watch Mode shows. The next build may overwrite the file in place, and
+/// the document of the tab then has only the pages in its cache left of this one, so all of it is
+/// read into memory, up to [`MemoryProfile::max_watch_delta_bytes`].
+struct WatchedBuild {
+    /// From [`next_watched_build_id`], for the result of the task that reads it.
+    id: u64,
+    /// The file as the document opened or saved it. While this keeps it open, no other file can
+    /// get the same [`Document::page_cache_id`].
+    file: Document,
+    copy: BuildCopy,
+}
+
+enum BuildCopy {
+    /// The task that reads it has not reported back.
+    Reading,
+    Kept(Arc<[u8]>),
+    /// The file was changed before all of it was read, or could not be read.
+    Failed,
+}
+
+/// What reading a [`WatchedBuild`] into memory gave.
+#[derive(Debug, Clone)]
+pub(crate) struct WatchedBuildRead {
+    id: u64,
+    /// `None` if it could not be kept.
+    copy: Option<Arc<[u8]>>,
+    /// The comparison with the previous build, if the bar waits for that.
+    delta: Option<WatchDeltaSummary>,
+}
+
+/// How much of the previous build of a watched file can still be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousBuild {
+    /// All of it: it is in memory, or its file was replaced by another one, not overwritten.
+    Intact,
+    /// It is not in memory, and its file grew. The pages in the cache still match the file, but
+    /// the others may have been overwritten too, so only the appended bytes are certain.
+    Grown,
+    /// It is not in memory, and its file was overwritten in place.
+    Overwritten,
+}
+
+impl PreviousBuild {
+    /// `build` is a [`Document::read_only_clone`]. Its file can be overwritten at any time, so this
+    /// has to be asked after all that is used was read from it.
+    fn of(build: &Document) -> Self {
+        match build.external_change() {
+            Ok(ExternalChange::None | ExternalChange::PathChanged) => Self::Intact,
+            Ok(ExternalChange::Appended) => Self::Grown,
+            Ok(ExternalChange::FileModified { .. }) | Err(_) => Self::Overwritten,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -860,10 +973,7 @@ pub enum Message {
     IntegrityDismiss,
     ToggleWatchMode,
     WatchTick,
-    WatchDeltaCompleted {
-        generation: u64,
-        summary: WatchDeltaSummary,
-    },
+    WatchedBuildRead(WatchedBuildRead),
     WatchJumpFirstChange,
     WatchDiffPrevious,
     DismissWatchDelta,
@@ -1112,6 +1222,7 @@ struct TabSnapshot {
     watch_reload_count: usize,
     watch_delta: Option<WatchDeltaSummary>,
     watch_prev_doc: Option<Document>,
+    watched_build: Option<WatchedBuild>,
     bookmarks: Vec<Bookmark>,
     bookmark_input: String,
     bookmark_color: BookmarkColor,
@@ -1140,6 +1251,8 @@ pub struct DiffSession {
     right_doc: Document,
     right_label: String,
     is_unsaved_diff: bool,
+    /// Set for Diff vs Prev: how much of the previous build the last comparison could read.
+    previous_build: Option<PreviousBuild>,
     right_renderer: HexGridRenderer,
     right_rendered_grid: RenderedGrid,
     right_top_row: u64,
@@ -1167,6 +1280,24 @@ impl DiffSession {
     /// was cancelled or failed.
     fn is_running(&self) -> bool {
         self.diff_cancel.is_some()
+    }
+
+    /// The file on the right side, for a workspace to compare with again. `None` if that side is
+    /// not a file of its own.
+    fn right_path(&self) -> Option<&Path> {
+        if self.is_unsaved_diff || self.previous_build.is_some() {
+            return None;
+        }
+        self.right_doc.path()
+    }
+
+    /// What it says over the right side.
+    fn right_title(&self) -> String {
+        let limits = match self.previous_build {
+            Some(PreviousBuild::Grown) => ", only appended bytes compared",
+            _ => "",
+        };
+        format!("{}{limits} — {} B", self.right_label, self.right_doc.len())
     }
 
     /// What the diff toolbar says about the comparison.
@@ -1288,8 +1419,12 @@ pub struct NybbleApp {
     watch_mode: bool,
     watch_reload_count: usize,
     watch_delta: Option<WatchDeltaSummary>,
+    /// What the shown build is compared with: a copy in memory, or the document that was shown
+    /// before if there was none.
     watch_prev_doc: Option<Document>,
-    watch_delta_gen: u64,
+    /// The shown build in Watch Mode, for the comparison with the next one. If it belongs to
+    /// another file than the document (see [`Self::watched_copy`]), it is out of date.
+    watched_build: Option<WatchedBuild>,
     bookmarks: Vec<Bookmark>,
     bookmark_input: String,
     bookmark_color: BookmarkColor,
@@ -1659,7 +1794,7 @@ impl NybbleApp {
             watch_reload_count: 0,
             watch_delta: None,
             watch_prev_doc: None,
-            watch_delta_gen: 0,
+            watched_build: None,
             bookmarks: initial_bookmarks,
             bookmark_input: String::new(),
             bookmark_color: BookmarkColor::Amber,
@@ -1735,7 +1870,11 @@ impl NybbleApp {
                 append_status_note(&mut app.status_message, Some(&note));
             }
         }
-        let mut tasks = vec![app.spawn_parse_task(), app.spawn_minimap_task()];
+        let mut tasks = vec![
+            app.spawn_parse_task(),
+            app.spawn_minimap_task(),
+            app.keep_watched_build(),
+        ];
         if let Some(diff_path) = &cfg.diff {
             match open_regular_file(diff_path, true, page_cache_bytes, None) {
                 Ok(right_doc) => {
@@ -2512,7 +2651,7 @@ impl NybbleApp {
                         self.close_all_modals();
                         self.close_window_or_ask_to_save(id)
                     }
-                    None => Task::none(),
+                    None => self.keep_watched_build(),
                 }
             }
             Message::Undo => self.perform_undo(),
@@ -2643,6 +2782,14 @@ impl NybbleApp {
                 {
                     self.active_progress = None;
                 }
+                if let Some(previous) = &mut diff.previous_build {
+                    *previous = PreviousBuild::of(&diff.right_doc);
+                    if *previous == PreviousBuild::Overwritten {
+                        self.close_diff_session();
+                        self.status_message = self.previous_build_lost_message();
+                        return Task::none();
+                    }
+                }
                 match result {
                     Ok(res) => {
                         let mut left_spans = Vec::with_capacity(res.hunks.len());
@@ -2659,7 +2806,7 @@ impl NybbleApp {
                                 kind: h.kind,
                             });
                         }
-                        let msg = if res.is_identical() {
+                        let mut msg = if res.is_identical() {
                             format!("Diff ({}): files are identical", res.mode_used.label())
                         } else {
                             let trunc = if res.truncated { "+" } else { "" };
@@ -2671,6 +2818,12 @@ impl NybbleApp {
                                 res.differing_bytes
                             )
                         };
+                        if diff.previous_build == Some(PreviousBuild::Grown) {
+                            append_status_note(
+                                &mut msg,
+                                Some("only the appended bytes could be compared"),
+                            );
+                        }
                         diff.left_diff_spans = left_spans;
                         diff.right_diff_spans = right_spans;
                         diff.active_hunk = None;
@@ -4478,6 +4631,7 @@ impl NybbleApp {
                 self.command_palette_open = false;
                 if self.watch_mode {
                     self.watch_mode = false;
+                    self.watched_build = None;
                     if self.watch_delta.is_none() {
                         self.watch_prev_doc = None;
                     }
@@ -4497,15 +4651,8 @@ impl NybbleApp {
                 }
             }
             Message::WatchTick => self.poll_watched_file(),
-            Message::WatchDeltaCompleted {
-                generation,
-                summary,
-            } => {
-                if generation == self.watch_delta_gen {
-                    self.status_message = format_watch_delta_status(&summary);
-                    self.watch_delta = Some(summary);
-                    self.recompute_grid_layout();
-                }
+            Message::WatchedBuildRead(read) => {
+                self.finish_watched_build(read);
                 Task::none()
             }
             Message::WatchJumpFirstChange => {
@@ -4526,12 +4673,20 @@ impl NybbleApp {
                 Task::none()
             }
             Message::WatchDiffPrevious => {
-                if let Some(prev) = self.watch_prev_doc.as_ref().map(|d| d.read_only_clone()) {
-                    self.init_diff_session(prev, "Previous Build (Watch)".to_owned(), false);
-                    return self.spawn_diff_task();
+                let Some(prev) = self.watch_prev_doc.as_ref().map(|d| d.read_only_clone()) else {
+                    self.status_message = "No previous build snapshot recorded yet".to_owned();
+                    return Task::none();
+                };
+                let previous = PreviousBuild::of(&prev);
+                if previous == PreviousBuild::Overwritten {
+                    self.status_message = self.previous_build_lost_message();
+                    return Task::none();
                 }
-                self.status_message = "No previous build snapshot recorded yet".to_owned();
-                Task::none()
+                self.init_diff_session(prev, "Previous Build (Watch)".to_owned(), false);
+                if let Some(diff) = &mut self.diff {
+                    diff.previous_build = Some(previous);
+                }
+                self.spawn_diff_task()
             }
             Message::DismissWatchDelta => {
                 self.watch_delta = None;
@@ -5058,7 +5213,7 @@ impl NybbleApp {
                 .height(Length::Fill);
 
             let right_panel = column![
-                text(format!("{} — {} B", diff.right_label, diff.right_doc.len())).size(12),
+                text(diff.right_title()).size(12),
                 container(right_scroll)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -7249,15 +7404,20 @@ impl NybbleApp {
             .color(muted);
 
         let cached_bytes = self.total_cached_page_bytes() as u64;
+        let mut cache_status = format!(
+            "Live Page Cache: {} across {} open tab(s)",
+            fmt_bytes_human(cached_bytes),
+            self.tab_count()
+        );
+        let kept_build_bytes = self.kept_build_bytes();
+        if kept_build_bytes > 0 {
+            cache_status.push_str(&format!(
+                " | Watched Builds: {}",
+                fmt_bytes_human(kept_build_bytes)
+            ));
+        }
         let cache_status_row = row![
-            text(format!(
-                "Live Page Cache: {} across {} open tab(s)",
-                fmt_bytes_human(cached_bytes),
-                self.tab_count()
-            ))
-            .size(11)
-            .color(muted)
-            .width(Length::Fill),
+            text(cache_status).size(11).color(muted).width(Length::Fill),
             button(text("Free Cache Now").size(11))
                 .padding([3, 10])
                 .style(move |_, s| theme::pill_button(mode, false, s))
@@ -8541,9 +8701,8 @@ impl NybbleApp {
     fn view_watch_delta_banner(&self) -> Option<Element<'_, Message>> {
         let delta = self.watch_delta.as_ref()?;
         let mode = self.theme_mode;
-        let summary = format_watch_delta_brief(delta);
         let mut r = row![
-            text(truncate_chars(&summary, 110)).size(12),
+            text(format_watch_delta_banner(delta)).size(12),
             Space::new().width(Length::Fill),
         ]
         .spacing(6)
@@ -11286,6 +11445,12 @@ impl NybbleApp {
     fn apply_memory_profile_to_all_tabs(&mut self) {
         let page_cache_bytes = self.config.memory_profile.page_cache_bytes();
         let max_undo = self.config.memory_profile.max_undo_steps();
+        let max_build_bytes = self.config.memory_profile.max_watch_delta_bytes();
+        let drop_large_builds = |shown: &mut Option<WatchedBuild>, prev: &mut Option<Document>| {
+            shown.take_if(|build| build.file.len() > max_build_bytes);
+            prev.take_if(|build| is_in_memory(build) && build.len() > max_build_bytes);
+        };
+        drop_large_builds(&mut self.watched_build, &mut self.watch_prev_doc);
         self.doc.set_page_cache_bytes(page_cache_bytes);
         self.doc.set_max_undo_steps(max_undo);
         if let Some(d) = &mut self.diff {
@@ -11299,6 +11464,7 @@ impl NybbleApp {
             .iter_mut()
             .chain(self.tabs_after.iter_mut())
         {
+            drop_large_builds(&mut tab.watched_build, &mut tab.watch_prev_doc);
             tab.doc.set_page_cache_bytes(page_cache_bytes);
             tab.doc.set_max_undo_steps(max_undo);
             if let Some(d) = &mut tab.diff {
@@ -11308,6 +11474,31 @@ impl NybbleApp {
                 prev.set_page_cache_bytes(page_cache_bytes);
             }
         }
+    }
+
+    /// The memory that Watch Mode takes for the shown and previous builds of all tabs, besides
+    /// their page caches.
+    fn kept_build_bytes(&self) -> u64 {
+        let kept = |shown: &Option<WatchedBuild>,
+                    previous: &Option<Document>,
+                    diff: &Option<DiffSession>| {
+            let shown = match shown.as_ref().map(|build| &build.copy) {
+                Some(BuildCopy::Kept(bytes)) => bytes.len(),
+                _ => 0,
+            };
+            // An open Diff vs Prev shares the previous build, or is the last to hold it.
+            let compared = diff.as_ref().filter(|diff| diff.previous_build.is_some());
+            let previous = previous
+                .as_ref()
+                .or(compared.map(|diff| &diff.right_doc))
+                .filter(|build| is_in_memory(build));
+            shown + previous.map_or(0, |build| build.len())
+        };
+        let others = self.tabs_before.iter().chain(&self.tabs_after);
+        others
+            .map(|tab| kept(&tab.watched_build, &tab.watch_prev_doc, &tab.diff))
+            .sum::<u64>()
+            + kept(&self.watched_build, &self.watch_prev_doc, &self.diff)
     }
 
     fn total_cached_page_bytes(&self) -> usize {
@@ -11393,6 +11584,7 @@ impl NybbleApp {
         self.watch_reload_count = 0;
         self.watch_delta = None;
         self.watch_prev_doc = None;
+        self.watched_build = None;
         self.nav_back.clear();
         self.nav_forward.clear();
         let (bookmarks, bookmark_warning) = match self.config_dir.as_deref() {
@@ -12389,6 +12581,7 @@ impl NybbleApp {
             right_doc,
             right_label,
             is_unsaved_diff,
+            previous_build: None,
             right_renderer,
             right_rendered_grid,
             right_top_row,
@@ -12699,19 +12892,40 @@ impl NybbleApp {
         self.after_doc_edit_tasks()
     }
 
-    fn start_patch_export(&mut self, format: PatchFormat, path: PathBuf) -> Task<Message> {
-        let (source_snap, target_snap, cached_diff) = match &self.diff {
-            Some(diff) if !diff.is_unsaved_diff => (
-                self.doc.snapshot(),
-                diff.right_doc.snapshot(),
-                if self.doc_epoch_is_current(diff.diff_left_epoch) {
+    /// What a patch is exported from: the sides of the open comparison, or the saved file and the
+    /// document with its unsaved edits.
+    fn patch_sides(&self) -> PatchSides {
+        match &self.diff {
+            Some(diff) if diff.previous_build.is_some() => {
+                let (shown, previous) = (self.shown_build(), diff.right_doc.read_only_clone());
+                PatchSides {
+                    source: shown.snapshot(),
+                    target: previous.snapshot(),
+                    diff: None,
+                    builds: vec![shown, previous],
+                }
+            }
+            Some(diff) if !diff.is_unsaved_diff => PatchSides {
+                source: self.doc.snapshot(),
+                target: diff.right_doc.snapshot(),
+                diff: if self.doc_epoch_is_current(diff.diff_left_epoch) {
                     diff.result.clone()
                 } else {
                     None
                 },
-            ),
-            _ => (self.doc.original_snapshot(), self.doc.snapshot(), None),
-        };
+                builds: Vec::new(),
+            },
+            _ => PatchSides {
+                source: self.doc.original_snapshot(),
+                target: self.doc.snapshot(),
+                diff: None,
+                builds: Vec::new(),
+            },
+        }
+    }
+
+    fn start_patch_export(&mut self, format: PatchFormat, path: PathBuf) -> Task<Message> {
+        let sides = self.patch_sides();
 
         if self.refuse_while_saving_or_replacing("exporting a patch") {
             return Task::none();
@@ -12726,7 +12940,7 @@ impl NybbleApp {
         self.active_progress = Some(OpProgress {
             label: "Exporting Patch".to_owned(),
             current: 0,
-            total: target_snap.len(),
+            total: sides.target.len(),
         });
         self.status_message = format!("Exporting {} patch...", format.display_name());
 
@@ -12735,17 +12949,7 @@ impl NybbleApp {
                 let (done_tx, done_rx) = oneshot::channel();
                 std::thread::spawn(move || {
                     let mut bytes_len = 0usize;
-                    let patch_res = match &cached_diff {
-                        Some(diff) => export_patch_from_diff(
-                            &source_snap,
-                            &target_snap,
-                            diff,
-                            format,
-                            &cancel,
-                        ),
-                        None => export_patch(&source_snap, &target_snap, format, &cancel),
-                    };
-                    let write_res = match patch_res {
+                    let write_res = match sides.export(format, &cancel) {
                         Ok(bytes) => {
                             bytes_len = bytes.len();
                             write_bytes_atomic(&path, &bytes)
@@ -13085,7 +13289,7 @@ impl NybbleApp {
                     if let Some(action) = self.after_save_action.take() {
                         return self.execute_pending_action(action);
                     }
-                    Task::none()
+                    self.keep_watched_build()
                 }
                 Err(e) => {
                     self.after_save_action = None;
@@ -13642,10 +13846,11 @@ impl NybbleApp {
         }
         let Some(path) = self.doc.path().map(|p| p.to_path_buf()) else {
             self.watch_mode = false;
+            self.watched_build = None;
             return Task::none();
         };
         if !self.probe_external_change() {
-            return Task::none();
+            return self.keep_watched_build();
         }
         if self.doc.is_dirty() {
             if !self.external_change_detected {
@@ -13658,30 +13863,18 @@ impl NybbleApp {
             return Task::none();
         }
 
+        if matches!(self.watched_copy(), Some(BuildCopy::Reading)) {
+            // The next build is compared with this one, so it waits until this one was read.
+            return Task::none();
+        }
+
         let ro = self.doc.read_only();
         let Ok(new_doc) = self.open_doc_with_budget(&path, ro) else {
             return Task::none();
         };
 
-        let prev_doc = self.doc.read_only_clone();
-        let prev_snap = self.doc.snapshot();
-        let new_snap = new_doc.snapshot();
+        let prev_doc = self.take_previous_build();
         let saved_cursor = self.cursor;
-        let max_len = prev_snap.len().max(new_snap.len());
-
-        let regions = if new_snap.len() <= SYNC_WATCH_DELTA_BYTES {
-            let parsed_new = parse_document_for_path(
-                &new_snap,
-                Some(&path),
-                self.explicit_format,
-                self.explicit_schema.as_deref(),
-                &self.schema_registry,
-            );
-            collect_watch_regions(&parsed_new)
-        } else {
-            collect_watch_regions(&self.parsed)
-        };
-
         self.cancel_non_save_ops();
         if self.diff.as_ref().is_some_and(|d| d.is_unsaved_diff) {
             self.close_diff_session();
@@ -13702,54 +13895,258 @@ impl NybbleApp {
         self.results_filter.clear();
         self.results_open = false;
         self.results_filter_focused = false;
-        self.watch_reload_count = self.watch_reload_count.saturating_add(1);
-        self.watch_prev_doc = Some(prev_doc);
-        let reload_seq = self.watch_reload_count;
 
         let max_watch_delta = self.config.memory_profile.max_watch_delta_bytes();
-        if max_len <= SYNC_WATCH_DELTA_BYTES || max_len > max_watch_delta {
-            let summary =
-                compute_watch_delta(reload_seq, &prev_snap, &new_snap, &regions, max_watch_delta);
-            self.status_message = format_watch_delta_status(&summary);
-            self.watch_delta = Some(summary);
-            self.recompute_grid_layout();
-            self.refresh_grid();
-            return self.after_doc_edit_tasks();
-        }
-
-        self.watch_delta_gen = self.watch_delta_gen.saturating_add(1);
-        let generation = self.watch_delta_gen;
-        let placeholder = WatchDeltaSummary {
-            reload_seq,
-            old_len: prev_snap.len(),
-            new_len: new_snap.len(),
-            max_delta_bytes: max_watch_delta,
-            changed_bytes: None,
-            hunk_count: 0,
-            first_change_offset: None,
-            first_change_len: 0,
-            top_regions: Vec::new(),
-            computing: true,
-        };
-        self.status_message = format!(
-            "Reloaded #{} ({}) — computing build delta...",
-            reload_seq,
-            fmt_bytes_human(new_snap.len())
+        let delta = WatchDeltaSummary::not_compared(
+            self.watch_reload_count,
+            prev_doc.len(),
+            self.doc.len(),
+            max_watch_delta,
         );
-        self.watch_delta = Some(placeholder);
+        let compare = delta.old_len.max(delta.new_len) <= max_watch_delta;
+        self.watch_prev_doc = Some(prev_doc);
+        self.watch_delta = Some(delta);
+        let read_task = self.read_watched_build(compare);
+        if let Some(delta) = &self.watch_delta {
+            self.status_message = format_watch_delta_status(delta);
+        }
+        self.show_new_previous_build();
         self.recompute_grid_layout();
         self.refresh_grid();
-        let edit_task = self.after_doc_edit_tasks();
-        let delta_task = Task::perform(
+        Task::batch([self.after_doc_edit_tasks(), read_task])
+    }
+
+    /// The copy of the build that the active tab shows, or `None` if it was not started since the
+    /// document opened its file, which a save, a revert and a reload do again.
+    fn watched_copy(&self) -> Option<&BuildCopy> {
+        self.watched_build
+            .as_ref()
+            .filter(|build| build.file.page_cache_id() == self.doc.page_cache_id())
+            .map(|build| &build.copy)
+    }
+
+    /// The document with its unsaved edits, from memory if possible.
+    fn shown_build(&self) -> Document {
+        match self.watched_copy() {
+            Some(BuildCopy::Kept(bytes)) if !self.doc.is_dirty() => {
+                Document::from_bytes(Arc::clone(bytes), true)
+            }
+            _ => self.doc.read_only_clone(),
+        }
+    }
+
+    /// Returns the build to compare the next one with, and counts the next one.
+    fn take_previous_build(&mut self) -> Document {
+        let not_compared = self
+            .watch_delta
+            .as_ref()
+            .is_some_and(|delta| delta.changed_bytes.is_none());
+        if not_compared
+            && matches!(self.watched_copy(), Some(BuildCopy::Failed))
+            && let Some(prev) = self
+                .watch_prev_doc
+                .take_if(|prev| PreviousBuild::of(prev) == PreviousBuild::Intact)
+        {
+            // The build on screen was changed while it was read, so it was not finished. The next
+            // one takes its place and its number.
+            return prev;
+        }
+        self.watch_reload_count = self.watch_reload_count.saturating_add(1);
+        self.shown_build()
+    }
+
+    /// Goes on with the new previous build if Diff vs Prev is open, or closes it if that was
+    /// overwritten.
+    fn show_new_previous_build(&mut self) {
+        let Some(prev) = self.watch_prev_doc.as_ref().map(|d| d.read_only_clone()) else {
+            return;
+        };
+        let Some(diff) = self.diff.as_mut().filter(|d| d.previous_build.is_some()) else {
+            return;
+        };
+        let previous = PreviousBuild::of(&prev);
+        if previous == PreviousBuild::Overwritten {
+            self.close_diff_session();
+            append_status_note(
+                &mut self.status_message,
+                Some("Diff vs Prev closed: the previous build was overwritten"),
+            );
+            return;
+        }
+        let max_top_row = total_rows_for(prev.len(), self.grid_config.bytes_per_row)
+            .saturating_sub(self.grid_config.visible_rows as u64);
+        diff.right_top_row = diff.right_top_row.min(max_top_row);
+        diff.right_cursor = diff.right_cursor.min(prev.len().saturating_sub(1));
+        diff.right_selection = None;
+        diff.right_selection_anchor = None;
+        diff.right_doc = prev;
+        diff.previous_build = Some(previous);
+        self.refresh_hover();
+        self.refresh_right_grid();
+    }
+
+    fn previous_build_lost_message(&self) -> String {
+        format!(
+            "Cannot compare: the previous build was overwritten in place and not kept in memory \
+             (limit {})",
+            fmt_bytes_human(self.config.memory_profile.max_watch_delta_bytes())
+        )
+    }
+
+    /// Reads the build that the active tab shows into memory if it is watched and that was not
+    /// done yet. This is not left to the next poll after a save, since a tool that runs on every
+    /// save may overwrite the file before that.
+    fn keep_watched_build(&mut self) -> Task<Message> {
+        if !self.watch_mode || self.watched_copy().is_some() {
+            return Task::none();
+        }
+        self.read_watched_build(false)
+    }
+
+    /// Reads the build that the active tab shows into memory if the memory profile allows that,
+    /// and compares it with the previous one for the bar if `compare` is set. Small builds are
+    /// read at once, others in the background.
+    fn read_watched_build(&mut self, compare: bool) -> Task<Message> {
+        self.watched_build = None;
+        let mut len = self.doc.original_len();
+        if len > self.config.memory_profile.max_watch_delta_bytes() {
+            return Task::none();
+        }
+        let id = next_watched_build_id();
+        self.watched_build = Some(WatchedBuild {
+            id,
+            file: self.doc.original_document(),
+            copy: BuildCopy::Reading,
+        });
+        if compare && let Some(delta) = &mut self.watch_delta {
+            delta.computing = Some(id);
+            len = len.max(delta.old_len);
+        }
+        let Some(read) = self.watched_build_reader() else {
+            return Task::none();
+        };
+        if len <= SYNC_WATCH_DELTA_BYTES {
+            self.finish_watched_build(read());
+            return Task::none();
+        }
+        Task::perform(
             async move {
-                compute_watch_delta(reload_seq, &prev_snap, &new_snap, &regions, max_watch_delta)
+                let (done_tx, done_rx) = oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = done_tx.send(read());
+                });
+                // Reloads wait for it, so a read that died without reporting must not go on for
+                // ever.
+                done_rx.await.unwrap_or(WatchedBuildRead {
+                    id,
+                    copy: None,
+                    delta: None,
+                })
             },
-            move |summary| Message::WatchDeltaCompleted {
-                generation,
-                summary,
-            },
+            Message::WatchedBuildRead,
+        )
+    }
+
+    /// The part of [`Self::read_watched_build`] that takes long.
+    fn watched_build_reader(&self) -> Option<impl FnOnce() -> WatchedBuildRead + Send + use<>> {
+        let build = self.watched_build.as_ref()?;
+        let id = build.id;
+        let file = build.file.original_document();
+        let delta = self
+            .watch_delta
+            .as_ref()
+            .filter(|delta| delta.computing == Some(id));
+        let comparison = delta
+            .zip(self.watch_prev_doc.as_ref())
+            .map(|(delta, prev)| {
+                let regions = if file.len() <= SYNC_WATCH_DELTA_BYTES {
+                    collect_watch_regions(&parse_document_for_path(
+                        &file,
+                        file.path(),
+                        self.explicit_format,
+                        self.explicit_schema.as_deref(),
+                        &self.schema_registry,
+                    ))
+                } else {
+                    collect_watch_regions(&self.parsed)
+                };
+                (
+                    delta.reload_seq,
+                    prev.read_only_clone(),
+                    regions,
+                    delta.max_delta_bytes,
+                )
+            });
+        Some(move || {
+            let copy = file.read_original_into_memory();
+            let delta = comparison.map(|(reload_seq, prev, regions, max_delta_bytes)| {
+                let not_compared = |reason| WatchDeltaSummary {
+                    unavailable: Some(reason),
+                    ..WatchDeltaSummary::not_compared(
+                        reload_seq,
+                        prev.len(),
+                        file.len(),
+                        max_delta_bytes,
+                    )
+                };
+                let new = match &copy {
+                    Ok(bytes) => SliceSource::new(Arc::clone(bytes)),
+                    Err(nybble_core::CoreError::ExternalModification { .. }) => {
+                        return not_compared("file changed while it was read");
+                    }
+                    Err(_) => return not_compared("could not read all bytes"),
+                };
+                let delta = compute_watch_delta(reload_seq, &prev, &new, &regions, max_delta_bytes);
+                match PreviousBuild::of(&prev) {
+                    _ if delta.changed_bytes.is_none() => delta,
+                    PreviousBuild::Intact => delta,
+                    PreviousBuild::Grown => not_compared("previous build was not kept in memory"),
+                    PreviousBuild::Overwritten => not_compared("file was overwritten in place"),
+                }
+            });
+            WatchedBuildRead {
+                id,
+                copy: copy.ok(),
+                delta,
+            }
+        })
+    }
+
+    /// Stores what the reader of a watched build found in the tab it is for, which need not be the
+    /// active one any more.
+    fn finish_watched_build(&mut self, read: WatchedBuildRead) {
+        let WatchedBuildRead { id, copy, delta } = read;
+        let others = self
+            .tabs_before
+            .iter_mut()
+            .chain(&mut self.tabs_after)
+            .map(|tab| {
+                (
+                    &mut tab.watched_build,
+                    &mut tab.watch_delta,
+                    &mut tab.status_message,
+                )
+            });
+        let active = (
+            &mut self.watched_build,
+            &mut self.watch_delta,
+            &mut self.status_message,
         );
-        Task::batch([edit_task, delta_task])
+        for (build, shown, status_message) in std::iter::once(active).chain(others) {
+            if let Some(build) = build.as_mut().filter(|build| build.id == id) {
+                build.copy = match &copy {
+                    Some(bytes) => BuildCopy::Kept(Arc::clone(bytes)),
+                    None => BuildCopy::Failed,
+                };
+            }
+            if let Some(shown) = shown.as_mut().filter(|delta| delta.computing == Some(id)) {
+                shown.computing = None;
+                if let Some(delta) = &delta {
+                    *shown = delta.clone();
+                }
+                *status_message = format_watch_delta_status(shown);
+            }
+        }
     }
 
     /// The tab to ask about before unsaved changes are lost, the active one before the others.
@@ -13799,7 +14196,6 @@ impl NybbleApp {
         self.parse_gen = self.parse_gen.saturating_add(1);
         self.stats_gen = self.stats_gen.saturating_add(1);
         self.minimap_gen = self.minimap_gen.saturating_add(1);
-        self.watch_delta_gen = self.watch_delta_gen.saturating_add(1);
         self.active_progress = None;
     }
 
@@ -13854,6 +14250,7 @@ impl NybbleApp {
             ),
             watch_delta: std::mem::replace(&mut self.watch_delta, incoming.watch_delta),
             watch_prev_doc: std::mem::replace(&mut self.watch_prev_doc, incoming.watch_prev_doc),
+            watched_build: std::mem::replace(&mut self.watched_build, incoming.watched_build),
             bookmarks: std::mem::replace(&mut self.bookmarks, incoming.bookmarks),
             bookmark_input: std::mem::replace(&mut self.bookmark_input, incoming.bookmark_input),
             bookmark_color: std::mem::replace(&mut self.bookmark_color, incoming.bookmark_color),
@@ -14429,8 +14826,7 @@ impl NybbleApp {
                 t.explicit_schema_path.as_ref(),
                 t.diff
                     .as_ref()
-                    .filter(|d| !d.is_unsaved_diff)
-                    .and_then(|d| d.right_doc.path())
+                    .and_then(DiffSession::right_path)
                     .map(Path::to_path_buf),
                 &t.bookmarks,
             );
@@ -14446,8 +14842,7 @@ impl NybbleApp {
             self.explicit_schema_path.as_ref(),
             self.diff
                 .as_ref()
-                .filter(|d| !d.is_unsaved_diff)
-                .and_then(|d| d.right_doc.path())
+                .and_then(DiffSession::right_path)
                 .map(Path::to_path_buf),
             &self.bookmarks,
         );
@@ -14463,8 +14858,7 @@ impl NybbleApp {
                 t.explicit_schema_path.as_ref(),
                 t.diff
                     .as_ref()
-                    .filter(|d| !d.is_unsaved_diff)
-                    .and_then(|d| d.right_doc.path())
+                    .and_then(DiffSession::right_path)
                     .map(Path::to_path_buf),
                 &t.bookmarks,
             );
@@ -14838,6 +15232,7 @@ impl NybbleApp {
                     right_doc,
                     right_label: format!("Target (Right): {}", dp.display()),
                     is_unsaved_diff: false,
+                    previous_build: None,
                     right_renderer,
                     right_rendered_grid,
                     right_top_row,
@@ -15732,6 +16127,18 @@ fn next_diff_gen() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A new [`WatchedBuild::id`]. All tabs share the counter, so that the result of a task finds the
+/// one that waits for it.
+fn next_watched_build_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether `doc` holds all of its bytes instead of reading them from a file.
+fn is_in_memory(doc: &Document) -> bool {
+    doc.page_cache_id().is_none()
+}
+
 impl TabSnapshot {
     fn new_empty(
         doc: Document,
@@ -15773,6 +16180,7 @@ impl TabSnapshot {
             watch_reload_count: 0,
             watch_delta: None,
             watch_prev_doc: None,
+            watched_build: None,
             bookmarks: Vec::new(),
             bookmark_input: String::new(),
             bookmark_color: BookmarkColor::Amber,
@@ -16518,26 +16926,17 @@ fn collect_watch_regions(parsed: &ParsedDocument) -> Vec<(u64, u64, String)> {
 
 fn compute_watch_delta(
     reload_seq: usize,
-    prev_snap: &nybble_core::DocumentSnapshot,
-    new_snap: &nybble_core::DocumentSnapshot,
+    prev: &dyn ByteSource,
+    new: &dyn ByteSource,
     regions: &[(u64, u64, String)],
     max_watch_delta_bytes: u64,
 ) -> WatchDeltaSummary {
-    let old_len = prev_snap.len();
-    let new_len = new_snap.len();
+    let old_len = prev.len();
+    let new_len = new.len();
+    let not_compared =
+        WatchDeltaSummary::not_compared(reload_seq, old_len, new_len, max_watch_delta_bytes);
     if old_len.max(new_len) > max_watch_delta_bytes {
-        return WatchDeltaSummary {
-            reload_seq,
-            old_len,
-            new_len,
-            max_delta_bytes: max_watch_delta_bytes,
-            changed_bytes: None,
-            hunk_count: 0,
-            first_change_offset: None,
-            first_change_len: 0,
-            top_regions: Vec::new(),
-            computing: false,
-        };
+        return not_compared;
     }
 
     let cancel = AtomicBool::new(false);
@@ -16546,7 +16945,7 @@ fn compute_watch_delta(
         max_hunks: 4096,
         ..DiffOptions::default()
     };
-    match nybble_core::diff_sources(prev_snap, new_snap, opts, &cancel, |_| {}) {
+    match nybble_core::diff_sources(prev, new, opts, &cancel, |_| {}) {
         Ok(res) => {
             let first_change_offset = res.hunks.first().and_then(|h| {
                 if new_len == 0 {
@@ -16577,30 +16976,16 @@ fn compute_watch_delta(
             top_regions.truncate(3);
 
             WatchDeltaSummary {
-                reload_seq,
-                old_len,
-                new_len,
-                max_delta_bytes: max_watch_delta_bytes,
                 changed_bytes: Some(res.differing_bytes),
                 hunk_count: res.hunks.len(),
+                more_hunks: res.truncated,
                 first_change_offset,
                 first_change_len,
                 top_regions,
-                computing: false,
+                ..not_compared
             }
         }
-        Err(_) => WatchDeltaSummary {
-            reload_seq,
-            old_len,
-            new_len,
-            max_delta_bytes: max_watch_delta_bytes,
-            changed_bytes: None,
-            hunk_count: 0,
-            first_change_offset: None,
-            first_change_len: 0,
-            top_regions: Vec::new(),
-            computing: false,
-        },
+        Err(_) => not_compared,
     }
 }
 
@@ -16616,22 +17001,27 @@ fn format_watch_size_delta(old_len: u64, new_len: u64) -> String {
 
 fn format_watch_delta_brief(delta: &WatchDeltaSummary) -> String {
     let size_part = format_watch_size_delta(delta.old_len, delta.new_len);
-    if delta.computing {
+    if delta.computing.is_some() {
         return format!(
             "Watch #{}: {size_part} | computing delta...",
             delta.reload_seq
         );
     }
+    // Hunks beyond the limit are counted neither here nor per region.
+    let more = if delta.more_hunks { "+" } else { "" };
     let diff_part = match delta.changed_bytes {
         Some(0) if delta.old_len == delta.new_len => {
             "0 B changed (rewritten identically)".to_owned()
         }
-        Some(bytes) => format!("{} hunk(s), {bytes} B changed", delta.hunk_count),
+        Some(bytes) => format!("{}{more} hunk(s), {bytes} B changed", delta.hunk_count),
         None if delta.old_len.max(delta.new_len) > delta.max_delta_bytes => format!(
             "byte delta skipped (>{})",
             fmt_bytes_human(delta.max_delta_bytes)
         ),
-        None => "byte delta unavailable (could not read all bytes)".to_owned(),
+        None => format!(
+            "byte delta unavailable ({})",
+            delta.unavailable.unwrap_or("could not read all bytes")
+        ),
     };
     let region_part = if delta.top_regions.is_empty() {
         String::new()
@@ -16639,7 +17029,7 @@ fn format_watch_delta_brief(delta: &WatchDeltaSummary) -> String {
         let list = delta
             .top_regions
             .iter()
-            .map(|(n, b)| format!("{n} ({b}B)"))
+            .map(|(n, b)| format!("{n} ({b}{more}B)"))
             .collect::<Vec<_>>()
             .join(", ");
         format!(" | Regions: {list}")
@@ -16648,6 +17038,11 @@ fn format_watch_delta_brief(delta: &WatchDeltaSummary) -> String {
         "Watch #{}: {size_part} | {diff_part}{region_part}",
         delta.reload_seq
     )
+}
+
+/// What the bar shows.
+fn format_watch_delta_banner(delta: &WatchDeltaSummary) -> String {
+    truncate_chars(&format_watch_delta_brief(delta), 110)
 }
 
 fn format_watch_delta_status(delta: &WatchDeltaSummary) -> String {
@@ -22437,6 +22832,512 @@ verify = { algo = "crc32", start = 0, len = 4 }
         );
     }
 
+    /// Writes a build over the file at `path` in place, as `cp` does, with a modification time
+    /// that no other build has.
+    fn write_build(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        use std::time::Duration;
+        static SECONDS: super::AtomicU64 = super::AtomicU64::new(1);
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+        let seconds = SECONDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    /// Replaces the file at `path` by a build that was written elsewhere, as `mv` does.
+    fn replace_build(path: &std::path::Path, bytes: &[u8]) {
+        let tmp = path.with_extension("tmp");
+        write_build(&tmp, bytes);
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    /// `build` with the bytes at `offsets` changed, and `appended` more.
+    fn next_build(
+        build: &[u8],
+        offsets: impl IntoIterator<Item = usize>,
+        appended: usize,
+    ) -> Vec<u8> {
+        let mut next = build.to_vec();
+        for offset in offsets {
+            next[offset] ^= 0x55;
+        }
+        next.resize(build.len() + appended, 0xAA);
+        next
+    }
+
+    /// Does what the thread that reads a watched build does, if there is one.
+    fn finish_watched_build(app: &mut NybbleApp) {
+        if matches!(app.watched_copy(), Some(super::BuildCopy::Reading)) {
+            let read = app.watched_build_reader().unwrap();
+            let _ = app.update(Message::WatchedBuildRead(read()));
+        }
+    }
+
+    fn poll_watched_build(app: &mut NybbleApp) {
+        let _ = app.update(Message::WatchTick);
+        finish_watched_build(app);
+    }
+
+    fn watch(path: &std::path::Path, profile: crate::config::MemoryProfile) -> NybbleApp {
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.to_path_buf()],
+            watch: true,
+            ..LaunchConfig::default()
+        });
+        let _ = app.update(Message::SetMemoryProfile(profile));
+        poll_watched_build(&mut app);
+        app
+    }
+
+    /// What the bar says after "Watch #N: ".
+    fn watch_bar(app: &NybbleApp) -> String {
+        let bar = super::format_watch_delta_banner(app.watch_delta.as_ref().unwrap());
+        assert!(bar.chars().count() <= 110 && !bar.ends_with('…'), "{bar}");
+        let start = format!("Watch #{}: ", app.watch_reload_count);
+        bar.strip_prefix(&start).unwrap_or(&bar).to_owned()
+    }
+
+    /// Does what the thread of an open comparison does, and returns what the status bar says.
+    fn finish_diff(app: &mut NybbleApp) -> String {
+        let diff = app.diff.as_ref().unwrap();
+        let options = nybble_core::DiffOptions {
+            mode: diff.mode,
+            ..Default::default()
+        };
+        let (left, right) = (app.doc.snapshot(), diff.right_doc.snapshot());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let _ = app.update(Message::DiffCompleted {
+            generation: diff.diff_gen,
+            result: nybble_core::diff_sources(&left, &right, options, &cancel, |_| {})
+                .map_err(|e| e.to_string()),
+        });
+        app.status_message.clone()
+    }
+
+    /// Whether the patch that is exported from Diff vs Prev makes `previous` from `shown`, or why
+    /// none is.
+    fn patch_leads_back(app: &NybbleApp, shown: &[u8], previous: &[u8]) -> Result<bool, String> {
+        use nybble_core::PatchFormat::Bps;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let patch = app.patch_sides().export(Bps, &cancel)?;
+        let shown = nybble_core::Document::from_bytes(shown.to_vec(), true);
+        let patched = nybble_core::apply_patch(&shown, &patch, Bps).unwrap();
+        Ok(patched == previous)
+    }
+
+    /// Watches a build of `len` bytes, writes the next one, and checks the bar, Diff vs Prev and
+    /// a patch exported from it.
+    fn check_rebuild(
+        (profile, len, changed, appended, bar): &Rebuild,
+        write: fn(&std::path::Path, &[u8]),
+        free_cache: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let old = vec![7; *len];
+        let new = next_build(&old, changed.clone(), *appended);
+        write_build(&path, &old);
+        let mut app = watch(&path, *profile);
+        if free_cache {
+            let _ = app.update(Message::ClearPageCaches);
+        }
+        write(&path, &new);
+        let _ = app.update(Message::WatchTick);
+        if free_cache {
+            let _ = app.update(Message::ClearPageCaches);
+        }
+        finish_watched_build(&mut app);
+        assert_eq!(watch_bar(&app), *bar);
+        let status = format!("Auto-reloaded Watch #1: {bar}");
+        assert!(free_cache || app.status_message == status);
+
+        let _ = app.update(Message::WatchDiffPrevious);
+        let differing = changed.len() + appended;
+        let status = finish_diff(&mut app);
+        let shown = format!(" {differing} differing B");
+        assert!(status.ends_with(&shown), "{bar}: {status}");
+        let previous = &app.diff.as_ref().unwrap().right_doc;
+        assert!(previous.read_vec(0, usize::MAX).unwrap() == old, "{bar}");
+        assert_eq!(patch_leads_back(&app, &new, &old), Ok(true), "{bar}");
+    }
+
+    /// The memory profile, the length, the changed bytes, how many more were appended, and what
+    /// the bar says about them.
+    type Rebuild = (
+        crate::config::MemoryProfile,
+        usize,
+        std::iter::StepBy<std::ops::Range<usize>>,
+        usize,
+        &'static str,
+    );
+
+    fn rebuilds() -> [Rebuild; 4] {
+        use crate::config::MemoryProfile::{Balanced, Low};
+        [
+            // More than the page cache holds.
+            (
+                Low,
+                6_291_456,
+                (1_000_000..6_000_000).step_by(1000),
+                0,
+                "6291456 B (same size) | 4096+ hunk(s), 5000 B changed",
+            ),
+            // In pages that are not read when the file is opened.
+            (
+                Balanced,
+                1_050_000,
+                (1_049_000..1_050_000).step_by(10),
+                0,
+                "1050000 B (same size) | 100 hunk(s), 100 B changed",
+            ),
+            // Not only the appended bytes count.
+            (
+                Balanced,
+                5_000_000,
+                (4_800_000..4_900_000).step_by(1000),
+                1234,
+                "5000000 -> 5001234 B (+1234 B) | 101 hunk(s), 1334 B changed",
+            ),
+            (
+                Balanced,
+                5_000_000,
+                (0..0).step_by(1),
+                1234,
+                "5000000 -> 5001234 B (+1234 B) | 1 hunk(s), 1234 B changed",
+            ),
+        ]
+    }
+
+    #[test]
+    fn watch_mode_compares_builds_of_a_file_that_is_overwritten_in_place() {
+        use crate::config::MemoryProfile::Balanced;
+        let larger: [Rebuild; 2] = [
+            (
+                Balanced,
+                25_165_824,
+                (1_000_000..6_000_000).step_by(1000),
+                0,
+                "25165824 B (same size) | 4096+ hunk(s), 5000 B changed",
+            ),
+            (
+                Balanced,
+                10_000_000,
+                (9_999_000..9_999_001).step_by(1),
+                0,
+                "10000000 B (same size) | 1 hunk(s), 1 B changed",
+            ),
+        ];
+        for rebuild in larger.iter().chain(&rebuilds()) {
+            check_rebuild(rebuild, write_build, false);
+        }
+    }
+
+    #[test]
+    fn watch_mode_compares_builds_without_a_page_cache_or_in_another_file() {
+        for rebuild in &rebuilds() {
+            check_rebuild(rebuild, write_build, true);
+            check_rebuild(rebuild, replace_build, false);
+        }
+    }
+
+    #[test]
+    fn diff_vs_prev_of_builds_too_large_to_keep_is_right_or_says_what_it_cannot_compare() {
+        use crate::config::MemoryProfile::Low;
+        const LOST: &str = "Cannot compare: the previous build was overwritten in place and not \
+                            kept in memory (limit 8.0 MiB)";
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let old = vec![7; 9_000_000];
+        let changed = || (8_000_000..8_100_000).step_by(1000);
+        let refused = || Err("a build that is not kept in memory was changed on disk".to_owned());
+        let grown = "1 hunk(s), 1234 differing B | only the appended bytes could be compared";
+        let open_diff = |new: &[u8], write: fn(&std::path::Path, &[u8])| {
+            write_build(&path, &old);
+            let mut app = watch(&path, Low);
+            write(&path, new);
+            poll_watched_build(&mut app);
+            assert!(watch_bar(&app).ends_with(" | byte delta skipped (>8.0 MiB)"));
+            let _ = app.update(Message::WatchDiffPrevious);
+            app
+        };
+
+        let app = open_diff(&next_build(&old, changed(), 0), write_build);
+        assert!(app.diff.is_none());
+        assert_eq!(app.status_message, LOST);
+
+        for (new, write, shown, title, patch) in [
+            (
+                next_build(&old, changed(), 0),
+                replace_build as fn(&std::path::Path, &[u8]),
+                "100 hunk(s), 100 differing B",
+                "Previous Build (Watch) — 9000000 B",
+                Ok(true),
+            ),
+            (
+                next_build(&old, [], 1234),
+                write_build,
+                grown,
+                "Previous Build (Watch), only appended bytes compared — 9000000 B",
+                refused(),
+            ),
+            // The changed bytes were not cached, so nothing shows that they changed.
+            (
+                next_build(&old, changed(), 1234),
+                write_build,
+                grown,
+                "Previous Build (Watch), only appended bytes compared — 9000000 B",
+                refused(),
+            ),
+        ] {
+            let mut app = open_diff(&new, write);
+            assert_eq!(finish_diff(&mut app), format!("Diff (Aligned): {shown}"));
+            assert_eq!(app.diff.as_ref().unwrap().right_title(), title);
+            assert_eq!(patch_leads_back(&app, &new, &old), patch);
+            // A restored session would compare the file with itself.
+            assert_eq!(app.build_workspace_file().tabs[0].diff_path, None);
+        }
+
+        // A build that was moved away can still be overwritten later.
+        write_build(&path, &old);
+        let mut app = watch(&path, Low);
+        let backup = dir.path().join("backup.bin");
+        std::fs::rename(&path, &backup).unwrap();
+        let new = next_build(&old, changed(), 0);
+        write_build(&path, &new);
+        poll_watched_build(&mut app);
+        let _ = app.update(Message::WatchDiffPrevious);
+        assert!(finish_diff(&mut app).ends_with(" 100 differing B"));
+        write_build(&backup, &new);
+        assert_eq!(patch_leads_back(&app, &new, &old), refused());
+        let _ = app.update(Message::CycleDiffMode);
+        assert_eq!(finish_diff(&mut app), LOST);
+        assert!(app.diff.is_none());
+    }
+
+    #[test]
+    fn an_open_diff_vs_prev_goes_on_with_the_new_previous_build() {
+        use crate::config::MemoryProfile::{Balanced, Low};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let builds = [vec![1; 90_000], vec![2; 1000], vec![3; 1000]];
+        write_build(&path, &builds[0]);
+        let mut app = watch(&path, Balanced);
+        write_build(&path, &builds[1]);
+        poll_watched_build(&mut app);
+        let _ = app.update(Message::WatchDiffPrevious);
+        let _ = app.update(Message::CycleDiffMode);
+        let diff = app.diff.as_mut().unwrap();
+        let mode = diff.mode;
+        (diff.right_top_row, diff.right_cursor) = (1000, 89_999);
+        assert_eq!(patch_leads_back(&app, &builds[1], &builds[0]), Ok(true));
+
+        write_build(&path, &builds[2]);
+        poll_watched_build(&mut app);
+        let diff = app.diff.as_ref().unwrap();
+        assert_eq!(diff.right_doc.read_vec(0, 2000).unwrap(), builds[1]);
+        assert!(diff.mode == mode && diff.right_top_row < 1000 && diff.right_cursor == 999);
+        assert!(finish_diff(&mut app).ends_with(" 1000 differing B"));
+        assert_eq!(patch_leads_back(&app, &builds[2], &builds[1]), Ok(true));
+
+        // Its left side is the document, with the unsaved edits.
+        app.doc.overwrite(5, b"edit").unwrap();
+        let edited = app.doc.read_vec(0, 2000).unwrap();
+        assert_eq!(patch_leads_back(&app, &edited, &builds[1]), Ok(true));
+
+        // It ends where the previous build is lost.
+        let old = vec![7; 9_000_000];
+        write_build(&path, &old);
+        let mut app = watch(&path, Low);
+        replace_build(&path, &old);
+        poll_watched_build(&mut app);
+        let _ = app.update(Message::WatchDiffPrevious);
+        write_build(&path, &next_build(&old, [8_000_000], 0));
+        poll_watched_build(&mut app);
+        assert!(app.diff.is_none());
+        assert_eq!(
+            app.status_message,
+            "Auto-reloaded Watch #2: 9000000 B (same size) | byte delta skipped (>8.0 MiB) | \
+             Diff vs Prev closed: the previous build was overwritten"
+        );
+    }
+
+    #[test]
+    fn builds_that_change_while_they_are_read_are_not_compared() {
+        use crate::config::MemoryProfile::Balanced;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let old = vec![7; 5_000_000];
+        let boot = || {
+            write_build(&path, &old);
+            let (app, _) = NybbleApp::boot(LaunchConfig {
+                files: vec![path.clone()],
+                watch: true,
+                ..LaunchConfig::default()
+            });
+            app
+        };
+
+        for (new, expected) in [
+            (
+                next_build(&old, [4_900_000], 0),
+                "5000000 B (same size) | byte delta unavailable (file was overwritten in place)",
+            ),
+            (
+                next_build(&old, [], 1234),
+                "5000000 -> 5001234 B (+1234 B) | 1 hunk(s), 1234 B changed",
+            ),
+        ] {
+            let mut app = boot();
+            let read = app.watched_build_reader().unwrap();
+            write_build(&path, &new);
+            // The reload waits until it is known whether the first build could be read.
+            let _ = app.update(Message::WatchTick);
+            assert_eq!(app.watch_reload_count, 0);
+            let _ = app.update(Message::WatchedBuildRead(read()));
+            poll_watched_build(&mut app);
+            assert_eq!(watch_bar(&app), expected);
+        }
+
+        // A build that is still being written gives way to the finished one, which is compared
+        // with the last one that could be read.
+        write_build(&path, &old);
+        let mut app = watch(&path, Balanced);
+        write_build(&path, &next_build(&old, [4_900_000], 0));
+        let _ = app.update(Message::WatchTick);
+        let read = app.watched_build_reader().unwrap();
+        assert_eq!(
+            watch_bar(&app),
+            "5000000 B (same size) | computing delta..."
+        );
+        write_build(&path, &next_build(&old, [4_900_000, 4_950_000], 0));
+        let _ = app.update(Message::WatchedBuildRead(read()));
+        assert_eq!(
+            watch_bar(&app),
+            "5000000 B (same size) | byte delta unavailable (file changed while it was read)"
+        );
+        poll_watched_build(&mut app);
+        assert_eq!(app.watch_reload_count, 1);
+        assert_eq!(
+            watch_bar(&app),
+            "5000000 B (same size) | 2 hunk(s), 2 B changed"
+        );
+
+        // A thread that ends without a result does not stop Watch Mode.
+        write_build(&path, &old);
+        let _ = app.update(Message::WatchTick);
+        let _ = app.update(Message::WatchedBuildRead(super::WatchedBuildRead {
+            id: app.watched_build.as_ref().unwrap().id,
+            copy: None,
+            delta: None,
+        }));
+        assert_eq!(
+            watch_bar(&app),
+            "5000000 B (same size) | byte delta unavailable (could not read all bytes)"
+        );
+        write_build(&path, &next_build(&old, [0], 0));
+        poll_watched_build(&mut app);
+        assert_eq!(app.watch_reload_count, 2);
+        assert!(watch_bar(&app).ends_with(" | 3 hunk(s), 3 B changed"));
+    }
+
+    #[test]
+    fn a_watched_build_is_stored_in_its_tab_even_if_that_was_left() {
+        use crate::config::MemoryProfile::Balanced;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let old = vec![7; 5_000_000];
+        write_build(&path, &old);
+        let mut app = watch(&path, Balanced);
+        write_build(&path, &next_build(&old, [4_900_000], 0));
+        let _ = app.update(Message::WatchTick);
+        let read = app.watched_build_reader().unwrap();
+        let _ = app.update(Message::NewFile);
+        let _ = app.update(Message::WatchedBuildRead(read()));
+        assert!(app.watch_delta.is_none());
+
+        write_build(&path, &next_build(&old, [4_900_000, 4_950_000], 0));
+        let shown = app.tabs_before[0].watch_delta.as_ref().unwrap();
+        assert_eq!(shown.changed_bytes, Some(1));
+        let _ = app.update(Message::SwitchTab(0));
+        finish_watched_build(&mut app);
+        assert_eq!(app.watch_reload_count, 2);
+        assert!(watch_bar(&app).ends_with(" | 1 hunk(s), 1 B changed"));
+    }
+
+    #[test]
+    fn the_next_build_is_compared_with_the_file_as_it_was_last_saved() {
+        use crate::config::MemoryProfile::Balanced;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let old = vec![7; 100_000];
+        let next = next_build(&old, [90_000], 0);
+        for (save, in_place) in [(false, false), (true, true), (true, false)] {
+            write_build(&path, &old);
+            let mut app = watch(&path, Balanced);
+            app.doc.overwrite(5, b"edit").unwrap();
+            if save {
+                let threshold = if in_place { 0 } else { u64::MAX };
+                app.doc.set_in_place_threshold_for_tests(threshold);
+                let _ = app.update(Message::Save);
+                assert_eq!(app.save_in_progress(), !in_place);
+                if !in_place {
+                    finish_save(&mut app, &path);
+                }
+            } else {
+                let _ = app.update(Message::Undo);
+            }
+            // A tool can overwrite the file before it is polled again.
+            write_build(&path, &next);
+            poll_watched_build(&mut app);
+            let expected = match save {
+                true => "100000 B (same size) | 2 hunk(s), 5 B changed",
+                false => "100000 B (same size) | 1 hunk(s), 1 B changed",
+            };
+            assert_eq!(watch_bar(&app), expected, "in place: {in_place}");
+        }
+    }
+
+    #[test]
+    fn watched_builds_take_no_more_memory_than_the_profile_allows() {
+        use crate::config::MemoryProfile::{Balanced, Low};
+        const LEN: u64 = 9_000_000;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("build.bin");
+        let old = vec![7; LEN as usize];
+        write_build(&path, &old);
+        let mut app = watch(&path, Balanced);
+        assert_eq!(app.kept_build_bytes(), LEN);
+        for _ in 0..2 {
+            write_build(&path, &old);
+            poll_watched_build(&mut app);
+            assert_eq!(app.kept_build_bytes(), 2 * LEN);
+        }
+        let _ = app.update(Message::ClearPageCaches);
+        assert_eq!(app.kept_build_bytes(), 2 * LEN);
+
+        // Also in a tab that is not active.
+        let _ = app.update(Message::NewFile);
+        assert_eq!(app.kept_build_bytes(), 2 * LEN);
+        let _ = app.update(Message::SetMemoryProfile(Low));
+        assert_eq!(app.kept_build_bytes(), 0);
+        let _ = app.update(Message::SwitchTab(0));
+        assert!(app.watched_build.is_none() && app.watch_prev_doc.is_none());
+
+        let _ = app.update(Message::SetMemoryProfile(Balanced));
+        poll_watched_build(&mut app);
+        assert_eq!(app.kept_build_bytes(), LEN);
+        write_build(&path, &old);
+        poll_watched_build(&mut app);
+        let _ = app.update(Message::ToggleWatchMode);
+        assert_eq!(app.kept_build_bytes(), LEN, "for Diff vs Prev");
+        let _ = app.update(Message::WatchDiffPrevious);
+        let _ = app.update(Message::DismissWatchDelta);
+        assert_eq!(app.kept_build_bytes(), LEN, "in Diff vs Prev");
+        let _ = app.update(Message::CloseDiff);
+        assert_eq!(app.kept_build_bytes(), 0);
+    }
+
     #[test]
     fn watch_mode_pauses_when_buffer_dirty_and_refuses_untitled_tabs() {
         let mut untitled_app = test_app();
@@ -23204,18 +24105,12 @@ kind = "u32"
         // 6. DismissWatchDelta drops watch_prev_doc and WatchDeltaSummary formats dynamic limit
         app.watch_prev_doc = Some(app.doc.read_only_clone());
         let limit = MemoryProfile::Low.max_watch_delta_bytes();
-        app.watch_delta = Some(super::WatchDeltaSummary {
-            reload_seq: 1,
-            old_len: limit + 1,
-            new_len: limit + 1,
-            max_delta_bytes: limit,
-            changed_bytes: None,
-            hunk_count: 0,
-            first_change_offset: None,
-            first_change_len: 0,
-            top_regions: Vec::new(),
-            computing: false,
-        });
+        app.watch_delta = Some(super::WatchDeltaSummary::not_compared(
+            1,
+            limit + 1,
+            limit + 1,
+            limit,
+        ));
         let brief = super::format_watch_delta_brief(app.watch_delta.as_ref().unwrap());
         assert!(brief.contains("8.0 MiB"));
         let _ = app.update(Message::DismissWatchDelta);

@@ -1393,6 +1393,21 @@ impl Document {
         }
     }
 
+    /// Reads the file that the document was opened from, or saved to last, into memory, as it was
+    /// then and without edits made since. A [`Document::from_bytes`] of the result stays as it is
+    /// when another program overwrites the file in place, whereas a document over the file then
+    /// reads what it has not cached from the new contents.
+    ///
+    /// Fails with [`CoreError::ExternalModification`] if the file was changed since then, unless
+    /// it only grew as far as can be told ([`ExternalChange::Appended`]), and with
+    /// [`CoreError::NoBackingFile`] if the document was not opened from a file.
+    pub fn read_original_into_memory(&self) -> Result<Arc<[u8]>, CoreError> {
+        match &self.backing {
+            Backing::File { file, .. } => file.read_into_memory(),
+            Backing::Memory(_) | Backing::Window(_) => Err(CoreError::NoBackingFile),
+        }
+    }
+
     /// Returns an `O(1)` read-only [`Document`] reflecting the current (possibly edited) state.
     pub fn read_only_clone(&self) -> Self {
         Self {
