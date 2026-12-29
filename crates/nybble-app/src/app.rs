@@ -69,6 +69,8 @@ const MAX_JUMP_HISTORY: usize = 64;
 /// 64 KiB, which the undo history keeps until the document is saved.
 const MAX_REPLACE_ALL_PLACES: usize = 5_000_000;
 const MAX_FIND_ALL_RESULTS: usize = 20_000;
+/// Most bytes that Copy puts on the clipboard.
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 const SYNC_WATCH_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESULTS_RENDERED: usize = 500;
 const SYNC_STATS_THRESHOLD_BYTES: u64 = 256 * 1024;
@@ -2553,8 +2555,18 @@ impl NybbleApp {
                     .selection
                     .map(|(a, b)| a.max(b).saturating_sub(a.min(b)).saturating_add(1))
                     .unwrap_or(1);
-                const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
-                let bytes = self.selected_or_cursor_bytes(MAX_CLIPBOARD_BYTES);
+                let bytes = match self.selected_or_cursor_bytes(MAX_CLIPBOARD_BYTES) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        self.status_message = "No bytes available to copy".to_owned();
+                        return Task::none();
+                    }
+                    Err(err) => {
+                        self.raise_external_change_banner();
+                        self.status_message = format!("Copy failed: {err}");
+                        return Task::none();
+                    }
+                };
                 let start_off = self.selection.map(|(a, b)| a.min(b)).unwrap_or(self.cursor);
                 let base_off = self.base_address.wrapping_add(start_off);
                 let txt = if matches!(fmt, CopyFormat::HexDump | CopyFormat::MarkdownTable) {
@@ -4313,21 +4325,33 @@ impl NybbleApp {
                     return Task::none();
                 };
                 let (start, len) = match diff.right_selection {
-                    Some((a, b)) => {
-                        let s = a.min(b);
-                        let e = a.max(b);
-                        (s, (e - s + 1).min(64 * 1024) as usize)
-                    }
+                    Some((a, b)) => (a.min(b), a.max(b) - a.min(b) + 1),
                     None => (diff.right_cursor, 1),
                 };
-                let bytes = diff.right_doc.read_vec(start, len).unwrap_or_default();
+                let bytes = match read_up_to(&diff.right_doc, start, len, MAX_CLIPBOARD_BYTES) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        self.status_message = "No bytes available to copy".to_owned();
+                        return Task::none();
+                    }
+                    Err(err) => {
+                        self.raise_right_change_banner();
+                        self.status_message = format!("Copy from Right diff failed: {err}");
+                        return Task::none();
+                    }
+                };
                 let txt = format_bytes_at(&bytes, fmt, start);
                 if let Some(err) = copy_format_error(fmt, &txt) {
                     self.status_message = format!("Copy from Right diff as {fmt:?} failed: {err}");
                     return Task::none();
                 }
+                let cap_note = if len > MAX_CLIPBOARD_BYTES as u64 {
+                    " (capped at 64 KiB)"
+                } else {
+                    ""
+                };
                 self.status_message = format!(
-                    "Copied {} byte(s) from Right diff as {:?}",
+                    "Copied {} byte(s) from Right diff as {:?}{cap_note}",
                     bytes.len(),
                     fmt
                 );
@@ -4367,11 +4391,18 @@ impl NybbleApp {
                 self.delete_active_selection()
             }
             Message::SearchSelectedBytes => {
-                let bytes = self.selected_or_cursor_bytes(64);
-                if bytes.is_empty() {
-                    self.status_message = "No bytes available to search".to_owned();
-                    return Task::none();
-                }
+                let bytes = match self.selected_or_cursor_bytes(64) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        self.status_message = "No bytes available to search".to_owned();
+                        return Task::none();
+                    }
+                    Err(err) => {
+                        self.raise_external_change_banner();
+                        self.status_message = format!("Search failed: {err}");
+                        return Task::none();
+                    }
+                };
                 self.search_mode = SearchMode::Hex;
                 self.search_input = format_bytes(&bytes, CopyFormat::SpacedHex);
                 let open_task = self.open_bar(ActiveBar::Search);
@@ -10379,11 +10410,7 @@ impl NybbleApp {
                                 ActivePane::Ascii => CopyFormat::AsciiText,
                                 ActivePane::Hex => CopyFormat::SpacedHex,
                             };
-                            let bytes = self.selected_or_cursor_bytes(64 * 1024);
-                            let txt = format_bytes(&bytes, fmt);
-                            self.status_message =
-                                format!("Copied {} byte(s) as {:?}", bytes.len(), fmt);
-                            return clipboard::write(txt);
+                            return self.update(Message::CopyAs(fmt));
                         }
                         "v" | "V" if grid_focused => {
                             return clipboard::read().map(Message::ClipboardPaste);
@@ -14331,15 +14358,14 @@ impl NybbleApp {
             .saturating_sub(self.grid_config.visible_rows as u64)
     }
 
-    fn selected_or_cursor_bytes(&self, max_len: usize) -> Vec<u8> {
+    /// Reads the first `max_len` bytes of the selection, or the byte at the cursor, like
+    /// [`read_up_to`].
+    fn selected_or_cursor_bytes(&self, max_len: usize) -> Result<Vec<u8>, nybble_core::CoreError> {
         let (start, len) = match self.selection {
-            Some((a, b)) => {
-                let (s, e) = if a <= b { (a, b) } else { (b, a) };
-                (s, (e - s + 1).min(max_len as u64) as usize)
-            }
+            Some((a, b)) => (a.min(b), a.max(b) - a.min(b) + 1),
             None => (self.cursor, 1),
         };
-        self.doc.read_vec(start, len).unwrap_or_default()
+        read_up_to(&self.doc, start, len, max_len)
     }
 
     fn refresh_grid(&mut self) {
@@ -16197,6 +16223,21 @@ fn truncate_chars_from_left(s: &str, max_chars: usize) -> String {
     }
     let tail: String = s.chars().skip(count - max_chars).collect();
     format!("...{tail}")
+}
+
+/// Reads the `len` bytes at `start`, but at most `max_len`. Fails if some are missing because the
+/// file was cut short on disk; without an error, fewer bytes are all there are, as for files in
+/// `/sys` (see [`ByteSource::read_chunk`]).
+fn read_up_to(
+    doc: &Document,
+    start: u64,
+    len: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, nybble_core::CoreError> {
+    let mut bytes = vec![0; len.min(max_len as u64) as usize];
+    let read = doc.read_chunk(start, &mut bytes)?;
+    bytes.truncate(read);
+    Ok(bytes)
 }
 
 /// The text of `err`, which stopped a comparison of `left` with `right` or the export of their
@@ -21858,6 +21899,126 @@ verify = { algo = "crc32", start = 0, len = 6 }
         let _ = app.update(Message::ClearFileStats);
         assert!(!app.file_stats_requested);
         assert!(app.selection_stats.is_none());
+    }
+
+    fn copy_shortcut() -> Message {
+        key_press(Key::Character("c".into()), Modifiers::COMMAND)
+    }
+
+    #[test]
+    fn copy_fails_if_selected_bytes_were_cut_off() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        cut_short(dir.path().join("a"));
+        for copy in [
+            copy_shortcut(),
+            Message::CopyAs(nybble_core::CopyFormat::HexDump),
+        ] {
+            // With a selection that goes on behind the end, and with the cursor behind it.
+            for (selection, cursor) in [(Some((99_000, 101_000)), 101_000), (None, 250_000)] {
+                app.external_change_detected = false;
+                (app.selection, app.cursor) = (selection, cursor);
+                let task = app.update(copy.clone());
+                assert_eq!(task.units(), 0, "nothing goes to the clipboard");
+                assert_eq!(app.status_message, format!("Copy failed: {CUT_ERROR}"));
+                assert!(app.external_change_detected);
+            }
+        }
+        // Searching for the selection would search for fewer bytes, too.
+        app.external_change_detected = false;
+        let _ = app.update(Message::SearchSelectedBytes);
+        assert_eq!(app.status_message, format!("Search failed: {CUT_ERROR}"));
+        assert_eq!(app.search_input, "");
+        assert!(app.external_change_detected);
+
+        // What is left can be copied.
+        app.selection = Some((99_990, 99_999));
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.status_message, "Copied 10 byte(s) as SpacedHex");
+
+        // Likewise from the right side of a comparison, whose file has a banner of its own.
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::DiffWithTab(1));
+        cut_short(dir.path().join("b"));
+        let copy = Message::CopyDiffRight(nybble_core::CopyFormat::SpacedHex);
+        app.diff.as_mut().unwrap().right_selection = Some((99_000, 101_000));
+        let task = app.update(copy.clone());
+        assert_eq!(task.units(), 0, "nothing goes to the clipboard");
+        let shown = format!("Copy from Right diff failed: {CUT_ERROR}");
+        assert_eq!(app.status_message, shown);
+        let diff = app.diff.as_mut().unwrap();
+        assert!(diff.right_change_detected && !app.external_change_detected);
+        diff.right_selection = Some((99_990, 99_999));
+        let task = app.update(copy);
+        assert_eq!(task.units(), 1);
+        let shown = "Copied 10 byte(s) from Right diff as SpacedHex";
+        assert_eq!(app.status_message, shown);
+    }
+
+    #[test]
+    fn copy_says_if_it_left_out_part_of_the_selection() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let note = " (capped at 64 KiB; use File -> Export Hex Dump... for full selection)";
+        for (pane, format) in [
+            (ActivePane::Hex, "SpacedHex"),
+            (ActivePane::Ascii, "AsciiText"),
+        ] {
+            app.active_pane = pane;
+            for (last, note) in [(65_535, ""), (65_536, note)] {
+                app.selection = Some((0, last));
+                let task = app.update(copy_shortcut());
+                assert_eq!(task.units(), 1);
+                let shown = format!("Copied 65536 byte(s) as {format}{note}");
+                assert_eq!(app.status_message, shown);
+            }
+        }
+
+        let _ = app.update(Message::DiffWithTab(1));
+        for (last, note) in [(65_535, ""), (65_536, " (capped at 64 KiB)")] {
+            app.diff.as_mut().unwrap().right_selection = Some((0, last));
+            let task = app.update(Message::CopyDiffRight(nybble_core::CopyFormat::SpacedHex));
+            assert_eq!(task.units(), 1);
+            let shown = format!("Copied 65536 byte(s) from Right diff as SpacedHex{note}");
+            assert_eq!(app.status_message, shown);
+        }
+
+        // With nothing to copy, as behind the last byte in Insert mode, the clipboard keeps
+        // what it has.
+        (app.selection, app.cursor) = (None, app.doc.len());
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.status_message, "No bytes available to copy");
+    }
+
+    /// Files in `/sys` hold fewer bytes than their size says, without having been cut short.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_in_sys_can_be_copied() {
+        let path = std::path::PathBuf::from("/sys/devices/system/cpu/online");
+        let Ok(content) = std::fs::read(&path) else {
+            return;
+        };
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path],
+            ..LaunchConfig::default()
+        });
+        if app.doc.len() <= content.len() as u64 {
+            return; // Some sandboxes have a `/sys` of their own.
+        }
+        let _ = app.update(Message::SelectAll);
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 1);
+        let shown = format!("Copied {} byte(s) as SpacedHex", content.len());
+        assert_eq!(app.status_message, shown);
+        assert!(!app.external_change_detected);
+
+        // Behind them, there is nothing.
+        (app.selection, app.cursor) = (None, content.len() as u64);
+        let task = app.update(copy_shortcut());
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.status_message, "No bytes available to copy");
     }
 
     #[test]
