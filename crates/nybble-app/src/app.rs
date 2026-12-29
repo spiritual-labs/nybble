@@ -671,7 +671,9 @@ pub enum Message {
     DiffRightScrolled(f32),
     DiffRightHovered(Option<Point>),
     RequestExportPatch(PatchFormat),
-    ExportPatchPicked(u64, PatchFormat, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the [`NybbleApp::patch_comparison`] when the
+    /// dialog was opened.
+    ExportPatchPicked(u64, Option<u64>, PatchFormat, Option<PathBuf>),
     PatchExportCompleted {
         generation: u64,
         path: PathBuf,
@@ -2818,14 +2820,18 @@ impl NybbleApp {
                 }
                 Task::none()
             }
-            Message::RequestExportPatch(format) => pick_export_patch_task(self.doc_id, format),
-            Message::ExportPatchPicked(doc_id, format, Some(path)) => {
-                if self.refuse_for_another_document(doc_id, "Patch export") {
+            Message::RequestExportPatch(format) => {
+                pick_export_patch_task(self.doc_id, self.patch_comparison(), format)
+            }
+            Message::ExportPatchPicked(doc_id, comparison, format, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Patch export")
+                    || self.refuse_for_another_comparison(comparison)
+                {
                     return Task::none();
                 }
                 self.start_patch_export(format, path)
             }
-            Message::ExportPatchPicked(_, _, None) => Task::none(),
+            Message::ExportPatchPicked(_, _, _, None) => Task::none(),
             Message::PatchExportCompleted {
                 generation,
                 path,
@@ -13212,6 +13218,29 @@ impl NybbleApp {
         true
     }
 
+    /// The comparison that a patch is exported from: the [`Document::edit_epoch`] of the document
+    /// on its right, which only that one has, or `None` for the active document's unsaved edits.
+    fn patch_comparison(&self) -> Option<u64> {
+        self.diff
+            .as_ref()
+            .filter(|diff| !diff.is_unsaved_diff)
+            .map(|diff| diff.right_doc.edit_epoch())
+    }
+
+    /// Whether a patch export is refused because its file dialog was opened for another
+    /// [`Self::patch_comparison`] than the current one, or for unsaved edits that were saved or
+    /// undone meanwhile, without which the patch would be empty.
+    fn refuse_for_another_comparison(&mut self, comparison: Option<u64>) -> bool {
+        let reason = match self.patch_comparison() {
+            None if comparison.is_some() => "the comparison was closed",
+            None if !self.doc.is_dirty() => "the document has no unsaved edits any more",
+            current if current != comparison => "another comparison is open now",
+            _ => return false,
+        };
+        self.status_message = format!("Patch export cancelled: {reason}");
+        true
+    }
+
     fn start_streaming_save(&mut self, path: PathBuf) -> Task<Message> {
         if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before saving again".to_owned();
@@ -16743,7 +16772,11 @@ fn pick_export_layout_task(doc_id: u64, format: LayoutExportFormat) -> Task<Mess
     )
 }
 
-fn pick_export_patch_task(doc_id: u64, format: PatchFormat) -> Task<Message> {
+fn pick_export_patch_task(
+    doc_id: u64,
+    comparison: Option<u64>,
+    format: PatchFormat,
+) -> Task<Message> {
     Task::perform(
         async move {
             let ext = format.extension();
@@ -16754,7 +16787,7 @@ fn pick_export_patch_task(doc_id: u64, format: PatchFormat) -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |p| Message::ExportPatchPicked(doc_id, format, p),
+        move |p| Message::ExportPatchPicked(doc_id, comparison, format, p),
     )
 }
 
@@ -18331,6 +18364,7 @@ color = "signature"
             ),
             Message::ExportPatchPicked(
                 app.doc_id,
+                None,
                 nybble_core::PatchFormat::Ips,
                 Some(dir.path().join("edits.ips")),
             ),
@@ -20070,6 +20104,7 @@ color = "signature"
                 "Patch export",
                 Message::ExportPatchPicked(
                     opened_for,
+                    None,
                     nybble_core::PatchFormat::Bps,
                     picked.clone(),
                 ),
@@ -20221,6 +20256,66 @@ color = "signature"
             app.status_message,
             "Split cancelled: the chunk size has changed"
         );
+    }
+
+    #[test]
+    fn patch_export_refuses_another_comparison_and_edits_that_are_gone() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let doc_id = app.doc_id;
+        // The length tells the unsaved edits, which lead to 7 bytes, from each comparison.
+        app.doc.insert(0, b"012345").unwrap();
+        let compare = |len| {
+            let path = dir.path().join(format!("{len} bytes"));
+            std::fs::write(&path, vec![b'z'; len]).unwrap();
+            Message::DiffFilePicked(doc_id, Some(path))
+        };
+        let another = Err("another comparison is open now");
+
+        // What happens while a dialog is open, one dialog after the other.
+        for (meanwhile, exported) in [
+            // The unsaved edits are the same whether or not they are shown as a comparison.
+            (vec![Message::OpenUnsavedDiff], Ok(7)),
+            (vec![Message::CloseDiff], Ok(7)),
+            (vec![compare(3)], another),
+            // Neither another tab nor another mode nor an edit makes it another comparison.
+            (vec![Message::SwitchTab(1), Message::SwitchTab(0)], Ok(3)),
+            (
+                vec![Message::CycleDiffMode, Message::ZeroSelectionOrCursor],
+                Ok(3),
+            ),
+            (vec![compare(5)], another),
+            // The same file, which may have changed since it was opened.
+            (vec![compare(5)], another),
+            (vec![Message::CloseDiff], Err("the comparison was closed")),
+            (
+                vec![Message::Save],
+                Err("the document has no unsaved edits any more"),
+            ),
+        ] {
+            let comparison = app.patch_comparison();
+            for message in meanwhile {
+                let _ = app.update(message);
+            }
+            if app.save_in_progress() {
+                finish_save(&mut app, &dir.path().join("a"));
+            }
+            app.active_progress = None;
+            let _ = app.update(Message::ExportPatchPicked(
+                doc_id,
+                comparison,
+                nybble_core::PatchFormat::Bps,
+                Some(dir.path().join("patch")),
+            ));
+            let started = app.active_progress.take().map(|progress| progress.total);
+            assert_eq!(started, exported.ok(), "{}", app.status_message);
+            if let Err(reason) = exported {
+                assert_eq!(
+                    app.status_message,
+                    format!("Patch export cancelled: {reason}")
+                );
+            }
+        }
     }
 
     #[test]
