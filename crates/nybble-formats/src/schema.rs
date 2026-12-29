@@ -1666,11 +1666,33 @@ impl Default for EvalBudget {
 /// A `verify` field that was checked: where its u32 is and in which byte order, and the range its
 /// checksum covers and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CheckedSum {
+pub(crate) struct CheckedSum {
     position: u64,
     little_endian: bool,
     range: std::ops::Range<u64>,
     algo: ChecksumAlgo,
+}
+
+impl CheckedSum {
+    /// The bytes the field should hold for what its range holds in `source`, or `None` if that
+    /// cannot be read.
+    pub(crate) fn expected_bytes(&self, source: &dyn ByteSource) -> Option<Vec<u8>> {
+        let len = self.range.end - self.range.start;
+        let expected = compute_schema_checksum(source, self.range.start, len, self.algo)?;
+        Some(if self.little_endian {
+            expected.to_le_bytes().to_vec()
+        } else {
+            expected.to_be_bytes().to_vec()
+        })
+    }
+
+    /// Where the u32s start that overlap the range: up to 3 bytes before it.
+    pub(crate) fn covered_positions(&self) -> std::ops::Range<u64> {
+        if self.range.is_empty() {
+            return 0..0;
+        }
+        self.range.start.saturating_sub(3)..self.range.end
+    }
 }
 
 /// Why a checksum is left unverified rather than closing a loop (see [`CheckedSums`]).
@@ -1877,6 +1899,12 @@ impl EvalBudget {
             self.gap_steps = Some(MAX_MEASURE_STEPS);
         }
         last.is_some()
+    }
+
+    /// The `verify` field at `position`, if it was checked.
+    pub(crate) fn checked_sum(&self, position: u64) -> Option<&CheckedSum> {
+        let index = *self.checked_sums.by_position.get(&position)?;
+        self.checked_sums.sums.get(index)
     }
 
     /// Notes what the fields read so far lack.

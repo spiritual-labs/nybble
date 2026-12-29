@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Library API**: the new `repair_integrity` repairs issues that `scan_integrity` found, from the inside out and in one undo step, and returns what a new scan finds. `IntegrityIssue::is_same_field` tells whether two issues, such as one from before a repair and one from after it, are about the same field. An `IntegrityIssue` now also holds how its checksum is computed, so it can no longer be created outside the crate.
+
+### Fixed
+- **Integrity check**: with a custom schema whose checksums cover each other, a repair could leave a wrong checksum, or even write one. All repairs were computed before any was written, and nothing was checked afterwards. A checksum that covers a repaired one was therefore wrong in the saved file, although the status bar only said "Saved ..." or "Repaired N integrity issue(s)". Ticked checksums are now computed from the inside out, in one undo step, and then the file is checked again. If that finds a checksum wrong that was not unticked, the list comes back with it before anything is saved, and the status bar says how many unticked ones are still wrong. No bundled schema has checksums (`verify`), so files that only use those were not affected.
+
 ## [0.9.2] - 2026-12-28
 
 This release fixes cases in which Nybble changed the wrong bytes, lost unsaved edits, or reported a result it had not checked. **Replace** could overwrite a selection that was not a match, **Replace All** stopped after 100,000 matches but reported success, and a question or **Save As** could act on another tab than the one it was opened for. `nybble diff` called any two pipes identical, and "Integrity check passed" was also shown for files that had been checked only in part or not at all. Updating from 0.9.1 is recommended.
