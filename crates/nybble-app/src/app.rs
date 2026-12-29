@@ -70,6 +70,9 @@ const MAX_JUMP_HISTORY: usize = 64;
 const MAX_REPLACE_ALL_PLACES: usize = 5_000_000;
 const MAX_FIND_ALL_RESULTS: usize = 20_000;
 const SYNC_WATCH_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+/// For how long later reloads of a watched file go on saying that one cancelled Replace All: the
+/// next one can follow at once, as with a log.
+const REPLACE_ALL_CANCELLED_NOTE_TIME: Duration = Duration::from_secs(10);
 const MAX_RESULTS_RENDERED: usize = 500;
 const SYNC_STATS_THRESHOLD_BYTES: u64 = 256 * 1024;
 /// Most tabs a workspace file may open (the last-session file is exempt): each tab keeps its file
@@ -556,6 +559,8 @@ pub(crate) struct WatchDeltaSummary {
     top_regions: Vec<(String, u64)>,
     /// The [`WatchedBuild::id`] of the new build while it is still being compared.
     computing: Option<u64>,
+    /// When a reload cancelled Replace All, if one did lately.
+    replace_all_cancelled: Option<Instant>,
 }
 
 impl WatchDeltaSummary {
@@ -573,6 +578,7 @@ impl WatchDeltaSummary {
             first_change_len: 0,
             top_regions: Vec::new(),
             computing: None,
+            replace_all_cancelled: None,
         }
     }
 }
@@ -12409,6 +12415,9 @@ impl NybbleApp {
             total,
         });
         self.status_message = "Scanning occurrences for Replace All...".to_owned();
+        if let Some(delta) = &mut self.watch_delta {
+            delta.replace_all_cancelled = None;
+        }
 
         Task::stream(stream::channel(32, async move |mut sender| {
             let (done_tx, done_rx) = oneshot::channel();
@@ -13875,6 +13884,14 @@ impl NybbleApp {
 
         let prev_doc = self.take_previous_build();
         let saved_cursor = self.cursor;
+        let replace_all_cancelled = if self.replace_all_in_progress() {
+            Some(Instant::now())
+        } else {
+            self.watch_delta
+                .as_ref()
+                .and_then(|delta| delta.replace_all_cancelled)
+                .filter(|at| at.elapsed() < REPLACE_ALL_CANCELLED_NOTE_TIME)
+        };
         self.cancel_non_save_ops();
         if self.diff.as_ref().is_some_and(|d| d.is_unsaved_diff) {
             self.close_diff_session();
@@ -13897,12 +13914,15 @@ impl NybbleApp {
         self.results_filter_focused = false;
 
         let max_watch_delta = self.config.memory_profile.max_watch_delta_bytes();
-        let delta = WatchDeltaSummary::not_compared(
-            self.watch_reload_count,
-            prev_doc.len(),
-            self.doc.len(),
-            max_watch_delta,
-        );
+        let delta = WatchDeltaSummary {
+            replace_all_cancelled,
+            ..WatchDeltaSummary::not_compared(
+                self.watch_reload_count,
+                prev_doc.len(),
+                self.doc.len(),
+                max_watch_delta,
+            )
+        };
         let compare = delta.old_len.max(delta.new_len) <= max_watch_delta;
         self.watch_prev_doc = Some(prev_doc);
         self.watch_delta = Some(delta);
@@ -14142,7 +14162,10 @@ impl NybbleApp {
             if let Some(shown) = shown.as_mut().filter(|delta| delta.computing == Some(id)) {
                 shown.computing = None;
                 if let Some(delta) = &delta {
-                    *shown = delta.clone();
+                    *shown = WatchDeltaSummary {
+                        replace_all_cancelled: shown.replace_all_cancelled,
+                        ..delta.clone()
+                    };
                 }
                 *status_message = format_watch_delta_status(shown);
             }
@@ -17040,13 +17063,21 @@ fn format_watch_delta_brief(delta: &WatchDeltaSummary) -> String {
     )
 }
 
-/// What the bar shows.
+/// What the bar shows. That Replace All was cancelled comes first, so that it is never cut off.
 fn format_watch_delta_banner(delta: &WatchDeltaSummary) -> String {
-    truncate_chars(&format_watch_delta_brief(delta), 110)
+    let note = match delta.replace_all_cancelled {
+        Some(_) => "Replace All cancelled | ",
+        None => "",
+    };
+    truncate_chars(&format!("{note}{}", format_watch_delta_brief(delta)), 110)
 }
 
 fn format_watch_delta_status(delta: &WatchDeltaSummary) -> String {
-    format!("Auto-reloaded {}", format_watch_delta_brief(delta))
+    let start = match delta.replace_all_cancelled {
+        Some(_) => "Reload cancelled Replace All, nothing replaced | ",
+        None => "Auto-reloaded ",
+    };
+    format!("{start}{}", format_watch_delta_brief(delta))
 }
 
 fn pick_open_workspace_task(discarded: Vec<u64>) -> Task<Message> {
@@ -23336,6 +23367,65 @@ verify = { algo = "crc32", start = 0, len = 4 }
         assert_eq!(app.kept_build_bytes(), LEN, "in Diff vs Prev");
         let _ = app.update(Message::CloseDiff);
         assert_eq!(app.kept_build_bytes(), 0);
+    }
+
+    #[test]
+    fn a_reload_says_that_it_cancelled_replace_all() {
+        use crate::config::MemoryProfile::Balanced;
+        const CANCELLED: &str = "Reload cancelled Replace All, nothing replaced | Watch ";
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        for len in [1000, 5_000_000] {
+            let log = |appended: usize| next_build(&vec![7; len], [1], appended);
+            write_build(&path, &log(0));
+            let mut app = watch(&path, Balanced);
+            let _ = app.update(Message::SearchInputChanged("52".to_owned()));
+            let _ = app.update(Message::ReplaceInputChanged("00".to_owned()));
+            let _ = app.update(Message::StartReplaceAll);
+            let (generation, revision) = (app.op_gen, app.doc.edit_epoch());
+
+            write_build(&path, &log(1));
+            let _ = app.update(Message::WatchTick);
+            assert!(!app.replace_all_in_progress());
+            assert!(app.status_message.starts_with(CANCELLED));
+            finish_watched_build(&mut app);
+            let bar = format!("{len} -> {} B (+1 B) | 1 hunk(s), 1 B changed", len + 1);
+            assert_eq!(app.status_message, format!("{CANCELLED}#1: {bar}"));
+            assert_eq!(
+                watch_bar(&app),
+                format!("Replace All cancelled | Watch #1: {bar}")
+            );
+            let mut matches = nybble_core::MatchRuns::default();
+            matches.push(nybble_core::SearchMatch { offset: 1, len: 1 });
+            let _ = app.update(Message::ReplaceAllMatchesFound {
+                generation,
+                revision,
+                replacement: vec![0],
+                matches: Ok(matches),
+            });
+            assert!(!app.doc.is_dirty() && app.status_message.starts_with(CANCELLED));
+
+            // The next line of a log can follow before anyone has read that.
+            write_build(&path, &log(2));
+            poll_watched_build(&mut app);
+            assert!(app.status_message.starts_with(CANCELLED));
+            assert!(watch_bar(&app).starts_with("Replace All cancelled | Watch #2: "));
+
+            // It is over once Replace All is started again, which goes on without a reload.
+            let _ = app.update(Message::StartReplaceAll);
+            assert!(watch_bar(&app).starts_with(&format!("{} -> ", len + 1)));
+            let _ = app.update(Message::WatchTick);
+            assert!(app.replace_all_in_progress());
+            finish_replace_all(&mut app, 1);
+            assert_eq!(app.doc.read_vec(0, 3).unwrap(), [7, 0, 7]);
+
+            // With unsaved edits, nothing is reloaded, so Replace All is not cancelled either.
+            let _ = app.update(Message::StartReplaceAll);
+            write_build(&path, &log(3));
+            let _ = app.update(Message::WatchTick);
+            assert!(app.replace_all_in_progress());
+            assert_eq!(app.watch_reload_count, 2);
+        }
     }
 
     #[test]
