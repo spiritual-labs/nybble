@@ -750,6 +750,7 @@ pub enum Message {
         result: Result<u64, String>,
     },
     ReloadExternalFile,
+    ReloadDiffRightFile,
     KeepExternalFile,
     BookmarkInputChanged(String),
     AddBookmark,
@@ -1140,6 +1141,10 @@ pub struct DiffSession {
     right_doc: Document,
     right_label: String,
     is_unsaved_diff: bool,
+    /// Whether the right side is what the watched file held before its last reload.
+    is_previous_build: bool,
+    /// Whether to show the banner that offers to reload the right file.
+    right_change_detected: bool,
     right_renderer: HexGridRenderer,
     right_rendered_grid: RenderedGrid,
     right_top_row: u64,
@@ -1167,6 +1172,26 @@ impl DiffSession {
     /// was cancelled or failed.
     fn is_running(&self) -> bool {
         self.diff_cancel.is_some()
+    }
+
+    /// The file to reload the right side from. There is none for the original of unsaved edits,
+    /// which is reloaded with the left side, for a previous build, which its path does not hold
+    /// any more, and for bytes that are not from a path, such as those of a slice tab.
+    fn right_reload_path(&self) -> Option<&Path> {
+        if self.is_unsaved_diff || self.is_previous_build {
+            return None;
+        }
+        self.right_doc.path()
+    }
+
+    /// The message of the banner that offers to reload the right file.
+    fn right_banner_text(&self) -> String {
+        let edits_note = if self.right_doc.is_dirty() {
+            " Reloading leaves out the unsaved edits of its tab."
+        } else {
+            ""
+        };
+        format!("Right file changed on disk; reload to compare again.{edits_note}")
     }
 
     /// What the diff toolbar says about the comparison.
@@ -2682,6 +2707,7 @@ impl NybbleApp {
                     }
                     Err(e) => {
                         self.raise_external_change_banner();
+                        self.raise_right_change_banner();
                         self.status_message = format!("Diff failed: {e}");
                     }
                 }
@@ -2836,6 +2862,7 @@ impl NybbleApp {
                     }
                     Err(err) => {
                         self.raise_external_change_banner();
+                        self.raise_right_change_banner();
                         self.status_message = err;
                     }
                 }
@@ -3264,6 +3291,42 @@ impl NybbleApp {
                         Task::none()
                     }
                 }
+            }
+            Message::ReloadDiffRightFile => {
+                let Some(path) = self
+                    .diff
+                    .as_ref()
+                    .and_then(DiffSession::right_reload_path)
+                    .map(Path::to_path_buf)
+                else {
+                    return Task::none();
+                };
+                let right_doc = match self.open_doc_with_budget(&path, true) {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        self.status_message = format!("Reload failed: {err}");
+                        return Task::none();
+                    }
+                };
+                self.status_message =
+                    format!("Reloaded {} ({} B)", path.display(), right_doc.len());
+                if let Some(diff) = &mut self.diff {
+                    let max_top = total_rows_for(right_doc.len(), self.grid_config.bytes_per_row)
+                        .saturating_sub(self.grid_config.visible_rows as u64);
+                    diff.right_top_row = diff.right_top_row.min(max_top);
+                    diff.right_cursor = diff.right_cursor.min(right_doc.len().saturating_sub(1));
+                    diff.right_selection = None;
+                    diff.right_selection_anchor = None;
+                    diff.right_label = format!("Target (Right): {}", path.display());
+                    diff.right_doc = right_doc;
+                    diff.right_change_detected = false;
+                }
+                let diff_task = self.spawn_diff_task();
+                self.recompute_grid_layout();
+                self.refresh_hover();
+                self.refresh_grid();
+                self.refresh_right_grid();
+                diff_task
             }
             Message::KeepExternalFile => {
                 // Keeping the buffer is only consistent when the open file is intact (the path
@@ -4538,6 +4601,9 @@ impl NybbleApp {
             Message::WatchDiffPrevious => {
                 if let Some(prev) = self.watch_prev_doc.as_ref().map(|d| d.read_only_clone()) {
                     self.init_diff_session(prev, "Previous Build (Watch)".to_owned(), false);
+                    if let Some(diff) = &mut self.diff {
+                        diff.is_previous_build = true;
+                    }
                     return self.spawn_diff_task();
                 }
                 self.status_message = "No previous build snapshot recorded yet".to_owned();
@@ -4964,6 +5030,7 @@ impl NybbleApp {
         let toolbar = self.view_toolbar();
         let confirm_bar = self.view_confirm_bar();
         let external_banner = self.view_external_banner();
+        let right_banner = self.view_right_change_banner();
         let watch_banner = self.view_watch_delta_banner();
         let diff_bar = self.view_diff_bar();
         let active_bar = self.view_active_bar();
@@ -5228,6 +5295,9 @@ impl NybbleApp {
             body_col = body_col.push(bar);
         }
         if let Some(bar) = external_banner {
+            body_col = body_col.push(bar);
+        }
+        if let Some(bar) = right_banner {
             body_col = body_col.push(bar);
         }
         if let Some(bar) = watch_banner {
@@ -8489,30 +8559,24 @@ impl NybbleApp {
         if !self.external_change_detected {
             return None;
         }
-        let mode = self.theme_mode;
         let (message, keep_label) = self.external_banner_text();
-        let keep_button = keep_label.map(|label| {
-            button(text(label).size(12))
-                .style(move |_, s| theme::pill_button(mode, false, s))
-                .on_press(Message::KeepExternalFile)
-        });
-        Some(
-            container(
-                row![
-                    text(message).size(13),
-                    Space::new().width(Length::Fill),
-                    button(text("Reload").size(12))
-                        .style(move |_, s| theme::accent_button(mode, s))
-                        .on_press(Message::ReloadExternalFile),
-                    keep_button,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 8])
-            .style(move |_| theme::banner_info(mode))
-            .into(),
-        )
+        Some(change_banner(
+            self.theme_mode,
+            message,
+            Message::ReloadExternalFile,
+            keep_label,
+        ))
+    }
+
+    /// The external-change banner of the right file of a comparison.
+    fn view_right_change_banner(&self) -> Option<Element<'_, Message>> {
+        let diff = self.diff.as_ref().filter(|d| d.right_change_detected)?;
+        Some(change_banner(
+            self.theme_mode,
+            diff.right_banner_text(),
+            Message::ReloadDiffRightFile,
+            None,
+        ))
     }
 
     /// Returns the message of the external-change banner and the label of its Keep button, if
@@ -11128,6 +11192,7 @@ impl NybbleApp {
             WindowLayoutFlags {
                 has_confirm: self.pending_confirm.is_some(),
                 has_external_banner: self.external_change_detected,
+                has_right_banner: self.diff.as_ref().is_some_and(|d| d.right_change_detected),
                 has_watch_banner: self.watch_delta.is_some(),
                 has_diff: self.diff.is_some(),
                 has_tab_bar: self.tab_count() > 1,
@@ -12401,6 +12466,8 @@ impl NybbleApp {
             right_doc,
             right_label,
             is_unsaved_diff,
+            is_previous_build: false,
+            right_change_detected: false,
             right_renderer,
             right_rendered_grid,
             right_top_row,
@@ -12442,6 +12509,7 @@ impl NybbleApp {
         let cancel = Arc::new(AtomicBool::new(false));
         diff.diff_cancel = Some(Arc::clone(&cancel));
         let mode = diff.mode;
+        let one_file = diff.is_unsaved_diff;
         let left_snap = self.doc.snapshot();
         let right_snap = diff.right_doc.snapshot();
         let total = left_snap.len().max(right_snap.len());
@@ -12480,7 +12548,7 @@ impl NybbleApp {
                         }
                     },
                 )
-                .map_err(|e| e.to_string());
+                .map_err(|e| comparison_error_text(&e, &left_snap, &right_snap, one_file));
 
                 let _ = done_tx.send(Message::DiffCompleted {
                     generation,
@@ -12646,6 +12714,7 @@ impl NybbleApp {
                 {
                     Ok(b) => {
                         if (b.len() as u64) != hunk.right_len {
+                            self.raise_right_change_banner();
                             self.status_message = format!(
                                 "Right hunk truncated ({} of {} bytes read)",
                                 b.len(),
@@ -12656,6 +12725,7 @@ impl NybbleApp {
                         b
                     }
                     Err(err) => {
+                        self.raise_right_change_banner();
                         self.status_message = format!("Read right hunk failed: {err}");
                         return Task::none();
                     }
@@ -12712,7 +12782,7 @@ impl NybbleApp {
     }
 
     fn start_patch_export(&mut self, format: PatchFormat, path: PathBuf) -> Task<Message> {
-        let (source_snap, target_snap, cached_diff) = match &self.diff {
+        let (source_snap, target_snap, cached_diff, one_file) = match &self.diff {
             Some(diff) if !diff.is_unsaved_diff => (
                 self.doc.snapshot(),
                 diff.right_doc.snapshot(),
@@ -12721,8 +12791,14 @@ impl NybbleApp {
                 } else {
                     None
                 },
+                false,
             ),
-            _ => (self.doc.original_snapshot(), self.doc.snapshot(), None),
+            _ => (
+                self.doc.original_snapshot(),
+                self.doc.snapshot(),
+                None,
+                true,
+            ),
         };
 
         if self.refuse_while_saving_or_replacing("exporting a patch") {
@@ -12763,7 +12839,11 @@ impl NybbleApp {
                             write_bytes_atomic(&path, &bytes)
                                 .map_err(|e| format!("Patch write failed: {e}"))
                         }
-                        Err(e) => Err(format!("Patch export failed: {e}")),
+                        Err(e) => {
+                            let text =
+                                comparison_error_text(&e, &source_snap, &target_snap, one_file);
+                            Err(format!("Patch export failed: {text}"))
+                        }
                     };
                     let _ = done_tx.send((generation, path, format, bytes_len, write_res));
                 });
@@ -13132,6 +13212,19 @@ impl NybbleApp {
     fn raise_external_change_banner(&mut self) {
         if self.probe_external_change() && !self.external_change_detected {
             self.external_change_detected = true;
+            self.recompute_grid_layout();
+        }
+    }
+
+    /// Like [`Self::raise_external_change_banner`], for the right file of a comparison. Shows
+    /// nothing if the right side cannot be reloaded.
+    fn raise_right_change_banner(&mut self) {
+        if let Some(diff) = &mut self.diff
+            && !diff.right_change_detected
+            && diff.right_reload_path().is_some()
+            && diff.right_doc.external_change().unwrap_or_default() != ExternalChange::None
+        {
+            diff.right_change_detected = true;
             self.recompute_grid_layout();
         }
     }
@@ -13532,6 +13625,7 @@ impl NybbleApp {
             WindowLayoutFlags {
                 has_confirm: self.pending_confirm.is_some(),
                 has_external_banner: self.external_change_detected,
+                has_right_banner: self.diff.as_ref().is_some_and(|d| d.right_change_detected),
                 has_watch_banner: self.watch_delta.is_some(),
                 has_diff: self.diff.is_some(),
                 has_tab_bar: self.tab_count() > 1,
@@ -14851,6 +14945,8 @@ impl NybbleApp {
                     right_doc,
                     right_label: format!("Target (Right): {}", dp.display()),
                     is_unsaved_diff: false,
+                    is_previous_build: false,
+                    right_change_detected: false,
                     right_renderer,
                     right_rendered_grid,
                     right_top_row,
@@ -16103,6 +16199,30 @@ fn truncate_chars_from_left(s: &str, max_chars: usize) -> String {
     format!("...{tail}")
 }
 
+/// The text of `err`, which stopped a comparison of `left` with `right` or the export of their
+/// differences. If a file was modified on disk, it says on which side, unless both are `one_file`
+/// with and without its unsaved edits.
+fn comparison_error_text(
+    err: &nybble_core::CoreError,
+    left: &DocumentSnapshot,
+    right: &DocumentSnapshot,
+    one_file: bool,
+) -> String {
+    let mut modified = Vec::new();
+    if !one_file && matches!(err, nybble_core::CoreError::ExternalModification { .. }) {
+        for (side, doc) in [("left", left), ("right", right)] {
+            if let Err(err) = doc.verify_unmodified() {
+                modified.push(format!("{side} {err}"));
+            }
+        }
+    }
+    if modified.is_empty() {
+        err.to_string()
+    } else {
+        modified.join("; ")
+    }
+}
+
 /// The error a copy format returned in place of the copied text, without its `ERROR: ` prefix:
 /// Intel HEX and S-Record addresses are 32 bits, so for data that extends past 4 GiB their
 /// encoders return one `ERROR: ...` line instead of records (see [`format_bytes_at`]).
@@ -16425,6 +16545,7 @@ fn resolve_goto_target(
 struct WindowLayoutFlags {
     has_confirm: bool,
     has_external_banner: bool,
+    has_right_banner: bool,
     has_watch_banner: bool,
     has_diff: bool,
     has_tab_bar: bool,
@@ -16460,6 +16581,9 @@ fn visible_rows_for_window(
         overhead += 38.0;
     }
     if flags.has_external_banner {
+        overhead += 38.0;
+    }
+    if flags.has_right_banner {
         overhead += 38.0;
     }
     if flags.has_watch_banner {
@@ -16811,6 +16935,36 @@ fn with_tooltip<'a>(
         position,
     )
     .gap(4.0)
+    .into()
+}
+
+/// A banner that says that a file changed on disk, with a button that sends `reload` and, if it
+/// has a label, one that keeps the document as it is.
+fn change_banner<'a>(
+    mode: ThemeMode,
+    message: String,
+    reload: Message,
+    keep_label: Option<&'static str>,
+) -> Element<'a, Message> {
+    let keep_button = keep_label.map(|label| {
+        button(text(label).size(12))
+            .style(move |_, s| theme::pill_button(mode, false, s))
+            .on_press(Message::KeepExternalFile)
+    });
+    container(
+        row![
+            text(message).size(13),
+            Space::new().width(Length::Fill),
+            button(text("Reload").size(12))
+                .style(move |_, s| theme::accent_button(mode, s))
+                .on_press(reload),
+            keep_button,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 8])
+    .style(move |_| theme::banner_info(mode))
     .into()
 }
 
@@ -17928,6 +18082,7 @@ color = "signature"
                 // Without a change on disk, there is nothing to reload.
                 assert_eq!(app.external_change_detected, is_cut, "{name}");
                 assert_eq!(app.grid_config.visible_rows < rows, is_cut, "{name}");
+                assert!(!app.diff.as_ref().unwrap().right_change_detected, "{name}");
             }
         }
 
@@ -18274,6 +18429,193 @@ color = "signature"
 
             // Another mode starts it again.
             let _ = app.update(Message::CycleDiffMode);
+        }
+    }
+
+    /// Runs the comparison that `app` has started, which has to fail, and returns its result.
+    fn failed_comparison(app: &NybbleApp) -> Message {
+        let diff = app.diff.as_ref().unwrap();
+        let (left, right) = (app.doc.snapshot(), diff.right_doc.snapshot());
+        let options = nybble_core::DiffOptions::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = nybble_core::diff_sources(&left, &right, options, &cancel, |_| {});
+        let one_file = diff.is_unsaved_diff;
+        let text = super::comparison_error_text(&result.unwrap_err(), &left, &right, one_file);
+        Message::DiffCompleted {
+            generation: diff.diff_gen,
+            result: Err(text),
+        }
+    }
+
+    #[test]
+    fn a_failed_comparison_names_the_file_that_was_cut_short_and_offers_to_reload_it() {
+        let dir = tempdir().unwrap();
+        for (cut, reason) in [
+            (&["a"][..], format!("left {CUT_ERROR}")),
+            (&["b"], format!("right {CUT_ERROR}")),
+            (&["a", "b"], format!("left {CUT_ERROR}; right {CUT_ERROR}")),
+        ] {
+            let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+            let _ = app.update(Message::DiffWithTab(1));
+            for name in cut {
+                cut_short(dir.path().join(name));
+            }
+            let failure = failed_comparison(&app);
+            let _ = app.update(failure);
+            assert_eq!(app.status_message, format!("Diff failed: {reason}"));
+            assert_eq!(app.external_change_detected, cut.contains(&"a"));
+            let is_right_offered = app.diff.as_ref().unwrap().right_change_detected;
+            assert_eq!(is_right_offered, cut.contains(&"b"));
+        }
+    }
+
+    #[test]
+    fn the_right_file_of_a_comparison_can_be_reloaded() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::DiffWithTab(1));
+        let _ = app.update(Message::CycleDiffMode);
+        let _ = app.update(Message::ToggleDiffSyncScroll);
+        let rows = app.grid_config.visible_rows;
+        let diff = app.diff.as_mut().unwrap();
+        let mode = diff.mode;
+        (diff.right_top_row, diff.right_cursor) = (15_000, 250_000);
+        diff.right_selection = Some((250_000, 250_010));
+
+        cut_short(dir.path().join("b"));
+        let failure = failed_comparison(&app);
+        let _ = app.update(failure);
+        let diff = app.diff.as_ref().unwrap();
+        assert!(diff.right_change_detected && !app.external_change_detected);
+        let banner = "Right file changed on disk; reload to compare again.";
+        assert_eq!(diff.right_banner_text(), banner);
+        assert!(
+            app.grid_config.visible_rows < rows,
+            "no room for the banner"
+        );
+        // It belongs to the tab with the comparison.
+        let _ = app.update(Message::SwitchTab(1));
+        assert!(app.diff.is_none());
+        let _ = app.update(Message::SwitchTab(0));
+
+        let path = dir.path().join("b");
+        let failed_gen = app.diff.as_ref().unwrap().diff_gen;
+        let _ = app.update(Message::ReloadDiffRightFile);
+        let shown = format!("Reloaded {} (100000 B)", path.display());
+        assert_eq!(app.status_message, shown);
+        assert_eq!(app.grid_config.visible_rows, rows);
+        let diff = app.diff.as_ref().unwrap();
+        assert!(!diff.right_change_detected);
+        assert!(diff.is_running() && diff.diff_gen != failed_gen);
+        let label = format!("Target (Right): {}", path.display());
+        assert_eq!((diff.right_doc.len(), &diff.right_label), (100_000, &label));
+        // The view stays where it was, as far as the file still goes.
+        assert_eq!((diff.mode, diff.sync_scroll), (mode, false));
+        assert_eq!((diff.right_cursor, diff.right_selection), (99_999, None));
+        assert_eq!(diff.right_top_row, 100_000_u64.div_ceil(16) - rows as u64);
+
+        // Without the file, the banner stays.
+        cut_short(&path);
+        std::fs::remove_file(&path).unwrap();
+        app.diff.as_mut().unwrap().right_change_detected = true;
+        let _ = app.update(Message::ReloadDiffRightFile);
+        let shown = &app.status_message;
+        assert!(shown.starts_with("Reload failed: "), "{shown}");
+        assert!(app.diff.as_ref().unwrap().right_change_detected);
+    }
+
+    #[test]
+    fn patches_and_merges_offer_to_reload_a_right_file_that_was_cut_short() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+        let _ = app.update(Message::SwitchTab(1));
+        app.doc.overwrite(0, b"unsaved").unwrap();
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(Message::DiffWithTab(1));
+        // The comparison ended before the file was cut short.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let right = nybble_core::SliceSource::from(vec![0x22; 300_000]);
+        let options = nybble_core::DiffOptions {
+            mode: nybble_core::DiffMode::Aligned,
+            ..Default::default()
+        };
+        let compared =
+            nybble_core::diff_sources(&app.doc.snapshot(), &right, options, &cancel, |_| {});
+        let _ = app.update(Message::DiffCompleted {
+            generation: app.diff.as_ref().unwrap().diff_gen,
+            result: Ok(compared.unwrap()),
+        });
+        cut_short(dir.path().join("b"));
+        assert!(!app.diff.as_ref().unwrap().right_change_detected);
+
+        let _ = app.update(Message::DiffMergeHunkToLeft(0));
+        let shown = &app.status_message;
+        assert!(shown.starts_with("Right hunk truncated ("), "{shown}");
+        assert!(!app.doc.is_dirty());
+        let diff = app.diff.as_mut().unwrap();
+        assert!(diff.right_change_detected);
+        let banner = diff.right_banner_text();
+        assert!(banner.ends_with("leaves out the unsaved edits of its tab."));
+
+        diff.right_change_detected = false;
+        let (left, right) = (app.doc.snapshot(), diff.right_doc.snapshot());
+        let result = diff.result.as_ref().unwrap();
+        let ips = nybble_core::PatchFormat::Ips;
+        let exported = nybble_core::export_patch_from_diff(&left, &right, result, ips, &cancel);
+        let text = super::comparison_error_text(&exported.unwrap_err(), &left, &right, false);
+        assert_eq!(text, format!("right {CUT_ERROR}"));
+        let _ = app.update(Message::PatchExportCompleted {
+            generation: app.op_gen,
+            path: dir.path().join("out.ips"),
+            format: ips,
+            bytes_len: 0,
+            result: Err(text),
+        });
+        assert!(app.diff.as_ref().unwrap().right_change_detected);
+        assert!(!app.external_change_detected);
+        // An error with another reason does not blame the file.
+        let other = nybble_core::CoreError::PatchError("too fragmented".to_owned());
+        let text = super::comparison_error_text(&other, &left, &right, false);
+        assert_eq!(text, other.to_string());
+    }
+
+    #[test]
+    fn a_right_side_that_its_path_does_not_hold_is_not_offered_to_reload() {
+        let dir = tempdir().unwrap();
+        // The original of unsaved edits is in the same file as the left side.
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        app.doc.overwrite(0, b"unsaved").unwrap();
+        let _ = app.update(Message::OpenUnsavedDiff);
+        cut_short(dir.path().join("a"));
+        let failure = failed_comparison(&app);
+        let _ = app.update(failure);
+        assert_eq!(app.status_message, format!("Diff failed: {CUT_ERROR}"));
+        assert!(app.external_change_detected);
+        assert!(!app.diff.as_ref().unwrap().right_change_detected);
+
+        // A slice tab has no path, and the path of a previous build holds the current one.
+        for previous_build in [false, true] {
+            let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+            if previous_build {
+                let build = nybble_core::Document::open(dir.path().join("b"), true);
+                app.watch_prev_doc = Some(build.unwrap());
+                let _ = app.update(Message::WatchDiffPrevious);
+            } else {
+                let _ = app.update(Message::SwitchTab(1));
+                app.selection = Some((1, 299_999));
+                let _ = app.update(Message::OpenSelectionInTab);
+                let _ = app.update(Message::SwitchTab(0));
+                let _ = app.update(Message::DiffWithTab(2));
+            }
+            cut_short(dir.path().join("b"));
+            let failure = failed_comparison(&app);
+            let _ = app.update(failure);
+            let shown = format!("Diff failed: right {CUT_ERROR}");
+            assert_eq!(app.status_message, shown);
+            assert!(!app.external_change_detected);
+            assert!(!app.diff.as_ref().unwrap().right_change_detected);
+            let _ = app.update(Message::ReloadDiffRightFile);
+            assert_eq!(app.status_message, shown);
         }
     }
 

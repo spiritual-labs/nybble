@@ -390,8 +390,8 @@ fn export_ips(
                 )));
             }
 
-            let data = target.read_vec(cur, chunk_len)?;
-            if data.len() != chunk_len {
+            let mut data = vec![0; chunk_len];
+            if target.read_chunk(cur, &mut data)? != chunk_len {
                 return Err(CoreError::PatchError(
                     "unexpected short read while exporting IPS".to_owned(),
                 ));
