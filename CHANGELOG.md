@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Open, Compare with File and Load Custom Schema**: these dialogs acted on whichever tab was active when a file was picked, not on the one they were opened in. **Open...** could replace the file in another tab that way, and asked first only if that tab had unsaved edits. If another document is active by then, nothing is opened, compared or loaded now, and the status bar says so, as for the other dialogs since 0.9.2.
+
 ## [0.9.2] - 2026-12-28
 
 This release fixes cases in which Nybble changed the wrong bytes, lost unsaved edits, or reported a result it had not checked. **Replace** could overwrite a selection that was not a match, **Replace All** stopped after 100,000 matches but reported success, and a question or **Save As** could act on another tab than the one it was opened for. `nybble diff` called any two pipes identical, and "Integrity check passed" was also shown for files that had been checked only in part or not at all. Updating from 0.9.1 is recommended.

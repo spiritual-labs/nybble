@@ -605,11 +605,11 @@ pub enum Message {
         length: u64,
     },
     RequestOpenDialog,
-    /// The [`Document::edit_epoch`] of the edits that the user agreed to discard before the
-    /// dialog was opened, if any, and the file that was picked.
-    OpenDialogPicked(Option<u64>, Option<PathBuf>),
+    /// The [`NybbleApp::doc_id`] when the dialog was opened, the [`Document::edit_epoch`] of the
+    /// edits that the user agreed to discard before that, if any, and the file that was picked.
+    OpenDialogPicked(u64, Option<u64>, Option<PathBuf>),
     RequestSchemaDialog,
-    SchemaDialogPicked(Option<PathBuf>),
+    SchemaDialogPicked(u64, Option<PathBuf>),
     ClearExplicitSchema,
     SetFormatOverride(Option<FormatKind>),
     RequestNewTabDialog,
@@ -620,7 +620,7 @@ pub enum Message {
     RequestCloseTab(usize),
     RequestSaveAs,
     /// The [`NybbleApp::doc_id`] when the dialog was opened, and the file that was picked. The
-    /// other dialogs that write or change a document answer in the same way.
+    /// other dialogs for the active document answer in the same way.
     SaveAsDialogPicked(u64, Option<PathBuf>),
     ConfirmSaveAndContinue,
     ConfirmDiscardAndContinue,
@@ -643,7 +643,7 @@ pub enum Message {
     RequestPaste,
     ClipboardPaste(Option<String>),
     RequestDiffDialog,
-    DiffFilePicked(Option<PathBuf>),
+    DiffFilePicked(u64, Option<PathBuf>),
     OpenUnsavedDiff,
     CloseDiff,
     CycleDiffMode,
@@ -2274,20 +2274,26 @@ impl NybbleApp {
                     self.status_message = "Save changes before opening another file?".to_owned();
                     Task::none()
                 } else {
-                    pick_open_file_task(None)
+                    pick_open_file_task(self.doc_id, None)
                 }
             }
-            Message::OpenDialogPicked(discarded, Some(path)) => {
+            Message::OpenDialogPicked(doc_id, discarded, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Open") {
+                    return Task::none();
+                }
                 if discarded != Some(self.doc.edit_epoch()) {
-                    // Asks about edits made since, or those of another document.
+                    // Asks about edits made since.
                     return self.request_open_path(path);
                 }
                 let ro = self.config.default_read_only;
                 self.load_file_now(path, ro)
             }
-            Message::OpenDialogPicked(_, None) => Task::none(),
-            Message::RequestSchemaDialog => pick_schema_file_task(),
-            Message::SchemaDialogPicked(Some(path)) => {
+            Message::OpenDialogPicked(_, _, None) => Task::none(),
+            Message::RequestSchemaDialog => pick_schema_file_task(self.doc_id),
+            Message::SchemaDialogPicked(doc_id, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Load Custom Schema") {
+                    return Task::none();
+                }
                 match self.schema_registry.load_file(&path) {
                     Ok(spec) => {
                         self.status_message = format!("Applied schema '{}'", spec.name);
@@ -2303,7 +2309,7 @@ impl NybbleApp {
                     }
                 }
             }
-            Message::SchemaDialogPicked(None) => Task::none(),
+            Message::SchemaDialogPicked(_, None) => Task::none(),
             Message::ClearExplicitSchema => {
                 self.explicit_schema = None;
                 self.explicit_schema_path = None;
@@ -2560,19 +2566,24 @@ impl NybbleApp {
             }
             Message::RequestPaste => clipboard::read().map(Message::ClipboardPaste),
             Message::ClipboardPaste(maybe_text) => self.handle_clipboard_paste(maybe_text),
-            Message::RequestDiffDialog => pick_diff_file_task(),
-            Message::DiffFilePicked(Some(path)) => match self.open_doc_with_budget(&path, true) {
-                Ok(right_doc) => {
-                    let label = format!("Target (Right): {}", path.display());
-                    self.init_diff_session(right_doc, label, false);
-                    self.spawn_diff_task()
+            Message::RequestDiffDialog => pick_diff_file_task(self.doc_id),
+            Message::DiffFilePicked(doc_id, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Compare with File") {
+                    return Task::none();
                 }
-                Err(err) => {
-                    self.status_message = format!("Diff open failed: {err}");
-                    Task::none()
+                match self.open_doc_with_budget(&path, true) {
+                    Ok(right_doc) => {
+                        let label = format!("Target (Right): {}", path.display());
+                        self.init_diff_session(right_doc, label, false);
+                        self.spawn_diff_task()
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Diff open failed: {err}");
+                        Task::none()
+                    }
                 }
-            },
-            Message::DiffFilePicked(None) => Task::none(),
+            }
+            Message::DiffFilePicked(_, None) => Task::none(),
             Message::OpenUnsavedDiff => {
                 if !self.doc.is_dirty() {
                     self.status_message = "Document has no unsaved edits to compare".to_owned();
@@ -12017,7 +12028,7 @@ impl NybbleApp {
                 self.load_file_now(path, ro)
             }
             PendingAction::OpenDialog => {
-                pick_open_file_task(discarded.then(|| self.doc.edit_epoch()))
+                pick_open_file_task(self.doc_id, discarded.then(|| self.doc.edit_epoch()))
             }
             PendingAction::OpenWorkspaceDialog(mut edits) => {
                 edits.extend(discarded.then(|| self.doc.edit_epoch()));
@@ -16621,7 +16632,7 @@ fn pick_open_workspace_task(discarded: Vec<u64>) -> Task<Message> {
     )
 }
 
-fn pick_diff_file_task() -> Task<Message> {
+fn pick_diff_file_task(doc_id: u64) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16629,7 +16640,7 @@ fn pick_diff_file_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::DiffFilePicked,
+        move |path| Message::DiffFilePicked(doc_id, path),
     )
 }
 
@@ -16679,7 +16690,7 @@ fn pick_import_patch_task(doc_id: u64) -> Task<Message> {
     )
 }
 
-fn pick_open_file_task(discarded: Option<u64>) -> Task<Message> {
+fn pick_open_file_task(doc_id: u64, discarded: Option<u64>) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16687,7 +16698,7 @@ fn pick_open_file_task(discarded: Option<u64>) -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |path| Message::OpenDialogPicked(discarded, path),
+        move |path| Message::OpenDialogPicked(doc_id, discarded, path),
     )
 }
 
@@ -16715,7 +16726,7 @@ fn pick_save_file_task(doc_id: u64) -> Task<Message> {
     )
 }
 
-fn pick_schema_file_task() -> Task<Message> {
+fn pick_schema_file_task(doc_id: u64) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -16724,7 +16735,7 @@ fn pick_schema_file_task() -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        Message::SchemaDialogPicked,
+        move |path| Message::SchemaDialogPicked(doc_id, path),
     )
 }
 
@@ -17294,7 +17305,7 @@ color = "signature"
         )
         .unwrap();
 
-        let _ = app.update(Message::SchemaDialogPicked(Some(schema_path)));
+        let _ = app.update(Message::SchemaDialogPicked(app.doc_id, Some(schema_path)));
         let parsed_custom = parse_document_for_state(
             &app.doc,
             app.explicit_format,
@@ -17520,6 +17531,7 @@ color = "signature"
 
         // Opening a new file clears diff and restores visible rows
         let _ = app.update(Message::OpenDialogPicked(
+            app.doc_id,
             Some(app.doc.edit_epoch()),
             Some(other_path),
         ));
@@ -17923,7 +17935,7 @@ color = "signature"
         let _ = app.switch_to_tab(1);
         app.doc.overwrite(0, b"b").unwrap();
         let _ = app.switch_to_tab(0);
-        let _ = app.update(Message::DiffFilePicked(Some(file_b)));
+        let _ = app.update(Message::DiffFilePicked(app.doc_id, Some(file_b)));
         finish_tasks(&mut app);
         let saved = shown(&app);
         assert!(saved.0.contains("[OK]") && !saved.0.contains("MISMATCH"));
@@ -19186,7 +19198,7 @@ color = "signature"
             ..LaunchConfig::default()
         });
         check(&app.status_message, " | Schema load error: ");
-        let _ = app.update(Message::SchemaDialogPicked(Some(bad.clone())));
+        let _ = app.update(Message::SchemaDialogPicked(app.doc_id, Some(bad.clone())));
         check(&app.status_message, "Schema load failed: ");
         let _ = app.update(Message::InstallSchemaPicked(Some(bad)));
         check(&app.status_message, "Schema validation failed: ");
@@ -19765,17 +19777,21 @@ color = "signature"
     #[test]
     fn a_picked_file_does_not_replace_newer_edits_without_asking() {
         let dir = tempdir().unwrap();
-        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let mut app = app_with_tabs(dir.path(), &["a"]);
+        let opened_for = app.doc_id;
         let picked = dir.path().join("picked");
         std::fs::write(&picked, b"picked").unwrap();
         let mut discarded = None;
 
-        // Edited while the dialog was open, as when Replace All finished meanwhile; edited in
-        // another tab, which is the active one by now; edited after agreeing to discard edits.
-        for (tab, name) in [(0, "a"), (1, "b"), (1, "b")] {
-            let _ = app.update(Message::SwitchTab(tab));
+        // Edited while the dialog was open, as when Replace All finished meanwhile; edited after
+        // agreeing to discard edits.
+        for _ in 0..2 {
             app.doc.overwrite(0, b"y").unwrap();
-            let _ = app.update(Message::OpenDialogPicked(discarded, Some(picked.clone())));
+            let _ = app.update(Message::OpenDialogPicked(
+                opened_for,
+                discarded,
+                Some(picked.clone()),
+            ));
             assert_eq!(
                 app.status_message,
                 "Save changes before opening another file?"
@@ -19784,13 +19800,17 @@ color = "signature"
                 &app.pending_confirm,
                 Some(super::PendingAction::OpenPath(path)) if *path == picked
             ));
-            assert_eq!(app.doc.path(), Some(dir.path().join(name).as_path()));
+            assert_eq!(app.doc.path(), Some(dir.path().join("a").as_path()));
             assert!(app.doc.is_dirty());
             let _ = app.update(Message::ConfirmCancel);
             discarded = Some(app.doc.edit_epoch());
         }
 
-        let _ = app.update(Message::OpenDialogPicked(discarded, Some(picked.clone())));
+        let _ = app.update(Message::OpenDialogPicked(
+            opened_for,
+            discarded,
+            Some(picked.clone()),
+        ));
         assert!(app.pending_confirm.is_none());
         assert_eq!(app.doc.path(), Some(picked.as_path()));
     }
@@ -19875,7 +19895,11 @@ color = "signature"
 
         // Nor once another file was opened in the tab.
         let opened_for = app.doc_id;
-        let _ = app.update(Message::OpenDialogPicked(None, Some(dir.path().join("a"))));
+        let _ = app.update(Message::OpenDialogPicked(
+            opened_for,
+            None,
+            Some(dir.path().join("a")),
+        ));
         let _ = app.update(Message::SaveAsDialogPicked(opened_for, Some(copy.clone())));
         assert!(!app.save_in_progress());
 
@@ -19901,10 +19925,30 @@ color = "signature"
         let dir = tempdir().unwrap();
         let mut app = app_with_tabs(dir.path(), &["a", "b"]);
         let opened_for = app.doc_id;
+        app.doc.overwrite(0, b"y").unwrap();
+        let discarded = Some(app.doc.edit_epoch());
         let _ = app.update(Message::SwitchTab(1));
         app.selection = Some((0, 0));
+        // A valid schema, which could be opened, compared with or loaded.
         let picked = Some(dir.path().join("picked"));
+        std::fs::write(dir.path().join("picked"), b"name = \"P\"\nid = \"p\"\n").unwrap();
         for (action, answer) in [
+            (
+                "Open",
+                Message::OpenDialogPicked(opened_for, None, picked.clone()),
+            ),
+            (
+                "Open",
+                Message::OpenDialogPicked(opened_for, discarded, picked.clone()),
+            ),
+            (
+                "Load Custom Schema",
+                Message::SchemaDialogPicked(opened_for, picked.clone()),
+            ),
+            (
+                "Compare with File",
+                Message::DiffFilePicked(opened_for, picked.clone()),
+            ),
             (
                 "Save selection",
                 Message::SaveSelectionPicked(opened_for, picked.clone()),
@@ -19948,7 +19992,10 @@ color = "signature"
                 format!("{action} cancelled: another document is active now")
             );
             assert!(app.active_progress.is_none());
+            assert!(app.explicit_schema.is_none() && app.diff.is_none());
+            assert_eq!(app.doc.path(), Some(dir.path().join("b").as_path()));
         }
+        assert_eq!(app.tab_header_info(0), ("a".to_owned(), true, false));
     }
 
     #[test]
@@ -21379,7 +21426,7 @@ verify = { algo = "crc32", start = 0, len = 6 }
                 .unwrap()
                 .set_len(0x1_0000_0010)
                 .unwrap();
-            let _ = app.update(Message::DiffFilePicked(Some(big)));
+            let _ = app.update(Message::DiffFilePicked(app.doc_id, Some(big)));
             app.diff.as_mut().unwrap().right_selection = Some((0xFFFF_FFF8, 0x1_0000_0007));
             let task = app.update(Message::CopyDiffRight(CopyFormat::SRecord));
             assert_eq!(task.units(), 0);
@@ -21707,7 +21754,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
 "#,
         )
         .unwrap();
-        let _ = app.update(Message::SchemaDialogPicked(Some(schema_path)));
+        let _ = app.update(Message::SchemaDialogPicked(app.doc_id, Some(schema_path)));
         app.parsed = parse_document_for_state(
             &app.doc,
             None,
@@ -22189,7 +22236,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
             "name = \"DemoHeader\"\nid = \"demo-hdr\"\nendian = \"big\"\n[[fields]]\nname = \"Magic\"\nkind = \"u64\"\n",
         )
         .unwrap();
-        let _ = app.update(Message::SchemaDialogPicked(Some(schema_path)));
+        let _ = app.update(Message::SchemaDialogPicked(app.doc_id, Some(schema_path)));
         let h_out = dir.path().join("hdr.h");
         let _ = app.update(Message::ExportLayoutPicked(
             app.doc_id,
@@ -24737,7 +24784,11 @@ kind = "u32"
         // entry's all the same. Here it is opened in the active tab.
         save_file_bookmarks(&cfg_dir, &f65_path, &[bookmark(7, "mine")]).unwrap();
         let _ = app.update(Message::NewFile);
-        let _ = app.update(Message::OpenDialogPicked(None, Some(f65_path.clone())));
+        let _ = app.update(Message::OpenDialogPicked(
+            app.doc_id,
+            None,
+            Some(f65_path.clone()),
+        ));
         assert_eq!(app.doc.path(), Some(f65_path.as_path()));
         assert_eq!(labels(&app.bookmarks), [(7, "mine".to_owned())]);
         assert_eq!(app.cursor, 40);
