@@ -19781,22 +19781,6 @@ color = "signature"
         app
     }
 
-    /// Does what the thread of a save in progress does.
-    fn finish_save(app: &mut NybbleApp, path: &std::path::Path) {
-        assert_eq!(app.status_message, format!("Saving {}...", path.display()));
-        let (generation, saved_epoch) = (app.save_in_flight.unwrap(), app.doc.edit_epoch());
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        (app.doc.snapshot())
-            .write_atomic_to_path(path, &cancel, |_| {})
-            .unwrap();
-        let _ = app.update(Message::SaveCompleted {
-            generation,
-            path: path.to_path_buf(),
-            saved_epoch,
-            result: Ok(()),
-        });
-    }
-
     #[test]
     fn the_question_before_closing_a_tab_stays_about_that_tab() {
         let dir = tempdir().unwrap();
@@ -22217,6 +22201,21 @@ verify = { algo = "crc32", start = 0, len = 4 }
         app.doc.overwrite(0, &[0; 8]).unwrap();
         assert!(check(&mut app).starts_with("Nothing to check"));
         assert!(app.integrity_checklist.is_none());
+    }
+
+    /// Does what the thread of a save in progress does.
+    fn finish_save(app: &mut NybbleApp, path: &std::path::Path) {
+        assert_eq!(app.status_message, format!("Saving {}...", path.display()));
+        let (generation, saved_epoch) = (app.save_in_flight.unwrap(), app.doc.edit_epoch());
+        (app.doc.snapshot())
+            .write_atomic_to_path(path, &std::sync::atomic::AtomicBool::new(false), |_| {})
+            .unwrap();
+        let _ = app.update(Message::SaveCompleted {
+            generation,
+            path: path.to_path_buf(),
+            saved_epoch,
+            result: Ok(()),
+        });
     }
 
     #[test]
