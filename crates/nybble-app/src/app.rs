@@ -780,7 +780,14 @@ pub enum Message {
         result: Result<u64, String>,
     },
     RequestInsertFile,
-    InsertFilePicked(u64, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the cursor and the [`Document::edit_epoch`] when
+    /// the dialog was opened.
+    InsertFilePicked {
+        doc_id: u64,
+        cursor: u64,
+        edit_epoch: u64,
+        path: Option<PathBuf>,
+    },
     SplitChunkSizeChanged(String),
     RequestSplitFile,
     SplitOutDirPicked(u64, Option<PathBuf>),
@@ -3596,6 +3603,8 @@ impl NybbleApp {
                     return Task::none();
                 }
                 let doc_id = self.doc_id;
+                let cursor = self.cursor;
+                let edit_epoch = self.doc.edit_epoch();
                 Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -3603,15 +3612,35 @@ impl NybbleApp {
                             .await
                             .map(|f| f.path().to_path_buf())
                     },
-                    move |path| Message::InsertFilePicked(doc_id, path),
+                    move |path| Message::InsertFilePicked {
+                        doc_id,
+                        cursor,
+                        edit_epoch,
+                        path,
+                    },
                 )
             }
-            Message::InsertFilePicked(doc_id, Some(path)) => {
+            Message::InsertFilePicked {
+                doc_id,
+                cursor,
+                edit_epoch,
+                path: Some(path),
+            } => {
                 if self.refuse_for_another_document(doc_id, "Insert file") {
                     return Task::none();
                 }
                 if self.doc.read_only() {
                     self.status_message = "Read-only mode: file insert disabled".to_owned();
+                    return Task::none();
+                }
+                // Even with the cursor at the same offset, an edit can have moved the bytes there.
+                if !self.doc_epoch_is_current(edit_epoch) {
+                    self.status_message =
+                        "Insert file cancelled: the document has changed".to_owned();
+                    return Task::none();
+                }
+                if cursor != self.cursor {
+                    self.status_message = "Insert file cancelled: the cursor has moved".to_owned();
                     return Task::none();
                 }
                 let at = self.cursor.min(self.doc.len());
@@ -3640,7 +3669,7 @@ impl NybbleApp {
                     }
                 }
             }
-            Message::InsertFilePicked(_, None) => Task::none(),
+            Message::InsertFilePicked { path: None, .. } => Task::none(),
             Message::SplitChunkSizeChanged(val) => {
                 self.split_chunk_input = val;
                 Task::none()
@@ -20033,7 +20062,12 @@ color = "signature"
             ),
             (
                 "Insert file",
-                Message::InsertFilePicked(opened_for, picked.clone()),
+                Message::InsertFilePicked {
+                    doc_id: opened_for,
+                    cursor: app.cursor,
+                    edit_epoch: app.doc.edit_epoch(),
+                    path: picked.clone(),
+                },
             ),
             (
                 "Apply patch",
@@ -20121,6 +20155,52 @@ color = "signature"
             app.status_message,
             "Save selection cancelled: the selection has changed"
         );
+    }
+
+    #[test]
+    fn insert_file_refuses_a_moved_cursor_and_a_changed_document() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let picked = dir.path().join("picked");
+        std::fs::write(&picked, b"NEW").unwrap();
+        // The answer to a dialog that is opened now.
+        let insert = |app: &NybbleApp| Message::InsertFilePicked {
+            doc_id: app.doc_id,
+            cursor: app.cursor,
+            edit_epoch: app.doc.edit_epoch(),
+            path: Some(picked.clone()),
+        };
+        let contents = |app: &NybbleApp| app.doc.read_vec(0, app.doc.len() as usize).unwrap();
+
+        app.doc.insert(0, b"012345").unwrap();
+        app.cursor = 2;
+        let answer = insert(&app);
+        app.cursor = 4;
+        let _ = app.update(answer);
+        assert_eq!(
+            app.status_message,
+            "Insert file cancelled: the cursor has moved"
+        );
+        assert_eq!(contents(&app), b"012345x");
+
+        // The cursor is at the same offset, but between other bytes.
+        let answer = insert(&app);
+        app.doc.delete(0, 1).unwrap();
+        let _ = app.update(answer);
+        assert_eq!(
+            app.status_message,
+            "Insert file cancelled: the document has changed"
+        );
+        assert_eq!(contents(&app), b"12345x");
+
+        // Saving the document or going to another tab and back changes neither.
+        let answer = insert(&app);
+        let _ = app.update(Message::Save);
+        finish_save(&mut app, &dir.path().join("a"));
+        let _ = app.update(Message::SwitchTab(1));
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(answer);
+        assert_eq!(contents(&app), b"1234NEW5x");
     }
 
     #[test]
@@ -20643,10 +20723,12 @@ color = "signature"
             ..LaunchConfig::default()
         });
         let ro_orig_len = ro_app.doc.len();
-        let _ = ro_app.update(Message::InsertFilePicked(
-            ro_app.doc_id,
-            Some(payload_path.clone()),
-        ));
+        let _ = ro_app.update(Message::InsertFilePicked {
+            doc_id: ro_app.doc_id,
+            cursor: ro_app.cursor,
+            edit_epoch: ro_app.doc.edit_epoch(),
+            path: Some(payload_path.clone()),
+        });
         assert_eq!(ro_app.doc.len(), ro_orig_len);
         assert!(ro_app.status_message.contains("Read-only mode"));
 
@@ -20655,7 +20737,12 @@ color = "signature"
         let orig_bytes = app.doc.read_vec(0, app.doc.len() as usize).unwrap();
         let _ = app.update(Message::GoToInputChanged("4".to_owned()));
         let _ = app.update(Message::SubmitGoTo);
-        let _ = app.update(Message::InsertFilePicked(app.doc_id, Some(payload_path)));
+        let _ = app.update(Message::InsertFilePicked {
+            doc_id: app.doc_id,
+            cursor: app.cursor,
+            edit_epoch: app.doc.edit_epoch(),
+            path: Some(payload_path),
+        });
 
         assert_eq!(app.doc.len(), (orig_bytes.len() + 6) as u64);
         assert_eq!(app.doc.read_vec(4, 6).unwrap(), b"INSERT");
