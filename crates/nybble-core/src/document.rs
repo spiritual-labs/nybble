@@ -26,8 +26,9 @@ const MAX_SEPARATE_WRITES: usize = 10_000;
 const INPLACE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_PAGE_CACHE_BYTES: usize = DEFAULT_CACHE_PAGES * DEFAULT_PAGE_SIZE as usize;
 
-/// Source of [`Document::edit_epoch`] values. It is shared by every document so an epoch
-/// never repeats within the process, even across reopened files or other tabs.
+/// Source of [`Document::edit_epoch`] and [`Document::original_epoch`] values. It is shared by
+/// every document so an epoch never repeats within the process, even across reopened files or
+/// other tabs.
 static NEXT_EDIT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn next_edit_epoch() -> u64 {
@@ -1208,6 +1209,9 @@ pub struct Document {
     saved_revision: u64,
     /// Changes (to a never-reused value) on every mutation; see [`Document::edit_epoch`].
     edit_epoch: u64,
+    /// Changes (to a never-reused value) only when `backing` does; see
+    /// [`Document::original_epoch`].
+    original_epoch: u64,
     /// Set when a background save wrote an older state of this document over its own file
     /// while newer edits were made; keeps the document dirty until the next save, or turns
     /// into a reported path change if the edits are reverted.
@@ -1251,6 +1255,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             edit_epoch: next_edit_epoch(),
+            original_epoch: next_edit_epoch(),
             disk_out_of_sync: false,
             disk_fingerprint,
             page_cache_bytes: clamped_cache_bytes,
@@ -1272,6 +1277,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             edit_epoch: next_edit_epoch(),
+            original_epoch: next_edit_epoch(),
             disk_out_of_sync: false,
             disk_fingerprint: None,
             page_cache_bytes: DEFAULT_PAGE_CACHE_BYTES,
@@ -1322,6 +1328,14 @@ impl Document {
     /// still describe the document only while `edit_epoch()` returns the same value.
     pub fn edit_epoch(&self) -> u64 {
         self.edit_epoch
+    }
+
+    /// Returns a token for the contents that the unsaved edits start from, those of
+    /// [`Document::original_snapshot`]. It changes when a save rebinds the document to the
+    /// saved file and in [`Document::rebase_onto_modified_file`], but not in edits, undo, redo
+    /// or [`Document::revert_in_memory`], and like [`Document::edit_epoch`] it is never reused.
+    pub fn original_epoch(&self) -> u64 {
+        self.original_epoch
     }
 
     /// Returns `true` if [`Document::undo`] can revert an edit.
@@ -1385,6 +1399,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             edit_epoch: next_edit_epoch(),
+            original_epoch: self.original_epoch,
             disk_out_of_sync: false,
             disk_fingerprint: None,
             page_cache_bytes: self.page_cache_bytes,
@@ -1404,6 +1419,7 @@ impl Document {
             revision: self.revision,
             saved_revision: self.saved_revision,
             edit_epoch: next_edit_epoch(),
+            original_epoch: self.original_epoch,
             disk_out_of_sync: self.disk_out_of_sync,
             disk_fingerprint: None,
             page_cache_bytes: self.page_cache_bytes,
@@ -1437,6 +1453,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             edit_epoch: next_edit_epoch(),
+            original_epoch: next_edit_epoch(),
             disk_out_of_sync: false,
             disk_fingerprint: None,
             page_cache_bytes: self.page_cache_bytes,
@@ -2109,6 +2126,7 @@ impl Document {
             target,
         };
         self.edit_epoch = next_edit_epoch();
+        self.original_epoch = next_edit_epoch();
         Ok(())
     }
 
@@ -2192,6 +2210,7 @@ impl Document {
         self.saved_revision = self.revision;
         self.disk_out_of_sync = false;
         self.edit_epoch = next_edit_epoch();
+        self.original_epoch = next_edit_epoch();
         self.disk_fingerprint = disk_fingerprint;
         Ok(())
     }

@@ -184,6 +184,50 @@ fn edit_epoch_changes_on_every_mutation_and_is_never_reused() {
 }
 
 #[test]
+fn original_epoch_changes_only_with_the_contents_that_edits_start_from() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("original.bin");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let mut doc = Document::open(&path, false).unwrap();
+    let opened = doc.original_epoch();
+
+    doc.overwrite(0, b"A").unwrap();
+    doc.undo().unwrap();
+    doc.redo().unwrap();
+    doc.revert_in_memory();
+    // A background save of the document as it was before the next edit.
+    let saved_epoch = doc.edit_epoch();
+    doc.insert(3, b"B").unwrap();
+    assert!(!doc.finalize_saved_file(path.clone(), saved_epoch).unwrap());
+    for same in [&doc, &doc.read_only_clone(), &doc.original_document()] {
+        assert_eq!(same.original_epoch(), opened);
+    }
+
+    let mut seen = vec![opened];
+    let mut record = |doc: &Document| {
+        let epoch = doc.original_epoch();
+        assert!(!seen.contains(&epoch), "epoch {epoch} reused");
+        seen.push(epoch);
+    };
+    doc.save(SaveStrategy::AtomicSibling, |_| {}).unwrap();
+    record(&doc);
+    doc.overwrite(0, b"C").unwrap();
+    doc.save(SaveStrategy::InPlaceOverwrite, |_| {}).unwrap();
+    record(&doc);
+    doc.save_as(dir.path().join("copy.bin"), |_| {}).unwrap();
+    record(&doc);
+    let copy = doc.path().unwrap().to_path_buf();
+    assert!(doc.finalize_saved_file(copy, doc.edit_epoch()).unwrap());
+    record(&doc);
+    doc.rebase_onto_modified_file().unwrap();
+    record(&doc);
+
+    record(&doc.slice_document(0, 4, false).unwrap());
+    record(&Document::open(&path, false).unwrap());
+    record(&Document::from_bytes(b"0123456789".to_vec(), false));
+}
+
+#[test]
 fn undo_and_new_edit_during_background_save_is_not_finalized() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("collide.bin");
