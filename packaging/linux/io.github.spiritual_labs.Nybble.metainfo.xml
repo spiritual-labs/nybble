@@ -52,6 +52,13 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.9.2" date="2026-12-28">
+      <description>
+        <p>
+          Fixes Replace changing a selection that is not a match, Replace All stopping after 100,000 matches, questions and Save As acting on the wrong tab, comparisons of pipes and of files cut short on disk, and integrity checks that passed without checking the whole file. Editing stays fast after very large replacements.
+        </p>
+      </description>
+    </release>
     <release version="0.9.1" date="2026-12-17">
       <description>
         <p>
