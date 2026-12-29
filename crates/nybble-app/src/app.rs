@@ -34,7 +34,7 @@ use nybble_core::{
 use nybble_formats::{
     FormatKind, IntegrityIssue, IntegrityReport, LayoutExportFormat, NodeEditHint, ParseLimits,
     ParsedDocument, RegionSpan, SchemaEndian, SchemaRegistry, SchemaSpec, StructureNode,
-    export_layout, generate_starter_schema_toml, import_ksy_file, scan_integrity,
+    export_layout, generate_starter_schema_toml, import_ksy_file, repair_integrity, scan_integrity,
 };
 
 use crate::builtin_schemas::{append_builtin_schemas, is_builtin};
@@ -530,6 +530,8 @@ struct IntegrityChecklistState {
     issues: Vec<IntegrityIssue>,
     selected: Vec<bool>,
     target: IntegrityChecklistTarget,
+    /// Whether the list is back with what is wrong after a repair.
+    after_repair: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1339,8 +1341,9 @@ pub struct NybbleApp {
     pending_confirm: Option<PendingAction>,
     after_save_action: Option<PendingAction>,
     integrity_checklist: Option<IntegrityChecklistState>,
-    /// What the check before the last save left unchecked, for the status once the file is saved.
-    save_not_checked: Option<String>,
+    /// What the check before the last save left unrepaired or unchecked, for the status once the
+    /// file is saved.
+    save_note: Option<String>,
     schema_manager_open: bool,
     settings_open: bool,
     installed_schemas: Vec<InstalledSchemaEntry>,
@@ -1703,7 +1706,7 @@ impl NybbleApp {
             pending_confirm: None,
             after_save_action: None,
             integrity_checklist: None,
-            save_not_checked: None,
+            save_note: None,
             schema_manager_open: false,
             settings_open: false,
             installed_schemas,
@@ -2498,11 +2501,8 @@ impl NybbleApp {
                                 self.recompute_grid_layout();
                                 self.refresh_grid();
                                 self.status_message = format!("Saved {}", path.display());
-                                let not_checked = self.save_not_checked.take();
-                                append_status_note(
-                                    &mut self.status_message,
-                                    not_checked.as_deref(),
-                                );
+                                let note = self.save_note.take();
+                                append_status_note(&mut self.status_message, note.as_deref());
                                 self.persist_last_session();
                                 if let Some(action) = self.after_save_action.take() {
                                     return self.execute_pending_action(action);
@@ -4492,67 +4492,13 @@ impl NybbleApp {
                 let Some(state) = self.integrity_checklist.take() else {
                     return Task::none();
                 };
-                let patches: Vec<(u64, Vec<u8>)> = state
-                    .issues
-                    .into_iter()
-                    .zip(state.selected)
-                    .filter(|(_, checked)| *checked)
-                    .map(|(issue, _)| (issue.offset, issue.expected_bytes))
-                    .collect();
-
-                if !patches.is_empty() {
-                    if self.doc.read_only() {
-                        self.after_save_action = None;
-                        self.status_message =
-                            "Read-only mode: cannot apply integrity repairs".to_owned();
-                        return Task::none();
-                    }
-                    let repaired = match self.doc.overwrite_spans(&patches) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            self.after_save_action = None;
-                            self.status_message = format!("Integrity repair failed: {err}");
-                            return Task::none();
-                        }
-                    };
-                    self.node_edit = None;
-                    self.inspector_edit = None;
-                    self.nibble_low = false;
-                    self.refresh_grid();
-                    let edit_task = self.after_doc_edit_tasks();
-                    return match state.target {
-                        IntegrityChecklistTarget::SaveExisting => {
-                            Task::batch([edit_task, self.perform_save_direct()])
-                        }
-                        IntegrityChecklistTarget::SaveAs(path) => {
-                            Task::batch([edit_task, self.start_streaming_save(path)])
-                        }
-                        IntegrityChecklistTarget::ManualOnly => {
-                            self.status_message =
-                                format!("Repaired {repaired} integrity issue(s) (1 undo step)");
-                            edit_task
-                        }
-                    };
-                }
-
-                match state.target {
-                    IntegrityChecklistTarget::SaveExisting => self.perform_save_direct(),
-                    IntegrityChecklistTarget::SaveAs(path) => self.start_streaming_save(path),
-                    IntegrityChecklistTarget::ManualOnly => {
-                        self.status_message = "No integrity repairs selected".to_owned();
-                        Task::none()
-                    }
-                }
+                self.repair_and_continue(state)
             }
             Message::IntegritySaveAnyway => {
                 let Some(state) = self.integrity_checklist.take() else {
                     return Task::none();
                 };
-                match state.target {
-                    IntegrityChecklistTarget::SaveExisting => self.perform_save_direct(),
-                    IntegrityChecklistTarget::SaveAs(path) => self.start_streaming_save(path),
-                    IntegrityChecklistTarget::ManualOnly => Task::none(),
-                }
+                self.continue_after_checklist(state.target)
             }
             Message::IntegrityDismiss => {
                 if let Some(state) = self.integrity_checklist.take() {
@@ -6699,7 +6645,9 @@ impl NybbleApp {
                 );
         }
 
-        let subtitle = text(if is_save {
+        let subtitle = text(if state.after_repair {
+            "These are wrong after the repair: a checksum that covers a repaired one has to be repaired too."
+        } else if is_save {
             "The modified buffer contains stale checksums, CRCs, or header sizes. Repair selected items before writing to disk?"
         } else {
             "Select broken checksums, CRCs, or header sizes below to repair in a single undoable step."
@@ -10315,6 +10263,7 @@ impl NybbleApp {
                 key,
                 modifiers,
                 text: key_text,
+                repeat,
                 ..
             } => {
                 self.shift_held = modifiers.shift();
@@ -10418,7 +10367,8 @@ impl NybbleApp {
                         Key::Named(Named::Escape) => {
                             return self.update(Message::IntegrityDismiss);
                         }
-                        Key::Named(Named::Enter) => {
+                        // A key held down must not confirm a list that came up meanwhile.
+                        Key::Named(Named::Enter) if !repeat => {
                             let can_repair = self.integrity_checklist.as_ref().is_some_and(|st| {
                                 !self.doc.read_only() && st.selected.iter().any(|&v| v)
                             });
@@ -12987,7 +12937,7 @@ impl NybbleApp {
     /// to save. If it finds issues, opens the checklist, which goes on with the save to `target`,
     /// and returns `true`.
     fn pre_save_check_stops(&mut self, target: IntegrityChecklistTarget) -> bool {
-        self.save_not_checked = None;
+        self.save_note = None;
         if self.replace_all_in_progress() {
             self.after_save_action = None;
             self.status_message = "Wait for Replace All to finish before saving".to_owned();
@@ -12997,14 +12947,14 @@ impl NybbleApp {
             return false;
         }
         let report = self.scan_active_integrity();
-        self.save_not_checked = not_checked_note(&report);
+        self.save_note = not_checked_note(&report);
         if report.issues.is_empty() {
             return false;
         }
         let count = report.issues.len();
         self.open_integrity_checklist(report.issues, target);
         self.status_message = format!("Pre-save check found {count} integrity issue(s)");
-        append_status_note(&mut self.status_message, self.save_not_checked.as_deref());
+        append_status_note(&mut self.status_message, self.save_note.as_deref());
         true
     }
 
@@ -13026,7 +12976,91 @@ impl NybbleApp {
             issues,
             selected,
             target,
+            after_repair: false,
         });
+    }
+
+    /// Repairs the issues ticked in the checklist, in one undo step, and goes on to its target.
+    /// Shows the list again instead if that leaves any issue but those the user had unticked: a
+    /// checksum that covers a repaired one, for example, can have been right until then.
+    fn repair_and_continue(&mut self, state: IntegrityChecklistState) -> Task<Message> {
+        let (mut ticked, mut unticked) = (Vec::new(), Vec::new());
+        for (issue, selected) in state.issues.into_iter().zip(state.selected) {
+            if selected {
+                ticked.push(issue);
+            } else {
+                unticked.push(issue);
+            }
+        }
+        let is_save = !matches!(state.target, IntegrityChecklistTarget::ManualOnly);
+        if ticked.is_empty() {
+            if !is_save {
+                self.status_message = "No integrity repairs selected".to_owned();
+            }
+            return self.continue_after_checklist(state.target);
+        }
+        if self.doc.read_only() {
+            self.after_save_action = None;
+            self.status_message = "Read-only mode: cannot apply integrity repairs".to_owned();
+            return Task::none();
+        }
+        let report = match repair_integrity(
+            &mut self.doc,
+            self.explicit_format,
+            self.explicit_schema.as_deref(),
+            &self.schema_registry,
+            &ticked,
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                self.after_save_action = None;
+                self.status_message = format!("Integrity repair failed: {err}");
+                return Task::none();
+            }
+        };
+        self.node_edit = None;
+        self.inspector_edit = None;
+        self.nibble_low = false;
+        self.refresh_grid();
+        let edit_task = self.after_doc_edit_tasks();
+
+        let was_unticked = |issue: &IntegrityIssue| unticked.iter().any(|u| u.is_same_field(issue));
+        let selected: Vec<bool> = report.issues.iter().map(|i| !was_unticked(i)).collect();
+        if selected.contains(&true) {
+            let count = selected.len();
+            self.status_message = if is_save {
+                format!("Pre-save check found {count} integrity issue(s) after the repair")
+            } else {
+                format!("Found {count} integrity issue(s) after the repair")
+            };
+            self.save_note = not_checked_note(&report);
+            append_status_note(&mut self.status_message, self.save_note.as_deref());
+            self.integrity_checklist = Some(IntegrityChecklistState {
+                issues: report.issues,
+                selected,
+                target: state.target,
+                after_repair: true,
+            });
+            return edit_task;
+        }
+
+        let note = not_repaired_note(&report);
+        if is_save {
+            self.save_note = note;
+            return Task::batch([edit_task, self.continue_after_checklist(state.target)]);
+        }
+        self.status_message = format!("Repaired {} integrity issue(s) (1 undo step)", ticked.len());
+        append_status_note(&mut self.status_message, note.as_deref());
+        edit_task
+    }
+
+    /// Starts the save that the checklist held up, if any.
+    fn continue_after_checklist(&mut self, target: IntegrityChecklistTarget) -> Task<Message> {
+        match target {
+            IntegrityChecklistTarget::SaveExisting => self.perform_save_direct(),
+            IntegrityChecklistTarget::SaveAs(path) => self.start_streaming_save(path),
+            IntegrityChecklistTarget::ManualOnly => Task::none(),
+        }
     }
 
     fn perform_save(&mut self) -> Task<Message> {
@@ -13087,8 +13121,8 @@ impl NybbleApp {
                     self.recompute_grid_layout();
                     self.refresh_grid();
                     self.status_message = format!("Saved ({strategy:?})");
-                    let not_checked = self.save_not_checked.take();
-                    append_status_note(&mut self.status_message, not_checked.as_deref());
+                    let note = self.save_note.take();
+                    append_status_note(&mut self.status_message, note.as_deref());
                     if let Some(action) = self.after_save_action.take() {
                         return self.execute_pending_action(action);
                     }
@@ -16071,6 +16105,18 @@ fn append_status_note(status: &mut String, note: Option<&str>) {
 /// What an integrity check left unchecked, if anything, as a note for the status line.
 fn not_checked_note(report: &IntegrityReport) -> Option<String> {
     (!report.unchecked.is_empty()).then(|| format!("Not checked: {}", report.unchecked.join("; ")))
+}
+
+/// What the integrity check after a repair found wrong or left unchecked, if anything, as a note
+/// for the status line.
+fn not_repaired_note(report: &IntegrityReport) -> Option<String> {
+    let not_checked = not_checked_note(report);
+    if report.issues.is_empty() {
+        return not_checked;
+    }
+    let mut note = format!("{} integrity issue(s) not repaired", report.issues.len());
+    append_status_note(&mut note, not_checked.as_deref());
+    Some(note)
 }
 
 /// `path` made absolute against the current directory (unchanged if that fails).
@@ -22345,6 +22391,278 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let _ = app.update(Message::IntegritySaveAnyway);
         assert!(app.integrity_checklist.is_none());
         assert_eq!(app.doc.read_vec(4, 4).unwrap(), 1234u32.to_le_bytes());
+    }
+
+    /// What the checksums of [`nested_checksums`] cover.
+    #[derive(Clone, Copy)]
+    enum Covers {
+        /// The data and all checksums before them.
+        AllBefore,
+        /// The checksum before them. Only the first covers the data.
+        OneBefore,
+    }
+
+    /// The checksum at `level` of [`nested_checksums`], over `covered`, and its algorithm.
+    fn nested_checksum(level: usize, covered: &[u8]) -> (&'static str, [u8; 4]) {
+        // Not a CRC at all levels: a CRC over data and its CRC would be the same for all data.
+        if level.is_multiple_of(2) {
+            ("adler32", nybble_core::adler32_bytes(covered).to_le_bytes())
+        } else {
+            ("crc32", nybble_core::crc32_bytes(covered).to_le_bytes())
+        }
+    }
+
+    /// A file of 16 `data` bytes and then `levels` checksums, all right, and a schema for it.
+    fn nested_checksums(data: u8, levels: usize, covers: Covers) -> (Vec<u8>, String) {
+        let mut bytes = vec![data; 16];
+        let mut schema = "name = \"Nested\"\nid = \"nested\"\nendian = \"little\"\n\
+            [[fields]]\nname = \"Data\"\nkind = \"bytes\"\nlen = 16\n"
+            .to_owned();
+        for level in 0..levels {
+            let start = match covers {
+                Covers::OneBefore if level > 0 => bytes.len() - 4,
+                _ => 0,
+            };
+            let (algo, sum) = nested_checksum(level, &bytes[start..]);
+            bytes.extend(sum);
+            schema.push_str(&format!(
+                "[[fields]]\nname = \"Sum{level}\"\nkind = \"u32\"\n\
+                 verify = {{ algo = \"{algo}\", start = {start} }}\n"
+            ));
+        }
+        (bytes, schema)
+    }
+
+    /// An app with [`nested_checksums`] saved at `path`, and then other data.
+    fn app_with_nested_checksums(
+        path: &std::path::Path,
+        levels: usize,
+        covers: Covers,
+    ) -> NybbleApp {
+        let (bytes, schema) = nested_checksums(1, levels, covers);
+        let schema_path = path.with_extension("toml");
+        std::fs::write(path, bytes).unwrap();
+        std::fs::write(&schema_path, schema).unwrap();
+        let (mut app, _) = NybbleApp::boot(LaunchConfig {
+            files: vec![path.to_path_buf()],
+            schema: Some(schema_path),
+            ..LaunchConfig::default()
+        });
+        assert!(app.scan_active_integrity().issues.is_empty());
+        app.doc.overwrite(0, &[2; 16]).unwrap();
+        app
+    }
+
+    /// Opens the integrity checklist: with a save to `target` or, without one, the Tools menu.
+    fn check_integrity(app: &mut NybbleApp, target: Option<&std::path::Path>) {
+        let message = match target {
+            Some(path) if app.doc.path() == Some(path) => Message::Save,
+            Some(path) => Message::SaveAsDialogPicked(app.doc_id, Some(path.to_path_buf())),
+            None => Message::RunIntegrityCheck,
+        };
+        let _ = app.update(message);
+    }
+
+    /// The offsets of the issues in the integrity checklist, and whether each is ticked.
+    fn listed_issues(app: &NybbleApp) -> Vec<(u64, bool)> {
+        let list = app.integrity_checklist.as_ref().expect("checklist open");
+        let offsets = list.issues.iter().map(|issue| issue.offset);
+        offsets.zip(list.selected.iter().copied()).collect()
+    }
+
+    /// Presses Enter in the integrity checklist: "Repair ... & Save" or "Repair ... Selected".
+    fn repair_ticked(app: &mut NybbleApp) {
+        assert!(app.integrity_checklist.is_some());
+        let _ = app.update(key_press(Key::Named(Named::Enter), Modifiers::empty()));
+    }
+
+    /// Finishes the save to `target` that [`repair_ticked`] has gone on to or, without one, only
+    /// checks that it says that `repaired` issues are repaired. The status ends with `note`.
+    fn assert_repair_went_on(
+        app: &mut NybbleApp,
+        target: Option<&std::path::Path>,
+        repaired: usize,
+        note: &str,
+    ) {
+        assert!(app.integrity_checklist.is_none());
+        let done = if let Some(target) = target {
+            finish_save(app, target);
+            assert_eq!(std::fs::read(target).unwrap(), doc_bytes(app));
+            format!("Saved {}", target.display())
+        } else {
+            format!("Repaired {repaired} integrity issue(s) (1 undo step)")
+        };
+        assert_eq!(app.status_message, format!("{done}{note}"));
+    }
+
+    fn doc_bytes(app: &NybbleApp) -> Vec<u8> {
+        app.doc.read_vec(0, usize::MAX).unwrap()
+    }
+
+    #[test]
+    fn checksums_that_cover_each_other_are_all_right_after_one_repair() {
+        let dir = tempdir().unwrap();
+        let (path, copy) = (dir.path().join("a.bin"), dir.path().join("copy.bin"));
+        for levels in [2, 3] {
+            for target in [Some(&*path), Some(&*copy), None] {
+                let mut app = app_with_nested_checksums(&path, levels, Covers::AllBefore);
+                let edited = doc_bytes(&app);
+                check_integrity(&mut app, target);
+                // All cover the data, so all are in the list.
+                assert_eq!(listed_issues(&app).len(), levels);
+                repair_ticked(&mut app);
+                let right = nested_checksums(2, levels, Covers::AllBefore).0;
+                assert_eq!(doc_bytes(&app), right);
+                // One undo step takes back the whole repair.
+                app.doc.undo();
+                assert_eq!(doc_bytes(&app), edited);
+                app.doc.redo();
+                assert_repair_went_on(&mut app, target, levels, "");
+            }
+        }
+    }
+
+    #[test]
+    fn the_checklist_comes_back_for_a_checksum_that_a_repair_made_wrong() {
+        let dir = tempdir().unwrap();
+        let (path, copy) = (dir.path().join("a.bin"), dir.path().join("copy.bin"));
+        for levels in [2, 3] {
+            for target in [Some(&*path), Some(&*copy), None] {
+                let mut app = app_with_nested_checksums(&path, levels, Covers::OneBefore);
+                std::fs::write(&copy, b"old").unwrap();
+                let saved = target.map(|target| std::fs::read(target).unwrap());
+                if target.is_some() {
+                    app.after_save_action = Some(super::PendingAction::CloseTab);
+                }
+                check_integrity(&mut app, target);
+                let found = match target {
+                    Some(_) => "Pre-save check found 1 integrity issue(s)",
+                    None => "Found 1 integrity issue(s)",
+                };
+                assert_eq!(app.status_message, found);
+                // Only the first covers the data. The repair of each makes the next one wrong.
+                assert_eq!(listed_issues(&app), [(16, true)]);
+                for level in 1..levels as u64 {
+                    repair_ticked(&mut app);
+                    let mut held = key_press(Key::Named(Named::Enter), Modifiers::empty());
+                    if let Message::KeyboardEvent(keyboard::Event::KeyPressed { repeat, .. }) =
+                        &mut held
+                    {
+                        *repeat = true;
+                    }
+                    // Enter held down since then does not confirm the new list.
+                    let _ = app.update(held);
+                    assert_eq!(listed_issues(&app), [(16 + 4 * level, true)]);
+                    assert_eq!(app.status_message, format!("{found} after the repair"));
+                    // Nothing is saved yet, and what was to follow the save still is.
+                    assert!(!app.save_in_progress());
+                    assert_eq!(target.map(|target| std::fs::read(target).unwrap()), saved);
+                    assert_eq!(app.after_save_action.is_some(), target.is_some());
+                }
+                repair_ticked(&mut app);
+                let right = nested_checksums(2, levels, Covers::OneBefore).0;
+                assert_eq!(doc_bytes(&app), right);
+                assert_eq!(app.after_save_action.take().is_some(), target.is_some());
+                assert_repair_went_on(&mut app, target, 1, "");
+            }
+        }
+    }
+
+    #[test]
+    fn unticked_issues_stay_as_they_are_and_do_not_bring_the_checklist_back() {
+        let dir = tempdir().unwrap();
+        let (path, copy) = (dir.path().join("a.bin"), dir.path().join("copy.bin"));
+        for target in [Some(&*path), Some(&*copy), None] {
+            // All choices of one or two of three checksums, as the bits of `ticked`.
+            for ticked in 1..7usize {
+                let mut app = app_with_nested_checksums(&path, 3, Covers::AllBefore);
+                let edited = doc_bytes(&app);
+                check_integrity(&mut app, target);
+                for level in (0..3).filter(|level| ticked & (1 << level) == 0) {
+                    let _ = app.update(Message::IntegrityToggleItem(level));
+                }
+                repair_ticked(&mut app);
+                let bytes = doc_bytes(&app);
+                for level in 0..3 {
+                    let at = 16 + 4 * level;
+                    if ticked & (1 << level) == 0 {
+                        assert_eq!(bytes[at..at + 4], edited[at..at + 4]);
+                    } else {
+                        assert_eq!(bytes[at..at + 4], nested_checksum(level, &bytes[..at]).1);
+                    }
+                }
+                let repaired = ticked.count_ones() as usize;
+                let note = format!(" | {} integrity issue(s) not repaired", 3 - repaired);
+                assert_repair_went_on(&mut app, target, repaired, &note);
+            }
+
+            // In a list that comes back for another checksum, one stays unticked, although what it
+            // should hold is not the same after each repair.
+            let mut app = app_with_nested_checksums(&path, 3, Covers::OneBefore);
+            app.doc.overwrite(24, &[0; 4]).unwrap();
+            check_integrity(&mut app, target);
+            assert_eq!(listed_issues(&app), [(16, true), (24, true)]);
+            let _ = app.update(Message::IntegrityToggleItem(1));
+            repair_ticked(&mut app);
+            assert_eq!(listed_issues(&app), [(20, true), (24, false)]);
+            repair_ticked(&mut app);
+            assert_eq!(doc_bytes(&app)[24..], [0; 4]);
+            assert_repair_went_on(&mut app, target, 1, " | 1 integrity issue(s) not repaired");
+        }
+
+        // A file with another hard link is patched in place, at once.
+        #[cfg(unix)]
+        {
+            let mut app = app_with_nested_checksums(&path, 2, Covers::AllBefore);
+            std::fs::hard_link(&path, dir.path().join("link.bin")).unwrap();
+            check_integrity(&mut app, Some(&path));
+            let _ = app.update(Message::IntegrityToggleItem(1));
+            repair_ticked(&mut app);
+            assert_eq!(
+                app.status_message,
+                "Saved (InPlaceOverwrite) | 1 integrity issue(s) not repaired"
+            );
+        }
+    }
+
+    #[test]
+    fn checksums_that_cannot_all_be_right_are_not_called_repaired_or_saved_unseen() {
+        let dir = tempdir().unwrap();
+        let (path, copy) = (dir.path().join("loop.png"), dir.path().join("copy.png"));
+        let schema_path = dir.path().join("loop.toml");
+        // The CRC of a PNG chunk covers the checksum of the schema in it, which covers that CRC.
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x04tEXt\0\0\0\0\0\0\0\0\0\0\0\0IEND\xAE\x42\x60\x82";
+        std::fs::write(
+            &schema_path,
+            "name = \"Loop\"\nid = \"loop\"\n[[fields]]\nname = \"Sum\"\nkind = \"u32\"\n\
+             offset = 16\nverify = { algo = \"adler32\", start = 20, len = 4 }\n",
+        )
+        .unwrap();
+        for target in [Some(&*path), Some(&*copy), None] {
+            std::fs::write(&path, png).unwrap();
+            let (mut app, _) = NybbleApp::boot(LaunchConfig {
+                files: vec![path.clone()],
+                schema: Some(schema_path.clone()),
+                format: Some(super::FormatKind::Png),
+                ..LaunchConfig::default()
+            });
+            app.doc.overwrite(0, &[0x89]).unwrap();
+            check_integrity(&mut app, target);
+            assert_eq!(listed_issues(&app), [(16, true), (20, true)]);
+            for _ in 0..3 {
+                repair_ticked(&mut app);
+                let listed = listed_issues(&app);
+                assert!(!listed.is_empty() && listed.iter().all(|&(_, ticked)| ticked));
+                let found = format!("ound {} integrity issue(s) after the repair", listed.len());
+                assert!(app.status_message.ends_with(&found));
+                assert!(!app.save_in_progress());
+            }
+            // The user can still save the file as it is.
+            if let Some(target) = target {
+                let _ = app.update(Message::IntegritySaveAnyway);
+                finish_save(&mut app, target);
+            }
+        }
     }
 
     #[test]
