@@ -2791,8 +2791,9 @@ impl NybbleApp {
                 if let Some(previous) = &mut diff.previous_build {
                     *previous = PreviousBuild::of(&diff.right_doc);
                     if *previous == PreviousBuild::Overwritten {
+                        let len = diff.right_doc.len();
                         self.close_diff_session();
-                        self.status_message = self.previous_build_lost_message();
+                        self.status_message = self.previous_build_lost_message(len);
                         return Task::none();
                     }
                 }
@@ -4685,7 +4686,7 @@ impl NybbleApp {
                 };
                 let previous = PreviousBuild::of(&prev);
                 if previous == PreviousBuild::Overwritten {
-                    self.status_message = self.previous_build_lost_message();
+                    self.status_message = self.previous_build_lost_message(prev.len());
                     return Task::none();
                 }
                 self.init_diff_session(prev, "Previous Build (Watch)".to_owned(), false);
@@ -14005,11 +14006,18 @@ impl NybbleApp {
         self.refresh_right_grid();
     }
 
-    fn previous_build_lost_message(&self) -> String {
+    /// What Diff vs Prev says about a previous build of `len` bytes that was overwritten.
+    fn previous_build_lost_message(&self, len: u64) -> String {
+        let limit = self.config.memory_profile.max_watch_delta_bytes();
+        if len <= limit {
+            return "Cannot compare: the previous build was overwritten before it was read into \
+                    memory"
+                .to_owned();
+        }
         format!(
             "Cannot compare: the previous build was overwritten in place and not kept in memory \
              (limit {})",
-            fmt_bytes_human(self.config.memory_profile.max_watch_delta_bytes())
+            fmt_bytes_human(limit)
         )
     }
 
@@ -23209,14 +23217,16 @@ verify = { algo = "crc32", start = 0, len = 4 }
             app
         };
 
-        for (new, expected) in [
+        for (new, bar, diff) in [
             (
                 next_build(&old, [4_900_000], 0),
                 "5000000 B (same size) | byte delta unavailable (file was overwritten in place)",
+                "Cannot compare: the previous build was overwritten before it was read into memory",
             ),
             (
                 next_build(&old, [], 1234),
                 "5000000 -> 5001234 B (+1234 B) | 1 hunk(s), 1234 B changed",
+                "Diff (Aligned): 1 hunk(s), 1234 differing B",
             ),
         ] {
             let mut app = boot();
@@ -23227,7 +23237,12 @@ verify = { algo = "crc32", start = 0, len = 4 }
             assert_eq!(app.watch_reload_count, 0);
             let _ = app.update(Message::WatchedBuildRead(read()));
             poll_watched_build(&mut app);
-            assert_eq!(watch_bar(&app), expected);
+            assert_eq!(watch_bar(&app), bar);
+            let _ = app.update(Message::WatchDiffPrevious);
+            if app.diff.is_some() {
+                finish_diff(&mut app);
+            }
+            assert_eq!(app.status_message, diff);
         }
 
         // A build that is still being written gives way to the finished one, which is compared
