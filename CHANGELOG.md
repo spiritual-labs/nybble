@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Insert File**: **Insert File at Cursor...** and **Insert File Here...** inserted the file where the cursor was when it was picked, even if the cursor had been moved, or an edit had moved the bytes around it, since the dialog was opened. Nothing is inserted now if the cursor has moved or the document has changed, and the status bar says so.
 - **Split File**: if another chunk size was entered while the dialog was open, the file was split by that one, even if it was only half typed. Nothing is written now in this case, and the status bar says so.
 - **Patch export**: if a comparison was closed while the dialog was open, the patch contained the tab's unsaved edits instead, and if another one was opened, the patch contained that one. If the unsaved edits were saved or undone meanwhile, the patch was empty. Nothing is written now in these cases, and the status bar says so.
+- **Export Layout**: if another schema or format was applied while the dialog was open, or an edit changed the detected one, the layout of the new one was written. Nothing is written now in these cases, nor if the schema was reloaded, and the status bar says so. Edits that only change values are exported as before. Right after such a change, while the structure was still being parsed, **Export Layout** and **Copy Layout** could use the previous schema or format; they now always use the current one.
 
 ## [0.9.2] - 2026-12-28
 

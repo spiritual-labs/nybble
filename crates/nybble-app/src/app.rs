@@ -497,6 +497,13 @@ pub enum PendingAction {
     RevertToSaved,
 }
 
+/// What an exported layout comes from, see [`NybbleApp::layout_source`].
+#[derive(Debug, Clone)]
+pub struct LayoutSource {
+    schema: Option<Arc<SchemaSpec>>,
+    format: Option<FormatKind>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpProgress {
     pub label: String,
@@ -880,7 +887,9 @@ pub enum Message {
     DismissWatchDelta,
     CopyLayoutExport(LayoutExportFormat),
     RequestExportLayout(LayoutExportFormat),
-    ExportLayoutPicked(u64, LayoutExportFormat, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the [`NybbleApp::layout_source`] when the dialog
+    /// was opened.
+    ExportLayoutPicked(u64, LayoutSource, LayoutExportFormat, Option<PathBuf>),
     RequestExportHexDump,
     /// As [`Message::SaveSelectionPicked`], for the whole document if nothing was selected.
     ExportHexDumpPicked(u64, Option<(u64, u64)>, Option<PathBuf>),
@@ -4591,14 +4600,16 @@ impl NybbleApp {
                 }
             },
             Message::RequestExportLayout(fmt) => match self.build_active_layout_export(fmt) {
-                Ok(_) => pick_export_layout_task(self.doc_id, fmt),
+                Ok(_) => pick_export_layout_task(self.doc_id, self.layout_source(), fmt),
                 Err(err) => {
                     self.status_message = err;
                     Task::none()
                 }
             },
-            Message::ExportLayoutPicked(doc_id, fmt, Some(path)) => {
-                if self.refuse_for_another_document(doc_id, "Export") {
+            Message::ExportLayoutPicked(doc_id, source, fmt, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Export")
+                    || self.refuse_for_another_layout_source(&source)
+                {
                     return Task::none();
                 }
                 match self.build_active_layout_export(fmt) {
@@ -4617,7 +4628,7 @@ impl NybbleApp {
                 }
                 Task::none()
             }
-            Message::ExportLayoutPicked(_, _, None) => Task::none(),
+            Message::ExportLayoutPicked(_, _, _, None) => Task::none(),
             Message::OpenSchemaManager => {
                 self.open_menu = None;
                 self.context_menu = None;
@@ -12881,34 +12892,42 @@ impl NybbleApp {
         self.after_doc_edit_tasks()
     }
 
-    fn build_active_layout_export(&self, format: LayoutExportFormat) -> Result<String, String> {
-        let doc_path = self.doc.path();
-        let active_schema = self.explicit_schema.clone().or_else(|| {
-            if self.explicit_format.is_none() {
-                self.schema_registry
-                    .find_override_matching(&self.doc, doc_path)
-                    .or_else(|| {
-                        if nybble_formats::sniff(&self.doc) == FormatKind::Unknown {
-                            self.schema_registry
-                                .find_matching_for_path(&self.doc, doc_path)
-                        } else {
-                            None
-                        }
-                    })
-            } else {
-                None
+    /// The schema and format that the active document's layout comes from: those chosen for it or,
+    /// if none were, the one detected, as in [`ParsedDocument::parse_with_schemas_for_path`].
+    fn layout_source(&self) -> LayoutSource {
+        let mut source = LayoutSource {
+            schema: self.explicit_schema.clone(),
+            format: self.explicit_format,
+        };
+        if source.schema.is_none() && source.format.is_none() {
+            let (registry, path) = (&self.schema_registry, self.doc.path());
+            source.schema = registry.find_override_matching(&self.doc, path);
+            if source.schema.is_none() {
+                match nybble_formats::sniff(&self.doc) {
+                    FormatKind::Unknown => {
+                        source.schema = registry.find_matching_for_path(&self.doc, path);
+                    }
+                    format => source.format = Some(format),
+                }
             }
-        });
-        let mut parsed = self.parsed.clone();
-        if parsed.roots.is_empty() && !self.doc.is_empty() {
-            parsed = parse_document_for_path(
+        }
+        source
+    }
+
+    fn build_active_layout_export(&self, format: LayoutExportFormat) -> Result<String, String> {
+        let active_schema = self.layout_source().schema;
+        // While a parse is pending, `self.parsed` is still from before the last change.
+        let mut parsed = if self.parse_pending || self.parsed.roots.is_empty() {
+            parse_document_for_path(
                 &self.doc,
-                doc_path,
+                self.doc.path(),
                 self.explicit_format,
                 active_schema.as_deref(),
                 &self.schema_registry,
-            );
-        }
+            )
+        } else {
+            self.parsed.clone()
+        };
         parsed.expand_to_depth(&self.doc, 2, 1024);
         if parsed.roots.is_empty() && active_schema.is_none() {
             return Err("No parsed structure or active schema to export".to_owned());
@@ -13215,6 +13234,20 @@ impl NybbleApp {
             return false;
         }
         self.status_message = format!("{action} cancelled: the selection has changed");
+        true
+    }
+
+    /// Whether a layout export is refused because its file dialog was opened for another
+    /// [`Self::layout_source`] than the current one. A schema that was loaded again counts as
+    /// another one: its file may have changed.
+    fn refuse_for_another_layout_source(&mut self, source: &LayoutSource) -> bool {
+        let schema = |source: &LayoutSource| source.schema.as_ref().map(Arc::as_ptr);
+        let current = self.layout_source();
+        if schema(source) == schema(&current) && source.format == current.format {
+            return false;
+        }
+        self.status_message =
+            "Export cancelled: the schema or format was changed or reloaded".to_owned();
         true
     }
 
@@ -16757,7 +16790,11 @@ fn pick_diff_file_task(doc_id: u64) -> Task<Message> {
     )
 }
 
-fn pick_export_layout_task(doc_id: u64, format: LayoutExportFormat) -> Task<Message> {
+fn pick_export_layout_task(
+    doc_id: u64,
+    source: LayoutSource,
+    format: LayoutExportFormat,
+) -> Task<Message> {
     Task::perform(
         async move {
             let ext = format.default_extension();
@@ -16768,7 +16805,7 @@ fn pick_export_layout_task(doc_id: u64, format: LayoutExportFormat) -> Task<Mess
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |p| Message::ExportLayoutPicked(doc_id, format, p),
+        move |p| Message::ExportLayoutPicked(doc_id, source, format, p),
     )
 }
 
@@ -20113,6 +20150,7 @@ color = "signature"
                 "Export",
                 Message::ExportLayoutPicked(
                     opened_for,
+                    app.layout_source(),
                     nybble_formats::LayoutExportFormat::Csv,
                     picked.clone(),
                 ),
@@ -20256,6 +20294,86 @@ color = "signature"
             app.status_message,
             "Split cancelled: the chunk size has changed"
         );
+    }
+
+    #[test]
+    fn layout_export_refuses_another_schema_or_format() {
+        use nybble_formats::FormatKind::{Gif, Png};
+        use nybble_formats::LayoutExportFormat::{CStruct, Csv, RustStruct};
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("layout");
+        // The demo PNG, with another tab next to it.
+        let mut app = test_app();
+        let doc_id = app.doc_id;
+        let _ = app.update(Message::NewFile);
+        let _ = app.update(Message::SwitchTab(0));
+        let write = |offset, hex: &str| {
+            vec![
+                Message::TreeSelectNode { offset, length: 0 },
+                Message::ClipboardPaste(Some(hex.to_owned())),
+            ]
+        };
+        let load = |field: &str| {
+            let path = dir.path().join(field);
+            let toml = "name = \"Mine\"\nid = \"mine\"\n[[fields]]\nkind = \"u64\"\nname = ";
+            std::fs::write(&path, format!("{toml}\"{field}\"\n")).unwrap();
+            Message::SchemaDialogPicked(doc_id, Some(path))
+        };
+        let apply = |id: &str| Message::ApplyInstalledSchema(id.to_owned());
+        let force = |format| Message::SetFormatOverride(Some(format));
+        let detect = || Message::ClearExplicitSchema;
+        // The width that the first edit writes.
+        let png = Some("1999 px");
+
+        // What happens while a dialog is open, one dialog after the other, and what the layout
+        // contains, if it is exported.
+        for (meanwhile, exported) in [
+            // Values are exported as they are now.
+            (write(16, "00 00 07 CF"), png),
+            (vec![Message::SwitchTab(1), Message::SwitchTab(0)], png),
+            // Choosing what is detected anyway changes nothing.
+            (vec![force(Png)], png),
+            (vec![force(Gif)], None),
+            (vec![detect()], None),
+            (vec![load("Magic")], None),
+            // The same schema, which may have changed since it was loaded.
+            (vec![load("Corrected")], None),
+            (vec![Message::ReloadSchemas], None),
+            (vec![apply("ico")], None),
+            (vec![detect()], None),
+            (vec![load("Magic"), detect()], png),
+            // Edits that lead to another format, or to a schema, if neither was chosen.
+            (write(0, "47 49 46 38 39 61"), None),
+            (write(0, "42 4D 00 00 00 00 00 00 00 00"), None),
+            (vec![apply("bmp")], Some("reserved")),
+        ] {
+            let source = app.layout_source();
+            for message in meanwhile {
+                // The last change is still being parsed when the dialog is answered.
+                let parsed = (app.structure_parse_job())();
+                let _ = app.update(Message::ParsedCompleted(app.parse_gen, parsed));
+                let _ = app.update(message);
+            }
+            for format in [CStruct, RustStruct, Csv] {
+                let _ = app.update(Message::ExportLayoutPicked(
+                    doc_id,
+                    source.clone(),
+                    format,
+                    Some(out.clone()),
+                ));
+                if let Some(expected) = exported {
+                    let layout = std::fs::read_to_string(&out).unwrap();
+                    assert!(layout.to_lowercase().contains(expected), "{layout}");
+                    std::fs::remove_file(&out).unwrap();
+                } else {
+                    assert_eq!(
+                        app.status_message,
+                        "Export cancelled: the schema or format was changed or reloaded"
+                    );
+                    assert!(!out.exists());
+                }
+            }
+        }
     }
 
     #[test]
@@ -22809,6 +22927,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let rs_out = dir.path().join("demo.rs");
         let _ = app.update(Message::ExportLayoutPicked(
             app.doc_id,
+            app.layout_source(),
             LayoutExportFormat::RustStruct,
             Some(rs_out.clone()),
         ));
@@ -22819,6 +22938,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let csv_out = dir.path().join("demo.csv");
         let _ = app.update(Message::ExportLayoutPicked(
             app.doc_id,
+            app.layout_source(),
             LayoutExportFormat::Csv,
             Some(csv_out.clone()),
         ));
@@ -22836,6 +22956,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
         let h_out = dir.path().join("hdr.h");
         let _ = app.update(Message::ExportLayoutPicked(
             app.doc_id,
+            app.layout_source(),
             LayoutExportFormat::CStruct,
             Some(h_out.clone()),
         ));
@@ -22860,6 +22981,7 @@ verify = { algo = "crc32", start = 0, len = 4 }
 
         let _ = app.update(Message::ExportLayoutPicked(
             app.doc_id,
+            app.layout_source(),
             LayoutExportFormat::RustStruct,
             Some(out.clone()),
         ));
