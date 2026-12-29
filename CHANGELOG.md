@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Integrity check**: with a custom schema whose checksums cover each other, a repair could leave a wrong checksum, or even write one. All repairs were computed before any was written, and nothing was checked afterwards. A checksum that covers a repaired one was therefore wrong in the saved file, although the status bar only said "Saved ..." or "Repaired N integrity issue(s)". Ticked checksums are now computed from the inside out, in one undo step, and then the file is checked again. If that finds a checksum wrong that was not unticked, the list comes back with it before anything is saved, and the status bar says how many unticked ones are still wrong. No bundled schema has checksums (`verify`), so files that only use those were not affected.
 - **Hex view**: if a file became shorter on disk while it was open, or holds fewer bytes than its size says, as files in `/sys` do, the hex view showed bytes of the previous view or of another tab in place of the missing ones. It now shows `--` for them.
+- **External-change banner**: if a search, Find All, Replace All, custom CRC, string extraction, statistics, hex dump export, Save Selection, split, patch export or comparison failed because the file had changed on disk, the banner that offers **Reload** appeared only when the window got the focus or another tab was selected. It now appears together with the error.
 
 ## [0.9.2] - 2026-12-28
 

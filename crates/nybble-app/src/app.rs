@@ -2229,6 +2229,7 @@ impl NybbleApp {
                         self.status_message = "No match found".to_owned();
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -2680,6 +2681,7 @@ impl NybbleApp {
                         self.refresh_right_grid();
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Diff failed: {e}");
                     }
                 }
@@ -2833,6 +2835,7 @@ impl NybbleApp {
                         );
                     }
                     Err(err) => {
+                        self.raise_external_change_banner();
                         self.status_message = err;
                     }
                 }
@@ -2906,6 +2909,7 @@ impl NybbleApp {
                         }
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                         Task::none()
                     }
@@ -2982,6 +2986,7 @@ impl NybbleApp {
                         self.stats_notice = None;
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.stats_notice = Some(format!("Stats failed: {e}"));
                     }
                 }
@@ -3023,6 +3028,7 @@ impl NybbleApp {
                         };
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -3070,6 +3076,7 @@ impl NybbleApp {
                         };
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -3206,6 +3213,7 @@ impl NybbleApp {
                     }
                     Err(e) => {
                         self.crc_result = None;
+                        self.raise_external_change_banner();
                         self.status_message = e;
                     }
                 }
@@ -3574,6 +3582,7 @@ impl NybbleApp {
                             format!("Saved {bytes} B selection to {}", path.display());
                     }
                     Err(err) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Save selection failed: {err}");
                     }
                 }
@@ -3746,6 +3755,7 @@ impl NybbleApp {
                         self.status_message = format!("Split file into {} chunk(s)", parts.len());
                     }
                     Err(err) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Split failed: {err}");
                     }
                 }
@@ -4647,6 +4657,7 @@ impl NybbleApp {
                         );
                     }
                     Err(e) => {
+                        self.raise_external_change_banner();
                         self.status_message = format!("Export Hex Dump failed: {e}");
                     }
                 }
@@ -12309,6 +12320,7 @@ impl NybbleApp {
                 Err(e) => {
                     self.selection_stats = None;
                     self.histogram_hover = None;
+                    self.raise_external_change_banner();
                     self.stats_notice = Some(format!("Stats failed: {e}"));
                 }
             }
@@ -13114,8 +13126,9 @@ impl NybbleApp {
         self.external_change != ExternalChange::None
     }
 
-    /// Shows the external-change banner if the active document's file changed on disk, so a
-    /// save refused because of it offers Reload (and Keep where possible).
+    /// Shows the external-change banner if the active document's file changed on disk, so
+    /// that a save or another operation that failed because of it offers Reload (and Keep
+    /// where possible).
     fn raise_external_change_banner(&mut self) {
         if self.probe_external_change() && !self.external_change_detected {
             self.external_change_detected = true;
@@ -17802,6 +17815,134 @@ color = "signature"
         let _ = app.update(Message::ReloadExternalFile);
         assert!(!app.external_change_detected);
         assert_eq!(app.doc.read_vec(0, 32).unwrap(), b"VERSION_3_FINAL");
+    }
+
+    /// What a read of missing bytes fails with after [`cut_short`].
+    const CUT_ERROR: &str =
+        "backing file modified externally (expected 300000 bytes, found 100000 bytes)";
+
+    /// Opens files of 300,000 bytes in tabs. No more than their first 64 KiB are cached by then.
+    fn app_with_long_files(dir: &std::path::Path, names: &[&str]) -> NybbleApp {
+        let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
+        for path in &files {
+            std::fs::write(path, vec![0x11; 300_000]).unwrap();
+        }
+        let (app, _) = NybbleApp::boot(LaunchConfig {
+            files,
+            bytes_per_row: Some(16),
+            ..LaunchConfig::default()
+        });
+        app
+    }
+
+    /// Cuts a file short in place, as a program does that starts to rewrite it.
+    fn cut_short(path: impl AsRef<std::path::Path>) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(100_000).unwrap();
+    }
+
+    #[test]
+    fn an_operation_that_fails_offers_to_reload_a_file_that_was_cut_short() {
+        type Failure = fn(&NybbleApp) -> Message;
+        fn why() -> String {
+            CUT_ERROR.to_owned()
+        }
+        let failures: [(&str, Failure); 11] = [
+            ("search", |app| Message::SearchCompleted {
+                generation: app.op_gen,
+                match_len: 1,
+                wrapped: false,
+                result: Err(why()),
+            }),
+            ("Find All", |app| Message::FindAllCompleted {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                results: Err(why()),
+            }),
+            ("Replace All", |app| Message::ReplaceAllMatchesFound {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                replacement: Vec::new(),
+                matches: Err(why()),
+            }),
+            ("custom CRC", |app| Message::CustomCrcComputed {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                width: 32,
+                result: Err(why()),
+            }),
+            ("strings", |app| Message::StringsExtracted {
+                generation: app.op_gen,
+                revision: app.doc.edit_epoch(),
+                result: Err(why()),
+            }),
+            ("statistics", |app| Message::SelectionStatsComputed {
+                generation: app.stats_gen,
+                revision: app.doc.edit_epoch(),
+                start: 0,
+                len: app.doc.len(),
+                stats: Err(why()),
+            }),
+            ("hex dump", |app| Message::HexDumpExportCompleted {
+                generation: app.op_gen,
+                path: "out.txt".into(),
+                bytes_len: app.doc.len(),
+                markdown: false,
+                result: Err(why()),
+            }),
+            ("Save Selection", |app| Message::SaveSelectionCompleted {
+                generation: app.op_gen,
+                path: "out.bin".into(),
+                result: Err(why()),
+            }),
+            ("split", |app| Message::SplitCompleted {
+                generation: app.op_gen,
+                result: Err(why()),
+            }),
+            ("patch export", |app| Message::PatchExportCompleted {
+                generation: app.op_gen,
+                path: "out.bps".into(),
+                format: nybble_core::PatchFormat::Bps,
+                bytes_len: 0,
+                result: Err(why()),
+            }),
+            ("comparison", |app| Message::DiffCompleted {
+                generation: app.diff.as_ref().unwrap().diff_gen,
+                result: Err(why()),
+            }),
+        ];
+        let dir = tempdir().unwrap();
+        for (name, failure) in failures {
+            for is_cut in [false, true] {
+                let mut app = app_with_long_files(dir.path(), &["a", "b"]);
+                let _ = app.update(Message::DiffWithTab(1));
+                let rows = app.grid_config.visible_rows;
+                if is_cut {
+                    cut_short(dir.path().join("a"));
+                }
+                let failure = failure(&app);
+                let _ = app.update(failure);
+                let notice = app.stats_notice.as_deref().unwrap_or_default();
+                let shown = format!("{} | {notice}", app.status_message);
+                assert!(shown.contains(CUT_ERROR), "{name}: {shown}");
+                // Without a change on disk, there is nothing to reload.
+                assert_eq!(app.external_change_detected, is_cut, "{name}");
+                assert_eq!(app.grid_config.visible_rows < rows, is_cut, "{name}");
+            }
+        }
+
+        // Up to 256 KiB, the statistics are computed at once.
+        let mut app = app_with_long_files(dir.path(), &["a"]);
+        cut_short(dir.path().join("a"));
+        app.selection = Some((90_000, 110_000));
+        let _ = app.refresh_selection_stats();
+        let notice = format!("Stats failed: {CUT_ERROR}");
+        assert_eq!(app.stats_notice, Some(notice));
+        assert!(app.external_change_detected);
+
+        let _ = app.update(Message::ReloadExternalFile);
+        assert!(!app.external_change_detected);
+        assert_eq!(app.doc.len(), 100_000);
     }
 
     #[test]
