@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "nybble-app"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "clap",
  "iced",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "nybble-core"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "lru 0.19.2",
  "memchr",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "nybble-formats"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "nybble-core",
  "serde",

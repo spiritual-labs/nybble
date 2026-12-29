@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-28
+
+This release fixes cases in which Nybble changed the wrong bytes, lost unsaved edits, or reported a result it had not checked. **Replace** could overwrite a selection that was not a match, **Replace All** stopped after 100,000 matches but reported success, and a question or **Save As** could act on another tab than the one it was opened for. `nybble diff` called any two pipes identical, and "Integrity check passed" was also shown for files that had been checked only in part or not at all. Updating from 0.9.1 is recommended.
+
 ### Changed
 - **CLI**: `diff` (for either file) and `patch` (for the base file) read stdin for `-`, as `inspect`, `hash`, `search`, `strings`, `dump`, `slice` and `split` already did; they used to look for a file named `-`.
 - **Library API**: `scan_integrity` replaces `scan_integrity_issues_for_path` and returns an `IntegrityReport`: the issues, how many checksums and sizes were compared, and what was left unchecked. `PagedFile::open` and `Document::open` fail with `<path> is not a regular file` for a pipe, device or directory instead of opening it as an empty or unreadable document. `Document::replace_occurrences` takes the matches in ascending order as `MatchRuns`, which the new `for_each_match` search can fill, returns their number as `u64`, and fails if one lies outside the document instead of skipping it. `PieceTable::replace_matches` replaces `replace_sorted_non_overlapping`. `pieces` of `PieceTable` and `PieceTableSnapshot` returns a `PieceList`, which `restore_pieces` now takes; `pieces_arc`, `add_spans` and `PagedFile::invalidate_range` are gone. `ByteSource` has two new methods with defaults, `read_chunk` and `verify_unmodified`; a source that wraps another one should forward `verify_unmodified`, or it does not notice that a file was cut short.
@@ -137,5 +141,6 @@ The Linux release binaries needed glibc 2.43 and so failed to start on most dist
 - **Packaging & CI**:
   - Cross-platform GitHub Actions CI & release pipelines for macOS Universal (`.app`/`.dmg`/`.tar.gz`), Linux `x86_64` (`.AppImage`/`.tar.gz`), and Windows `x86_64` (`.msi`/`.zip`), plus package manager manifest generators (Homebrew, WinGet, Scoop, AUR, Flathub) and `cargo-fuzz` targets.
 
-[Unreleased]: https://github.com/spiritual-labs/nybble/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/spiritual-labs/nybble/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/spiritual-labs/nybble/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/spiritual-labs/nybble/releases/tag/v0.9.1
