@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{ByteSource, CoreError};
@@ -6,7 +7,15 @@ use crate::{ByteSource, CoreError};
 const DIFF_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_HUNKS: usize = 100_000;
 const DEFAULT_STRUCTURAL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Length of the byte groups that are looked up to find a match further away.
+const ANCHOR_BYTES: usize = 8;
+/// Longer data is indexed at evenly spaced positions only, between this many and twice as many.
+const MIN_ANCHOR_POSITIONS: usize = 65_536;
+/// Groups that occur more often, such as zeros, do not tell which parts of two files belong
+/// together, and following all of them would take quadratic time.
 const MAX_ANCHOR_POSITIONS_PER_KEY: usize = 4;
+/// Limit on the common blocks to line up, which takes quadratic time.
+const MAX_COMMON_BLOCKS: usize = 2048;
 
 /// Kind of change represented by a [`DiffHunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +37,8 @@ pub enum DiffMode {
     Auto,
     /// Fixed-offset streaming byte comparison (`O(1)` RAM for multi-GB files).
     Aligned,
-    /// Anchor-assisted insert/delete/replace diff for bounded binary sizes.
+    /// Anchor-assisted insert/delete/replace diff for bounded binary sizes. Swapping the two
+    /// sides gives the same hunks, mirrored.
     Structural,
 }
 
@@ -378,84 +388,98 @@ fn diff_structural(
     let left_bytes = read_all_bounded(left, cancel)?;
     let right_bytes = read_all_bounded(right, cancel)?;
 
-    let min_len = left_bytes.len().min(right_bytes.len());
-    let mut prefix = 0usize;
-    while prefix < min_len && left_bytes[prefix] == right_bytes[prefix] {
-        prefix += 1;
-    }
+    let prefix = common_prefix(&left_bytes, &right_bytes);
+    let suffix = common_suffix(&left_bytes[prefix..], &right_bytes[prefix..]);
+    let left_rest = &left_bytes[prefix..left_bytes.len() - suffix];
+    let right_rest = &right_bytes[prefix..right_bytes.len() - suffix];
 
-    let mut suffix = 0usize;
-    let rem_min = min_len - prefix;
-    while suffix < rem_min
-        && left_bytes[left_bytes.len() - 1 - suffix] == right_bytes[right_bytes.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let a = &left_bytes[prefix..left_bytes.len() - suffix];
-    let b = &right_bytes[prefix..right_bytes.len() - suffix];
+    // The search does not treat its two sides alike. As the shorter one always comes first,
+    // swapping the files only mirrors the hunks.
+    let swapped = (left_rest.len(), left_rest) > (right_rest.len(), right_rest);
+    let (a, b) = if swapped {
+        (right_rest, left_rest)
+    } else {
+        (left_rest, right_rest)
+    };
+    let to_hunk = |range_a: Range<usize>, range_b: Range<usize>| {
+        let (left, right) = if swapped {
+            (range_b, range_a)
+        } else {
+            (range_a, range_b)
+        };
+        DiffHunk {
+            left_offset: (prefix + left.start) as u64,
+            left_len: left.len() as u64,
+            right_offset: (prefix + right.start) as u64,
+            right_len: right.len() as u64,
+            kind: match (left.is_empty(), right.is_empty()) {
+                (true, false) => DiffKind::Inserted,
+                (false, true) => DiffKind::Deleted,
+                _ => DiffKind::Modified,
+            },
+        }
+    };
 
     let mut hunks = Vec::new();
     let mut differing_bytes = 0u64;
     let mut truncated = false;
-
-    let anchors = if a.len() >= 8 && b.len() >= 8 {
-        build_anchors(b)
-    } else {
-        HashMap::new()
-    };
-
-    let mut i = 0usize;
-    let mut j = 0usize;
     let mut steps = 0usize;
 
-    while i < a.len() || j < b.len() {
-        steps += 1;
-        if steps.is_multiple_of(1024) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CoreError::Cancelled);
+    for (gap_a, gap_b) in find_gaps(a, b, cancel)? {
+        let (start_a, start_b) = (gap_a.start, gap_b.start);
+        let (a, b) = (&a[gap_a], &b[gap_b]);
+        let gap_bytes = a.len().max(b.len()) as u64;
+        let hunks_before = hunks.len();
+        let differing_before = differing_bytes;
+        let truncated_before = truncated;
+        let mut anchors = None;
+        let mut i = 0usize;
+        let mut j = 0usize;
+
+        // Chance matches in unrelated data can cost more than replacing the whole gap.
+        while (i < a.len() || j < b.len()) && differing_bytes - differing_before <= gap_bytes {
+            steps += 1;
+            if steps.is_multiple_of(1024) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CoreError::Cancelled);
+                }
+                let cur_scanned = (prefix + (start_a + i).max(start_b + j)) as u64;
+                on_progress(DiffProgress {
+                    scanned_bytes: cur_scanned.min(total_bytes),
+                    total_bytes,
+                    hunk_count: hunks.len(),
+                });
             }
-            let cur_scanned = (prefix + i.max(j)) as u64;
-            on_progress(DiffProgress {
-                scanned_bytes: cur_scanned.min(total_bytes),
-                total_bytes,
-                hunk_count: hunks.len(),
-            });
-        }
 
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            i += 1;
-            j += 1;
-            continue;
-        }
+            if i < a.len() && j < b.len() && a[i] == b[j] {
+                i += 1;
+                j += 1;
+                continue;
+            }
 
-        let (next_i, next_j) = find_resync(a, b, i, j, &anchors);
-        let dl = (next_i - i) as u64;
-        let dr = (next_j - j) as u64;
-        let kind = match (dl > 0, dr > 0) {
-            (false, true) => DiffKind::Inserted,
-            (true, false) => DiffKind::Deleted,
-            _ => DiffKind::Modified,
-        };
-
-        if dl > 0 || dr > 0 {
-            differing_bytes = differing_bytes.saturating_add(dl.max(dr));
+            let (next_i, next_j) = find_resync(a, b, i, j, &mut anchors, cancel)?;
+            differing_bytes += (next_i - i).max(next_j - j) as u64;
             push_hunk(
                 &mut hunks,
                 max_hunks,
                 &mut truncated,
-                DiffHunk {
-                    left_offset: (prefix + i) as u64,
-                    left_len: dl,
-                    right_offset: (prefix + j) as u64,
-                    right_len: dr,
-                    kind,
-                },
+                to_hunk(start_a + i..start_a + next_i, start_b + j..start_b + next_j),
             );
+            i = next_i;
+            j = next_j;
         }
 
-        i = next_i;
-        j = next_j;
+        if differing_bytes - differing_before > gap_bytes {
+            hunks.truncate(hunks_before);
+            differing_bytes = differing_before + gap_bytes;
+            truncated = truncated_before;
+            push_hunk(
+                &mut hunks,
+                max_hunks,
+                &mut truncated,
+                to_hunk(start_a..start_a + a.len(), start_b..start_b + b.len()),
+            );
+        }
     }
 
     on_progress(DiffProgress {
@@ -495,31 +519,190 @@ fn read_all_bounded(source: &dyn ByteSource, cancel: &AtomicBool) -> Result<Vec<
     Ok(out)
 }
 
-fn build_anchors(b: &[u8]) -> HashMap<u64, Vec<usize>> {
-    let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
-    let stride = (b.len() / 65_536).max(1);
-    let last = b.len().saturating_sub(8);
-    let mut pos = 0usize;
-    while pos <= last {
-        let key = u64::from_le_bytes(b[pos..pos + 8].try_into().expect("8 bytes"));
-        let entry = map.entry(key).or_default();
-        if entry.len() < MAX_ANCHOR_POSITIONS_PER_KEY {
-            entry.push(pos);
-        }
-        pos += stride;
-    }
-    map
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Index of the positions at which groups of [`ANCHOR_BYTES`] bytes occur.
+struct Anchors {
+    /// Hash and position of each group, sorted.
+    entries: Vec<(u64, usize)>,
+    /// One bit for each value of the leading bits of a hash, set if an entry has them. It answers
+    /// most lookups of bytes that are not in the index.
+    filter: Vec<u64>,
+    filter_shift: u32,
+}
+
+impl Anchors {
+    /// Indexes `bytes` from `start` on, without the groups that occur more than `max_per_key`
+    /// times.
+    fn new(bytes: &[u8], start: usize, max_per_key: usize) -> Self {
+        let stride = ((bytes.len() - start) / MIN_ANCHOR_POSITIONS).max(1);
+        let mut all: Vec<(u64, usize)> = bytes
+            .windows(ANCHOR_BYTES)
+            .enumerate()
+            .skip(start)
+            .step_by(stride)
+            .map(|(pos, group)| (anchor_hash(group), pos))
+            .collect();
+        all.sort_unstable();
+        let entries: Vec<(u64, usize)> = all
+            .chunk_by(|x, y| x.0 == y.0)
+            .filter(|same| same.len() <= max_per_key)
+            .flatten()
+            .copied()
+            .collect();
+
+        // 64 bits per entry, so that few other groups get past the filter.
+        let mut filter = vec![0u64; entries.len().next_power_of_two()];
+        let filter_shift = u64::BITS - (filter.len() * 64).trailing_zeros();
+        for (hash, _) in &entries {
+            let bit = (hash >> filter_shift) as usize;
+            filter[bit / 64] |= 1 << (bit % 64);
+        }
+        Self {
+            entries,
+            filter,
+            filter_shift,
+        }
+    }
+
+    /// Returns the positions of `group` from `start` on, in ascending order.
+    fn positions(&self, group: &[u8], start: usize) -> impl Iterator<Item = usize> {
+        let hash = anchor_hash(group);
+        let bit = (hash >> self.filter_shift) as usize;
+        let first = if self.filter[bit / 64] & (1 << (bit % 64)) == 0 {
+            self.entries.len()
+        } else {
+            self.entries.partition_point(|&entry| entry < (hash, start))
+        };
+        self.entries[first..]
+            .iter()
+            .take_while(move |entry| entry.0 == hash)
+            .map(|entry| entry.1)
+    }
+}
+
+/// Different groups never have the same hash, because multiplying by an odd number is reversible.
+fn anchor_hash(group: &[u8]) -> u64 {
+    u64::from_le_bytes(group.try_into().expect("8 bytes")).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// What lies between two common blocks in `a` and in `b`.
+type Gap = (Range<usize>, Range<usize>);
+
+/// `len` equal bytes at `i` in `a` and at `j` in `b`.
+#[derive(Clone, Copy)]
+struct Block {
+    i: usize,
+    j: usize,
+    len: usize,
+}
+
+impl Block {
+    /// Returns the gap to a `later` block. If the two overlap on either side, the later one is cut
+    /// at its start, and `None` means that nothing would remain of it.
+    fn gap_to(self, later: Self) -> Option<Gap> {
+        let (i, j) = (self.i + self.len, self.j + self.len);
+        let cut = i.saturating_sub(later.i).max(j.saturating_sub(later.j));
+        (cut == 0 || cut < later.len).then(|| (i..later.i + cut, j..later.j + cut))
+    }
+}
+
+/// Finds the ranges of `a` and `b` that differ, which are those between long common blocks.
+///
+/// The blocks are chosen together, so that the ranges between them are as short as possible.
+/// Taking the next match each time instead can follow a short one past most of the common bytes.
+fn find_gaps(a: &[u8], b: &[u8], cancel: &AtomicBool) -> Result<Vec<Gap>, CoreError> {
+    let mut blocks = common_blocks(a, b, cancel)?;
+    for (i, j) in [(0, 0), (a.len(), b.len())] {
+        blocks.push(Block { i, j, len: 0 });
+    }
+    blocks.sort_unstable_by_key(|block| (block.i, block.j, block.len));
+
+    // For each block: the fewest changed bytes up to it, and the block before it in that case.
+    let mut best = vec![(0usize, 0usize)];
+    for (k, &block) in blocks.iter().enumerate().skip(1) {
+        let from_start = (block.i.max(block.j), 0);
+        let shortest = (1..k)
+            .filter_map(|prev| {
+                let (gap_a, gap_b) = blocks[prev].gap_to(block)?;
+                Some((best[prev].0 + gap_a.len().max(gap_b.len()), prev))
+            })
+            .fold(from_start, Ord::min);
+        best.push(shortest);
+    }
+
+    let mut gaps = Vec::new();
+    let mut k = blocks.len() - 1;
+    while k > 0 {
+        let prev = best[k].1;
+        if let Some((gap_a, gap_b)) = blocks[prev].gap_to(blocks[k]) {
+            let suffix = common_suffix(&a[gap_a.clone()], &b[gap_b.clone()]);
+            gaps.push((
+                gap_a.start..gap_a.end - suffix,
+                gap_b.start..gap_b.end - suffix,
+            ));
+        }
+        k = prev;
+    }
+    gaps.reverse();
+    Ok(gaps)
+}
+
+/// Finds the longest blocks that `a` and `b` have in common, at most [`MAX_COMMON_BLOCKS`].
+fn common_blocks(a: &[u8], b: &[u8], cancel: &AtomicBool) -> Result<Vec<Block>, CoreError> {
+    let anchors = Anchors::new(b, 0, MAX_ANCHOR_POSITIONS_PER_KEY);
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while let Some(group) = a.get(i..i + ANCHOR_BYTES) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+        let mut next_i = i + 1;
+        for j in anchors.positions(group, 0) {
+            let len = common_prefix(&a[i..], &b[j..]);
+            blocks.push(Block { i, j, len });
+            next_i = next_i.max(i + len + 1 - ANCHOR_BYTES);
+        }
+        if blocks.len() >= 4 * MAX_COMMON_BLOCKS {
+            keep_longest(&mut blocks);
+        }
+        i = next_i;
+    }
+    keep_longest(&mut blocks);
+    Ok(blocks)
+}
+
+fn keep_longest(blocks: &mut Vec<Block>) {
+    if blocks.len() > MAX_COMMON_BLOCKS {
+        blocks.select_nth_unstable_by_key(MAX_COMMON_BLOCKS, |block| {
+            (Reverse(block.len), block.i, block.j)
+        });
+        blocks.truncate(MAX_COMMON_BLOCKS);
+    }
+}
+
+/// Finds where `a` from `i` on and `b` from `j` on agree again, or returns the ends of both.
+/// `anchors` is the index of the rest of `b`, which is only built when it is needed.
 fn find_resync(
     a: &[u8],
     b: &[u8],
     i: usize,
     j: usize,
-    anchors: &HashMap<u64, Vec<usize>>,
-) -> (usize, usize) {
+    anchors: &mut Option<Anchors>,
+    cancel: &AtomicBool,
+) -> Result<(usize, usize), CoreError> {
     if i >= a.len() || j >= b.len() {
-        return (a.len(), b.len());
+        return Ok((a.len(), b.len()));
     }
 
     // 1. Local search for pure insert, pure delete, or small replacement (>= 4B match).
@@ -570,57 +753,61 @@ fn find_resync(
         }
     }
 
-    if let Some((cost, ni, nj)) = best_local {
-        if rem_a == rem_b {
-            if ni == i && nj > j && has_resync_match(a, i + cost, b, nj) {
-                return (i + cost, nj);
-            }
-            if nj == j && ni > i && has_resync_match(a, ni, b, j + cost) {
-                return (ni, j + cost);
-            }
+    // 2. 8-byte anchor search in the rest of both sides.
+    let (mut next_i, mut next_j) = match best_local {
+        Some((_, next_i, next_j)) => (next_i, next_j),
+        None if rem_a.min(rem_b) < ANCHOR_BYTES => (a.len(), b.len()),
+        None => {
+            let anchors = anchors.get_or_insert_with(|| Anchors::new(b, j, usize::MAX));
+            find_nearest_anchor(a, b, i, j, anchors, cancel)?
         }
-        return (ni, nj);
+    };
+
+    // 3. In repeated bytes, such as a blank area, the nearest match often shifts one side although
+    // bytes were only overwritten. If the rests then differ in length, try to skip the difference
+    // right away, which costs less than skipping it later.
+    let (rest_a, rest_b) = (a.len() - next_i, b.len() - next_j);
+    let even_i = next_i + rest_a.saturating_sub(rest_b);
+    let even_j = next_j + rest_b.saturating_sub(rest_a);
+    let cost = (next_i - i).max(next_j - j) + rest_a.abs_diff(rest_b);
+    if (even_i - i).max(even_j - j) < cost && has_resync_match(a, even_i, b, even_j) {
+        (next_i, next_j) = (even_i, even_j);
     }
 
-    // 2. 8-byte anchor hash search across a wider lookahead.
-    if !anchors.is_empty() && rem_a >= 8 && rem_b >= 8 {
-        let mut best_anchor: Option<(usize, usize, usize)> = None;
-        let max_off = rem_a.saturating_sub(8).min(4096);
-        let mut off = 0usize;
-        while off <= max_off {
-            if let Some((best_cost, _, _)) = best_anchor
-                && off >= best_cost.saturating_add(64)
-            {
-                break;
-            }
-            let cand_i = i + off;
-            let key = u64::from_le_bytes(a[cand_i..cand_i + 8].try_into().expect("8 bytes"));
-            if let Some(positions) = anchors.get(&key) {
-                for &cand_j in positions {
-                    if cand_j >= j && b[cand_j..cand_j + 8] == a[cand_i..cand_i + 8] {
-                        let mut start_i = cand_i;
-                        let mut start_j = cand_j;
-                        while start_i > i && start_j > j && a[start_i - 1] == b[start_j - 1] {
-                            start_i -= 1;
-                            start_j -= 1;
-                        }
-                        let cost = (start_i - i) + (start_j - j);
-                        let is_better = best_anchor.is_none_or(|(bc, _, _)| cost < bc);
-                        if is_better {
-                            best_anchor = Some((cost, start_i, start_j));
-                        }
-                        break;
-                    }
-                }
-            }
-            off += if off < 64 { 1 } else { 4 };
+    // An anchor need not be at the start of the match, because not all of them are indexed.
+    let back = common_suffix(&a[i..next_i], &b[j..next_j]);
+    Ok((next_i - back, next_j - back))
+}
+
+/// Finds the anchor that skips the fewest bytes of both sides, or returns the ends of both.
+///
+/// This looks at no more offsets than it skips bytes, so the time for a gap is linear in its
+/// length.
+fn find_nearest_anchor(
+    a: &[u8],
+    b: &[u8],
+    i: usize,
+    j: usize,
+    anchors: &Anchors,
+    cancel: &AtomicBool,
+) -> Result<(usize, usize), CoreError> {
+    let mut best = (a.len(), b.len());
+    let mut best_cost = usize::MAX;
+    for (off, group) in a[i..].windows(ANCHOR_BYTES).enumerate() {
+        if off >= best_cost {
+            break;
         }
-        if let Some((_, ni, nj)) = best_anchor {
-            return (ni, nj);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(cand_j) = anchors.positions(group, j).next()
+            && off + (cand_j - j) < best_cost
+        {
+            best_cost = off + (cand_j - j);
+            best = (i + off, cand_j);
         }
     }
-
-    (a.len(), b.len())
+    Ok(best)
 }
 
 fn has_resync_match(a: &[u8], i: usize, b: &[u8], j: usize) -> bool {

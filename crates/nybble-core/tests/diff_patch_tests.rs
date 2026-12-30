@@ -540,6 +540,272 @@ fn structural_anchor_backward_walk_finds_exact_large_insert() {
     assert_eq!(res.hunks[0].right_len, 300);
 }
 
+fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        })
+        .collect()
+}
+
+/// Offsets in the shorter file of [`removed_block_pair`] at which one byte differs.
+const LATER_DIFFERENCES: [usize; 3] = [150_000, 200_000, 290_000];
+
+/// Returns a file and a copy of it without the `block_len` bytes at 100,000 and with one byte
+/// changed in each of three places further on.
+fn removed_block_pair(block_len: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut short = pseudo_random_bytes(300_000, 1);
+    let mut long = short.clone();
+    long.splice(100_000..100_000, pseudo_random_bytes(block_len, 2));
+    for pos in LATER_DIFFERENCES {
+        short[pos] ^= 0xFF;
+    }
+    (long, short)
+}
+
+/// Returns the structural diff of `left` and `right` after checking that its hunks turn one into
+/// the other, that swapping the files only mirrors it, and that a limit on the number of hunks only
+/// shortens the list.
+fn checked_structural_diff(left: &[u8], right: &[u8]) -> DiffResult {
+    let options = DiffOptions {
+        mode: DiffMode::Structural,
+        ..DiffOptions::default()
+    };
+    let compare = |left: &[u8], right: &[u8], options| {
+        diff_sources(
+            &SliceSource::from(left),
+            &SliceSource::from(right),
+            options,
+            &no_cancel(),
+            |_| {},
+        )
+        .unwrap()
+    };
+    let diff = compare(left, right, options);
+
+    let mut rebuilt = Vec::new();
+    let mut pos = 0usize;
+    for hunk in &diff.hunks {
+        let inserted = hunk.right_offset as usize..(hunk.right_offset + hunk.right_len) as usize;
+        rebuilt.extend_from_slice(&left[pos..hunk.left_offset as usize]);
+        rebuilt.extend_from_slice(&right[inserted]);
+        pos = (hunk.left_offset + hunk.left_len) as usize;
+    }
+    rebuilt.extend_from_slice(&left[pos..]);
+    assert!(rebuilt == right, "the hunks do not turn left into right");
+
+    let swapped = compare(right, left, options);
+    let mirrored: Vec<DiffHunk> = swapped
+        .hunks
+        .iter()
+        .map(|hunk| DiffHunk {
+            left_offset: hunk.right_offset,
+            left_len: hunk.right_len,
+            right_offset: hunk.left_offset,
+            right_len: hunk.left_len,
+            kind: match hunk.kind {
+                DiffKind::Inserted => DiffKind::Deleted,
+                DiffKind::Deleted => DiffKind::Inserted,
+                DiffKind::Modified => DiffKind::Modified,
+            },
+        })
+        .collect();
+    assert_eq!(swapped.differing_bytes, diff.differing_bytes);
+    assert!(mirrored == diff.hunks, "swapping the files moves hunks");
+
+    let max_hunks = 3;
+    let limited = compare(
+        left,
+        right,
+        DiffOptions {
+            max_hunks,
+            ..options
+        },
+    );
+    assert_eq!(limited.differing_bytes, diff.differing_bytes);
+    assert_eq!(limited.truncated, diff.hunks.len() > max_hunks);
+    assert_eq!(limited.hunks, diff.hunks[..diff.hunks.len().min(max_hunks)]);
+    diff
+}
+
+#[test]
+fn structural_diff_finds_the_next_match_after_a_removed_block_of_any_size() {
+    for block_len in [101, 4_095, 4_096, 4_097, 5_000, 100_000] {
+        let (long, short) = removed_block_pair(block_len);
+        let diff = checked_structural_diff(&long, &short);
+
+        let mut expected = vec![DiffHunk {
+            left_offset: 100_000,
+            left_len: block_len as u64,
+            right_offset: 100_000,
+            right_len: 0,
+            kind: DiffKind::Deleted,
+        }];
+        expected.extend(LATER_DIFFERENCES.map(|pos| DiffHunk {
+            left_offset: (block_len + pos) as u64,
+            left_len: 1,
+            right_offset: pos as u64,
+            right_len: 1,
+            kind: DiffKind::Modified,
+        }));
+        assert_eq!(diff.hunks, expected, "block of {block_len} bytes");
+        assert_eq!(diff.differing_bytes, block_len as u64 + 3);
+    }
+}
+
+#[test]
+fn patches_across_a_large_removed_block_apply_and_hold_only_the_changes() {
+    let block_len = 5_000;
+    let (long, short) = removed_block_pair(block_len);
+    for (source, target, changed) in [(&long, &short, 3), (&short, &long, block_len + 3)] {
+        for format in [PatchFormat::Bps, PatchFormat::UnifiedHex] {
+            let from = SliceSource::from(source.as_slice());
+            let to = SliceSource::from(target.as_slice());
+            let patch = export_patch(&from, &to, format, &no_cancel()).unwrap();
+            assert!(apply_patch(&from, &patch, format).unwrap() == *target);
+            if format == PatchFormat::Bps {
+                assert!(patch.len() < changed + 100, "{} bytes", patch.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn structural_diff_counts_only_the_bytes_written_to_a_blank_area() {
+    let mut old = pseudo_random_bytes(20_000, 3);
+    old.resize(250_000, 0x00);
+    old.extend(pseudo_random_bytes(20_000, 4));
+    let mut new = old.clone();
+    new[30_000..35_001].fill(0x11);
+    new[200_000..200_201].fill(0x22);
+    let written = checked_structural_diff(&old, &new);
+    assert_eq!(written.hunks.len(), 2);
+    assert_eq!(written.differing_bytes, 5_001 + 201);
+
+    // The same with a smaller blank area.
+    new.drain(220_000..225_000);
+    let written = checked_structural_diff(&old, &new);
+    assert_eq!(written.differing_bytes, 5_001 + 201 + 5_000);
+}
+
+#[test]
+fn structural_diff_of_a_table_counts_only_the_changed_records() {
+    const RECORD: usize = 32;
+    // A number, a small field and padding, so that different records look alike.
+    let old: Vec<u8> = (0..5_000u32)
+        .zip(pseudo_random_bytes(5_000, 3))
+        .flat_map(|(number, field)| {
+            let mut record = [0u8; RECORD];
+            record[..4].copy_from_slice(&number.to_le_bytes());
+            record[8] = field % 8;
+            record
+        })
+        .collect();
+    let mut new = old.clone();
+    new[4_000 * RECORD + 8] = 0xEE;
+    new.drain(3_000 * RECORD..3_200 * RECORD);
+    new.drain(2_000 * RECORD..2_200 * RECORD);
+    new[1_000 * RECORD + 8] = 0xEE;
+    let diff = checked_structural_diff(&old, &new);
+    assert_eq!(diff.hunks.len(), 4);
+    assert_eq!(diff.differing_bytes, (400 * RECORD + 2) as u64);
+}
+
+#[test]
+fn structural_diff_finds_every_match_of_eight_bytes() {
+    let left = pseudo_random_bytes(2_000, 3);
+    let mut right = pseudo_random_bytes(2_000, 4);
+    for at in (92..2_000).step_by(100) {
+        right[at..at + 8].copy_from_slice(&left[at..at + 8]);
+    }
+    right.splice(0..0, pseudo_random_bytes(50, 5));
+    let diff = checked_structural_diff(&left, &right);
+    assert_eq!(diff.hunks.len(), 20);
+    assert_eq!(diff.differing_bytes, 50 + 20 * 92);
+}
+
+#[test]
+fn structural_diff_does_not_follow_a_short_match_past_a_long_one() {
+    // Many small differences, so that there are more common blocks than the diff lines up.
+    let many = pseudo_random_bytes(100_000, 3);
+    let mut many_changed = many.clone();
+    many_changed.iter_mut().step_by(40).for_each(|x| *x ^= 0xFF);
+    // Then two removed blocks. The first starts with bytes that also occur further on.
+    let common = pseudo_random_bytes(50_000, 4);
+    let mut removed = common[3_000..3_020].to_vec();
+    removed.extend(pseudo_random_bytes(5_000, 5));
+    let (common, tail) = common.split_at(49_000);
+    let long = [&many, removed.as_slice(), common, &[0xFF; 300], tail, b"A"].concat();
+    let short = [&many_changed, common, tail, b"B"].concat();
+    let diff = checked_structural_diff(&long, &short);
+    assert_eq!(diff.hunks.len(), 2_500 + 3);
+    assert_eq!(diff.differing_bytes, 2_500 + removed.len() as u64 + 300 + 1);
+
+    // The removed block has a few blank bytes, and more of them follow it.
+    removed[100..120].fill(0xFF);
+    let long = [removed.as_slice(), &[0xFF; 200], common, b"A"].concat();
+    let short = [[0xFF; 200].as_slice(), common, b"B"].concat();
+    let diff = checked_structural_diff(&long, &short);
+    assert_eq!(diff.hunks.len(), 2);
+    assert_eq!(diff.differing_bytes, removed.len() as u64 + 1);
+}
+
+#[test]
+fn structural_diff_of_random_edits_is_the_same_in_both_directions() {
+    const LEN: usize = 6_000;
+    let two_bits = |seed| -> Vec<u8> {
+        let bytes = pseudo_random_bytes(LEN, seed);
+        bytes.iter().map(|byte| byte & 3).collect()
+    };
+    for (seed, base) in [
+        (1, pseudo_random_bytes(LEN, 5)),
+        (2, two_bits(6)),
+        (3, vec![0u8; LEN]),
+        (4, (0..LEN).map(|pos| (pos % 251) as u8).collect()),
+    ] {
+        let numbers = pseudo_random_bytes(20 * 6 * 5, seed);
+        for edits in numbers.chunks(6 * 5) {
+            let mut edited = base.clone();
+            for edit in edits.chunks(5) {
+                let at = usize::from(u16::from_le_bytes([edit[0], edit[1]])) % edited.len();
+                let len = usize::from(u16::from_le_bytes([edit[2], edit[3]])) % LEN;
+                let len = len >> (edit[4] % 13);
+                let end = (at + len).min(edited.len());
+                let filled = pseudo_random_bytes(len, u64::from(edit[0]));
+                match edit[4] / 64 {
+                    0 => drop(edited.drain(at..end)),
+                    1 => drop(edited.splice(at..at, filled)),
+                    _ => drop(edited.splice(at..end, filled)),
+                }
+            }
+            checked_structural_diff(&base, &edited);
+        }
+    }
+
+    // Either half could be the one that stayed in place.
+    let (first, second) = (
+        pseudo_random_bytes(LEN / 2, 7),
+        pseudo_random_bytes(LEN / 2, 8),
+    );
+    checked_structural_diff(
+        &[first.as_slice(), &second].concat(),
+        &[second.as_slice(), &first].concat(),
+    );
+
+    // Files with nothing but chance matches in common.
+    for len in [50, 100, 200, LEN] {
+        let diff = checked_structural_diff(&two_bits(9)[..len], &two_bits(10)[..len]);
+        assert!(diff.differing_bytes <= len as u64);
+    }
+    // The first two hunks already cost as much as the whole files, and one more difference follows.
+    let diff = checked_structural_diff(b"123456789abcdefgh0", b"abcd*********efgh1");
+    assert_eq!((diff.hunks.len(), diff.differing_bytes), (1, 18));
+}
+
 #[test]
 fn document_original_document_is_zero_copy_readonly_view() {
     let orig = b"ORIGINAL_BYTES".to_vec();
