@@ -1423,6 +1423,47 @@ fn a_log_rotated_by_truncation_after_its_edits_were_exported_is_found_rewritten(
 }
 
 #[test]
+fn a_file_is_read_into_memory_as_it_was_opened_or_not_at_all() {
+    // Longer than the parts in which a file that grew is compared again.
+    const LEN: u64 = 2_500_000;
+    let original: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+    let dir = tempdir().unwrap();
+    type Change = fn(&Path);
+    let cases: [(&str, bool, Change); 6] = [
+        ("unchanged", true, |_| {}),
+        ("appended to", true, |path| append(path, b"more")),
+        ("replaced", true, |path| replace_via_rename(path, b"next")),
+        ("overwritten", false, |path| {
+            write_in_place_at(path, LEN - 1, b"!");
+        }),
+        ("cut short", false, |path| rewrite_in_place(path, b"next")),
+        ("overwritten and appended to", false, |path| {
+            write_in_place_at(path, 0, b"!");
+            append(path, b"more");
+        }),
+    ];
+    for (name, readable, change) in cases {
+        let path = dir.path().join(name);
+        write_with_mtime(&path, &original, ORIGINAL_MTIME);
+        let mut doc = Document::open(&path, false).unwrap();
+        assert_eq!(doc.read_vec(0, 4).unwrap(), original[..4]);
+        doc.overwrite(4, b"EDIT").unwrap();
+        change(&path);
+        match doc.read_original_into_memory() {
+            Ok(bytes) => assert!(readable && bytes[..] == original[..], "{name}"),
+            Err(CoreError::ExternalModification { .. }) => assert!(!readable, "{name}"),
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+
+    let untitled = Document::from_bytes(b"untitled".to_vec(), false);
+    assert!(matches!(
+        untitled.read_original_into_memory(),
+        Err(CoreError::NoBackingFile)
+    ));
+}
+
+#[test]
 fn a_file_once_found_rewritten_is_not_taken_for_one_that_was_appended_to_later() {
     let original: Vec<u8> = (0..PAGED_LEN).map(|i| (i % 251) as u8).collect();
     let first_page = &original[..64 * 1024];

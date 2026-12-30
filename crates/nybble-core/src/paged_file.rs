@@ -15,6 +15,9 @@ pub const DEFAULT_PAGE_SIZE: u64 = 64 * 1024;
 /// Default number of cached pages (256 * 64 KiB = 16 MiB).
 pub const DEFAULT_CACHE_PAGES: usize = 256;
 
+/// Bytes that [`PagedFile::read_into_memory`] compares with the file at a time.
+const COMPARE_CHUNK_BYTES: usize = 1024 * 1024;
+
 /// Stateless, 64-bit paged file reader backed by an LRU page cache.
 ///
 /// Opens files without mapping virtual address space (`mmap`), making multi-gigabyte
@@ -302,6 +305,46 @@ impl PagedFile {
         ))
     }
 
+    /// Reads the whole file, as long as it was when it was opened, into memory without going
+    /// through the page cache.
+    ///
+    /// Fails with [`CoreError::ExternalModification`] if the file was changed since it was
+    /// opened, except that it may have grown, as a log does all the time: then the bytes that were
+    /// read must still be there when they are compared with the file once more, and the cached
+    /// pages must match it too (see [`PagedFile::only_grew`]).
+    pub(crate) fn read_into_memory(&self) -> Result<Arc<[u8]>, CoreError> {
+        let len = usize::try_from(self.len).map_err(std::io::Error::other)?;
+        let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+        let buf = Arc::get_mut(&mut bytes).expect("not shared yet");
+        if read_file_exact_at(&self.file, 0, buf)? < len {
+            self.verify_unchanged()?;
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        match self.changed_len()? {
+            Some(actual_len) if !(self.only_grew(actual_len)? && self.still_holds(&bytes)?) => {
+                Err(CoreError::ExternalModification {
+                    expected_len: self.len,
+                    actual_len,
+                })
+            }
+            _ => Ok(bytes),
+        }
+    }
+
+    /// Returns `true` if the file starts with `bytes` now.
+    fn still_holds(&self, bytes: &[u8]) -> Result<bool, CoreError> {
+        let mut current = vec![0; COMPARE_CHUNK_BYTES.min(bytes.len())];
+        for (index, expected) in bytes.chunks(COMPARE_CHUNK_BYTES).enumerate() {
+            let current = &mut current[..expected.len()];
+            let offset = (index * COMPARE_CHUNK_BYTES) as u64;
+            let read = read_file_exact_at(&self.file, offset, current)?;
+            if current[..read] != *expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Returns a reader over the same open file with an empty page cache of the same
     /// capacity, whose length and modification timestamp are taken from the file as it is
     /// now.
@@ -504,4 +547,32 @@ pub(crate) fn write_file_all_at(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_of_a_growing_file_is_found_out_of_date_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing.log");
+        let copy = vec![7; 2 * COMPARE_CHUNK_BYTES + 100];
+        for changed in [
+            None,
+            Some(0),
+            Some(COMPARE_CHUNK_BYTES),
+            Some(copy.len() - 1),
+        ] {
+            let mut contents = [copy.as_slice(), b"appended"].concat();
+            if let Some(at) = changed {
+                contents[at] = 0;
+            }
+            std::fs::write(&path, contents).unwrap();
+            let file = PagedFile::open(&path).unwrap();
+            assert_eq!(file.still_holds(&copy).unwrap(), changed.is_none());
+        }
+        std::fs::write(&path, &copy[1..]).unwrap();
+        assert!(!PagedFile::open(&path).unwrap().still_holds(&copy).unwrap());
+    }
 }
