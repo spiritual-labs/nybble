@@ -671,7 +671,9 @@ pub enum Message {
     DiffRightScrolled(f32),
     DiffRightHovered(Option<Point>),
     RequestExportPatch(PatchFormat),
-    ExportPatchPicked(u64, PatchFormat, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the [`NybbleApp::patch_comparison`] when the
+    /// dialog was opened.
+    ExportPatchPicked(u64, Option<u64>, PatchFormat, Option<PathBuf>),
     PatchExportCompleted {
         generation: u64,
         path: PathBuf,
@@ -780,10 +782,18 @@ pub enum Message {
         result: Result<u64, String>,
     },
     RequestInsertFile,
-    InsertFilePicked(u64, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the cursor and the [`Document::edit_epoch`] when
+    /// the dialog was opened.
+    InsertFilePicked {
+        doc_id: u64,
+        cursor: u64,
+        edit_epoch: u64,
+        path: Option<PathBuf>,
+    },
     SplitChunkSizeChanged(String),
     RequestSplitFile,
-    SplitOutDirPicked(u64, Option<PathBuf>),
+    /// As [`Message::SaveAsDialogPicked`], with the chunk size when the dialog was opened.
+    SplitOutDirPicked(u64, u64, Option<PathBuf>),
     SplitCompleted {
         generation: u64,
         result: Result<Vec<PathBuf>, String>,
@@ -2810,14 +2820,18 @@ impl NybbleApp {
                 }
                 Task::none()
             }
-            Message::RequestExportPatch(format) => pick_export_patch_task(self.doc_id, format),
-            Message::ExportPatchPicked(doc_id, format, Some(path)) => {
-                if self.refuse_for_another_document(doc_id, "Patch export") {
+            Message::RequestExportPatch(format) => {
+                pick_export_patch_task(self.doc_id, self.patch_comparison(), format)
+            }
+            Message::ExportPatchPicked(doc_id, comparison, format, Some(path)) => {
+                if self.refuse_for_another_document(doc_id, "Patch export")
+                    || self.refuse_for_another_comparison(comparison)
+                {
                     return Task::none();
                 }
                 self.start_patch_export(format, path)
             }
-            Message::ExportPatchPicked(_, _, None) => Task::none(),
+            Message::ExportPatchPicked(_, _, _, None) => Task::none(),
             Message::PatchExportCompleted {
                 generation,
                 path,
@@ -3596,6 +3610,8 @@ impl NybbleApp {
                     return Task::none();
                 }
                 let doc_id = self.doc_id;
+                let cursor = self.cursor;
+                let edit_epoch = self.doc.edit_epoch();
                 Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -3603,15 +3619,35 @@ impl NybbleApp {
                             .await
                             .map(|f| f.path().to_path_buf())
                     },
-                    move |path| Message::InsertFilePicked(doc_id, path),
+                    move |path| Message::InsertFilePicked {
+                        doc_id,
+                        cursor,
+                        edit_epoch,
+                        path,
+                    },
                 )
             }
-            Message::InsertFilePicked(doc_id, Some(path)) => {
+            Message::InsertFilePicked {
+                doc_id,
+                cursor,
+                edit_epoch,
+                path: Some(path),
+            } => {
                 if self.refuse_for_another_document(doc_id, "Insert file") {
                     return Task::none();
                 }
                 if self.doc.read_only() {
                     self.status_message = "Read-only mode: file insert disabled".to_owned();
+                    return Task::none();
+                }
+                // Even with the cursor at the same offset, an edit can have moved the bytes there.
+                if !self.doc_epoch_is_current(edit_epoch) {
+                    self.status_message =
+                        "Insert file cancelled: the document has changed".to_owned();
+                    return Task::none();
+                }
+                if cursor != self.cursor {
+                    self.status_message = "Insert file cancelled: the cursor has moved".to_owned();
                     return Task::none();
                 }
                 let at = self.cursor.min(self.doc.len());
@@ -3640,39 +3676,12 @@ impl NybbleApp {
                     }
                 }
             }
-            Message::InsertFilePicked(_, None) => Task::none(),
+            Message::InsertFilePicked { path: None, .. } => Task::none(),
             Message::SplitChunkSizeChanged(val) => {
                 self.split_chunk_input = val;
                 Task::none()
             }
             Message::RequestSplitFile => {
-                match parse_u64_arg(&self.split_chunk_input) {
-                    Ok(sz) if sz > 0 => {}
-                    Ok(_) => {
-                        self.status_message = "Chunk size must be > 0".to_owned();
-                        return Task::none();
-                    }
-                    Err(err) => {
-                        self.status_message =
-                            format!("Chunk size error: {}", status_error_text(&err));
-                        return Task::none();
-                    }
-                }
-                let doc_id = self.doc_id;
-                Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .pick_folder()
-                            .await
-                            .map(|f| f.path().to_path_buf())
-                    },
-                    move |path| Message::SplitOutDirPicked(doc_id, path),
-                )
-            }
-            Message::SplitOutDirPicked(doc_id, Some(out_dir)) => {
-                if self.refuse_for_another_document(doc_id, "Split") {
-                    return Task::none();
-                }
                 let chunk_size = match parse_u64_arg(&self.split_chunk_input) {
                     Ok(sz) if sz > 0 => sz,
                     Ok(_) => {
@@ -3685,6 +3694,25 @@ impl NybbleApp {
                         return Task::none();
                     }
                 };
+                let doc_id = self.doc_id;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .pick_folder()
+                            .await
+                            .map(|f| f.path().to_path_buf())
+                    },
+                    move |path| Message::SplitOutDirPicked(doc_id, chunk_size, path),
+                )
+            }
+            Message::SplitOutDirPicked(doc_id, chunk_size, Some(out_dir)) => {
+                if self.refuse_for_another_document(doc_id, "Split") {
+                    return Task::none();
+                }
+                if parse_u64_arg(&self.split_chunk_input) != Ok(chunk_size) {
+                    self.status_message = "Split cancelled: the chunk size has changed".to_owned();
+                    return Task::none();
+                }
                 if self.refuse_while_saving_or_replacing("splitting the file") {
                     return Task::none();
                 }
@@ -3743,7 +3771,7 @@ impl NybbleApp {
                     }
                 }))
             }
-            Message::SplitOutDirPicked(_, None) => Task::none(),
+            Message::SplitOutDirPicked(_, _, None) => Task::none(),
             Message::SplitCompleted { generation, result } => {
                 if generation != self.op_gen {
                     return Task::none();
@@ -13190,6 +13218,29 @@ impl NybbleApp {
         true
     }
 
+    /// The comparison that a patch is exported from: the [`Document::edit_epoch`] of the document
+    /// on its right, which only that one has, or `None` for the active document's unsaved edits.
+    fn patch_comparison(&self) -> Option<u64> {
+        self.diff
+            .as_ref()
+            .filter(|diff| !diff.is_unsaved_diff)
+            .map(|diff| diff.right_doc.edit_epoch())
+    }
+
+    /// Whether a patch export is refused because its file dialog was opened for another
+    /// [`Self::patch_comparison`] than the current one, or for unsaved edits that were saved or
+    /// undone meanwhile, without which the patch would be empty.
+    fn refuse_for_another_comparison(&mut self, comparison: Option<u64>) -> bool {
+        let reason = match self.patch_comparison() {
+            None if comparison.is_some() => "the comparison was closed",
+            None if !self.doc.is_dirty() => "the document has no unsaved edits any more",
+            current if current != comparison => "another comparison is open now",
+            _ => return false,
+        };
+        self.status_message = format!("Patch export cancelled: {reason}");
+        true
+    }
+
     fn start_streaming_save(&mut self, path: PathBuf) -> Task<Message> {
         if self.save_in_progress() {
             self.status_message = "Wait for active save to finish before saving again".to_owned();
@@ -16721,7 +16772,11 @@ fn pick_export_layout_task(doc_id: u64, format: LayoutExportFormat) -> Task<Mess
     )
 }
 
-fn pick_export_patch_task(doc_id: u64, format: PatchFormat) -> Task<Message> {
+fn pick_export_patch_task(
+    doc_id: u64,
+    comparison: Option<u64>,
+    format: PatchFormat,
+) -> Task<Message> {
     Task::perform(
         async move {
             let ext = format.extension();
@@ -16732,7 +16787,7 @@ fn pick_export_patch_task(doc_id: u64, format: PatchFormat) -> Task<Message> {
                 .await
                 .map(|f| f.path().to_path_buf())
         },
-        move |p| Message::ExportPatchPicked(doc_id, format, p),
+        move |p| Message::ExportPatchPicked(doc_id, comparison, format, p),
     )
 }
 
@@ -18309,6 +18364,7 @@ color = "signature"
             ),
             Message::ExportPatchPicked(
                 app.doc_id,
+                None,
                 nybble_core::PatchFormat::Ips,
                 Some(dir.path().join("edits.ips")),
             ),
@@ -20029,11 +20085,16 @@ color = "signature"
             ),
             (
                 "Split",
-                Message::SplitOutDirPicked(opened_for, picked.clone()),
+                Message::SplitOutDirPicked(opened_for, 65536, picked.clone()),
             ),
             (
                 "Insert file",
-                Message::InsertFilePicked(opened_for, picked.clone()),
+                Message::InsertFilePicked {
+                    doc_id: opened_for,
+                    cursor: app.cursor,
+                    edit_epoch: app.doc.edit_epoch(),
+                    path: picked.clone(),
+                },
             ),
             (
                 "Apply patch",
@@ -20043,6 +20104,7 @@ color = "signature"
                 "Patch export",
                 Message::ExportPatchPicked(
                     opened_for,
+                    None,
                     nybble_core::PatchFormat::Bps,
                     picked.clone(),
                 ),
@@ -20121,6 +20183,139 @@ color = "signature"
             app.status_message,
             "Save selection cancelled: the selection has changed"
         );
+    }
+
+    #[test]
+    fn insert_file_refuses_a_moved_cursor_and_a_changed_document() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let picked = dir.path().join("picked");
+        std::fs::write(&picked, b"NEW").unwrap();
+        // The answer to a dialog that is opened now.
+        let insert = |app: &NybbleApp| Message::InsertFilePicked {
+            doc_id: app.doc_id,
+            cursor: app.cursor,
+            edit_epoch: app.doc.edit_epoch(),
+            path: Some(picked.clone()),
+        };
+        let contents = |app: &NybbleApp| app.doc.read_vec(0, app.doc.len() as usize).unwrap();
+
+        app.doc.insert(0, b"012345").unwrap();
+        app.cursor = 2;
+        let answer = insert(&app);
+        app.cursor = 4;
+        let _ = app.update(answer);
+        assert_eq!(
+            app.status_message,
+            "Insert file cancelled: the cursor has moved"
+        );
+        assert_eq!(contents(&app), b"012345x");
+
+        // The cursor is at the same offset, but between other bytes.
+        let answer = insert(&app);
+        app.doc.delete(0, 1).unwrap();
+        let _ = app.update(answer);
+        assert_eq!(
+            app.status_message,
+            "Insert file cancelled: the document has changed"
+        );
+        assert_eq!(contents(&app), b"12345x");
+
+        // Saving the document or going to another tab and back changes neither.
+        let answer = insert(&app);
+        let _ = app.update(Message::Save);
+        finish_save(&mut app, &dir.path().join("a"));
+        let _ = app.update(Message::SwitchTab(1));
+        let _ = app.update(Message::SwitchTab(0));
+        let _ = app.update(answer);
+        assert_eq!(contents(&app), b"1234NEW5x");
+    }
+
+    #[test]
+    fn split_refuses_a_changed_chunk_size() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a"]);
+        let mut split = |typed: &str| {
+            let _ = app.update(Message::SplitChunkSizeChanged(typed.to_owned()));
+            let _ = app.update(Message::SplitOutDirPicked(
+                app.doc_id,
+                4096,
+                Some(dir.path().to_path_buf()),
+            ));
+            app.active_progress.take().is_some()
+        };
+
+        // The same size, also if it is written in another way.
+        assert!(split("4096") && split("0x1000") && split("4K"));
+
+        // Another one, or one that is being typed.
+        for typed in ["1024", "4", "0", "0x", ""] {
+            assert!(!split(typed), "{typed}");
+        }
+        assert_eq!(
+            app.status_message,
+            "Split cancelled: the chunk size has changed"
+        );
+    }
+
+    #[test]
+    fn patch_export_refuses_another_comparison_and_edits_that_are_gone() {
+        let dir = tempdir().unwrap();
+        let mut app = app_with_tabs(dir.path(), &["a", "b"]);
+        let doc_id = app.doc_id;
+        // The length tells the unsaved edits, which lead to 7 bytes, from each comparison.
+        app.doc.insert(0, b"012345").unwrap();
+        let compare = |len| {
+            let path = dir.path().join(format!("{len} bytes"));
+            std::fs::write(&path, vec![b'z'; len]).unwrap();
+            Message::DiffFilePicked(doc_id, Some(path))
+        };
+        let another = Err("another comparison is open now");
+
+        // What happens while a dialog is open, one dialog after the other.
+        for (meanwhile, exported) in [
+            // The unsaved edits are the same whether or not they are shown as a comparison.
+            (vec![Message::OpenUnsavedDiff], Ok(7)),
+            (vec![Message::CloseDiff], Ok(7)),
+            (vec![compare(3)], another),
+            // Neither another tab nor another mode nor an edit makes it another comparison.
+            (vec![Message::SwitchTab(1), Message::SwitchTab(0)], Ok(3)),
+            (
+                vec![Message::CycleDiffMode, Message::ZeroSelectionOrCursor],
+                Ok(3),
+            ),
+            (vec![compare(5)], another),
+            // The same file, which may have changed since it was opened.
+            (vec![compare(5)], another),
+            (vec![Message::CloseDiff], Err("the comparison was closed")),
+            (
+                vec![Message::Save],
+                Err("the document has no unsaved edits any more"),
+            ),
+        ] {
+            let comparison = app.patch_comparison();
+            for message in meanwhile {
+                let _ = app.update(message);
+            }
+            if app.save_in_progress() {
+                finish_save(&mut app, &dir.path().join("a"));
+            }
+            app.active_progress = None;
+            let _ = app.update(Message::ExportPatchPicked(
+                doc_id,
+                comparison,
+                nybble_core::PatchFormat::Bps,
+                Some(dir.path().join("patch")),
+            ));
+            let started = app.active_progress.take().map(|progress| progress.total);
+            assert_eq!(started, exported.ok(), "{}", app.status_message);
+            if let Err(reason) = exported {
+                assert_eq!(
+                    app.status_message,
+                    format!("Patch export cancelled: {reason}")
+                );
+            }
+        }
     }
 
     #[test]
@@ -20643,10 +20838,12 @@ color = "signature"
             ..LaunchConfig::default()
         });
         let ro_orig_len = ro_app.doc.len();
-        let _ = ro_app.update(Message::InsertFilePicked(
-            ro_app.doc_id,
-            Some(payload_path.clone()),
-        ));
+        let _ = ro_app.update(Message::InsertFilePicked {
+            doc_id: ro_app.doc_id,
+            cursor: ro_app.cursor,
+            edit_epoch: ro_app.doc.edit_epoch(),
+            path: Some(payload_path.clone()),
+        });
         assert_eq!(ro_app.doc.len(), ro_orig_len);
         assert!(ro_app.status_message.contains("Read-only mode"));
 
@@ -20655,7 +20852,12 @@ color = "signature"
         let orig_bytes = app.doc.read_vec(0, app.doc.len() as usize).unwrap();
         let _ = app.update(Message::GoToInputChanged("4".to_owned()));
         let _ = app.update(Message::SubmitGoTo);
-        let _ = app.update(Message::InsertFilePicked(app.doc_id, Some(payload_path)));
+        let _ = app.update(Message::InsertFilePicked {
+            doc_id: app.doc_id,
+            cursor: app.cursor,
+            edit_epoch: app.doc.edit_epoch(),
+            path: Some(payload_path),
+        });
 
         assert_eq!(app.doc.len(), (orig_bytes.len() + 6) as u64);
         assert_eq!(app.doc.read_vec(4, 6).unwrap(), b"INSERT");
