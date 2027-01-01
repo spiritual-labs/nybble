@@ -1,7 +1,10 @@
 # Pinned, hash-locked Zig toolchain used to build Linux release binaries against an old
 # glibc baseline (see scripts/package-linux.sh --glibc). Linux x86_64 wheels only.
 # Install with: python3 -m pip install --require-hashes -r scripts/requirements-release-linux.txt
-cargo-zigbuild==0.25.0 \
-    --hash=sha256:5237d7b8fe9c378762ad2d5bbcbaae02d51208f83fdd97f6373a32d0b69d22c6
+cargo-zigbuild==0.25.1 \
+    --hash=sha256:0a59cf90b305e236976de207eafd9cda689d41056e599a01bc95e80a54f5ab59 \
+    --hash=sha256:1d6647f41e8557538f15504031eb1029ca61b7e6d892dcadb01bb03a15a3abd2 \
+    --hash=sha256:629980ec64a07528b21e0493efe88780fe7faec40a473e25fcbfcff65261b76d \
+    --hash=sha256:cb8bd454c0f4a063c0e6c3e22958653f6ee225399cc3c3bbe86e527882791762
 ziglang==0.17.1 \
     --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54
